@@ -1,5 +1,6 @@
 //! Validate a job without starting an agent or modifying its workspace.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io;
@@ -13,6 +14,7 @@ use thiserror::Error;
 #[serde(deny_unknown_fields)]
 struct Job {
     agent: String,
+    image: Option<String>,
     workspace: Workspace,
     #[serde(default)]
     limits: Limits,
@@ -36,6 +38,8 @@ pub(super) struct Limits {
 #[serde(deny_unknown_fields)]
 struct Workspace {
     path: PathBuf,
+    #[serde(default)]
+    references: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -46,6 +50,12 @@ pub(super) enum Error {
     Parse(PathBuf, #[source] toml::de::Error),
     #[error("expected agent to be 'claude' or 'codex', got {0:?}")]
     Agent(String),
+    #[error("image must be a nonempty Docker image name without whitespace or a leading dash")]
+    Image,
+    #[error("invalid reference name {0:?}, use letters, digits, hyphens or underscores")]
+    Name(String),
+    #[error("reference {0:?} is not an accessible directory: {1}")]
+    Reference(String, PathBuf),
     #[error("limits.swap_gib requires limits.memory_gib")]
     SwapWithoutMemory,
     #[error("workspace.path must not be empty")]
@@ -60,6 +70,10 @@ pub(super) enum Error {
 
 /// Validated inputs for a sandbox.
 pub(super) struct CheckedJob {
+    /// Local image containing the job's tools.
+    pub image: String,
+    /// Named directories mounted read-only under /refs.
+    pub references: BTreeMap<String, PathBuf>,
     /// Project directory resolved relative to the job.
     pub workspace: PathBuf,
     /// Task instructions in the job directory.
@@ -86,14 +100,37 @@ pub(super) fn check(dir: &Path) -> Result<CheckedJob, Error> {
         return Err(Error::SwapWithoutMemory);
     }
 
+    let image = job.image.unwrap_or_else(|| "alpine:3.23".into());
+    if image.is_empty()
+        || image.starts_with('-')
+        || image.contains(char::is_whitespace)
+        || image.contains(char::is_control)
+    {
+        return Err(Error::Image);
+    }
+
+    let mut references = job.workspace.references;
+    for (name, path) in &mut references {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(Error::Name(name.clone()));
+        }
+        if !path.as_os_str().is_empty() {
+            *path = resolve(dir, path)?;
+        }
+        if !path.is_dir() {
+            return Err(Error::Reference(name.clone(), path.clone()));
+        }
+    }
+
     let path = job.workspace.path;
     if path.as_os_str().is_empty() {
         return Err(Error::EmptyPath);
     }
-    let workspace = match path.strip_prefix("~") {
-        Ok(rest) => env::home_dir().ok_or(Error::NoHome)?.join(rest),
-        Err(_) => dir.join(path),
-    };
+    let workspace = resolve(dir, &path)?;
     if !workspace.is_dir() {
         return Err(Error::Workspace(workspace));
     }
@@ -103,8 +140,22 @@ pub(super) fn check(dir: &Path) -> Result<CheckedJob, Error> {
         return Err(Error::Prompt(prompt));
     }
     Ok(CheckedJob {
+        image,
+        references,
         workspace,
         prompt,
         limits: job.limits,
     })
+}
+
+/// Resolve a manifest path against the job directory.
+///
+/// # Errors
+///
+/// Returns an error if the home directory cannot be found for a tilde path.
+fn resolve(dir: &Path, path: &Path) -> Result<PathBuf, Error> {
+    match path.strip_prefix("~") {
+        Ok(rest) => Ok(env::home_dir().ok_or(Error::NoHome)?.join(rest)),
+        Err(_) => Ok(dir.join(path)),
+    }
 }

@@ -68,6 +68,11 @@ pub(super) fn shell(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> 
             "/source"
         }
     };
+    for (name, path) in &job.references {
+        docker
+            .arg("--mount")
+            .arg(mount(path, &format!("/refs/{name}"))?);
+    }
     docker.args([
         "--network=none",
         "--read-only",
@@ -78,8 +83,8 @@ pub(super) fn shell(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> 
         &mount(&job.workspace, project)?,
         "--mount",
         &mount(&job.prompt, "/PROMPT.md")?,
-        "alpine:3.23",
-        "/bin/sh",
+        "--entrypoint=/bin/sh",
+        &job.image,
     ]);
     match mode {
         Mode::ReadOnly => {}

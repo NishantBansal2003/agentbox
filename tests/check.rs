@@ -169,8 +169,8 @@ fn shell_read_only_inputs() {
             &project,
             "--mount",
             &prompt,
+            "--entrypoint=/bin/sh",
             "alpine:3.23",
-            "/bin/sh",
         ]);
         if target == "/source" {
             expected.extend(["-c", "cp -RP /source/. /workspace/ && exec /bin/sh"]);
@@ -346,5 +346,46 @@ fn shell_resource_limits() {
                     || arg.starts_with("--pids")
             });
         assert_eq!(flags.collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn shell_local_image_and_references() {
+    // Two tools can consult the same reference using different path spellings.
+    let home = job();
+    let base = home.path().canonicalize().unwrap();
+    record_docker(&base);
+    fs::create_dir(base.join("my docs")).unwrap();
+    let manifest = format!(
+        "image = 'tools:1'\n{VALID}\n[workspace.references]\napi_v1 = '../my docs'\napi-2 = '~/my docs'"
+    );
+    fs::write(base.join("job/job.toml"), manifest).unwrap();
+    let output = run(&home, &["shell", "job"]);
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    let args = String::from_utf8(output.stdout).unwrap();
+    assert!(args.ends_with("--entrypoint=/bin/sh\ntools:1\n"));
+    for name in ["api_v1", "api-2"] {
+        assert!(args.contains(&format!(
+            "--mount\ntype=bind,src={}/my docs,dst=/refs/{name},readonly,bind-recursive=disabled\n",
+            base.display()
+        )));
+    }
+}
+
+#[test]
+fn check_invalid_sandbox_inputs() {
+    // Reject option-like images and references that escape their mount directory.
+    let home = job();
+    for image in ["", "--privileged", "a b", r"a\u007f"] {
+        let output = check(&home, &format!("image = \"{image}\"\n{VALID}"));
+        assert!(failure(&output).contains("image must be"), "{output:?}");
+    }
+    for name in ["", "../project", "a,b", "docs/x"] {
+        let output = check(&home, &format!("{VALID}\nreferences.'{name}' = '.'"));
+        assert!(failure(&output).contains("invalid reference name"));
+    }
+    for path in ["", "missing", "PROMPT.md"] {
+        let output = check(&home, &format!("{VALID}\nreferences.docs = '{path}'"));
+        assert!(failure(&output).contains("not an accessible directory"));
     }
 }

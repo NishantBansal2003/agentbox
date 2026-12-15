@@ -30,6 +30,29 @@ starting with `~/` also work.
 The check verifies that `PROMPT.md` is a file. It does not evaluate the
 instructions or check whether the agent is installed.
 
+## Choose tools and references
+
+Set `image` before the first table in `job.toml` to use a trusted local
+image. The default is `alpine:3.23`. Agentbox never pulls an image and
+overrides its entrypoint with `/bin/sh`. Writable modes also need
+`cp -RP`, `mktemp` and `mv -T`.
+
+```toml
+agent = "claude"
+image = "tools:1"
+
+[workspace]
+path = "../myproject"
+
+[workspace.references]
+docs = "../project-docs"
+examples = "~/examples"
+```
+
+Each optional reference is a read-only directory under `/refs`, such
+as `/refs/docs`. Names accept ASCII letters, digits, hyphens and
+underscores. Paths resolve the same way as the project directory.
+
 ## Inspect a job
 
 Use a local Docker daemon. Pull Alpine once, then open a shell from the
