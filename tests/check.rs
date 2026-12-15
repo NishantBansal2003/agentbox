@@ -107,12 +107,15 @@ fn usage_invalid_arguments() {
         &["check"][..],
         &["check", "job", "extra"],
         &["other", "job"],
+        &["check", "--copy", "job"],
+        &["shell", "--copy"],
+        &["shell", "--unknown", "job"],
     ] {
         let output = run(&home, args);
         assert_eq!(output.status.code(), Some(2));
         assert_eq!(
             output.stderr,
-            b"usage: agentbox <check|shell> <job-directory>\n"
+            b"usage: agentbox check <job-directory>\n       agentbox shell [--copy] <job-directory>\n"
         );
     }
 }
@@ -131,34 +134,42 @@ fn shell_read_only_inputs() {
         VALID.replace("project", "../my project"),
     )
     .unwrap();
-    let output = run(&home, &["shell", "job"]);
-    assert_eq!(output.status.code(), Some(17), "{output:?}");
     let base = dir.display();
-    let args = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(
-        args.lines().collect::<Vec<_>>(),
-        [
-            "run",
-            "--rm",
-            "--pull=never",
-            "--interactive",
+    for (args, target) in [
+        (&["shell", "job"][..], "/workspace"),
+        (&["shell", "--copy", "job"], "/source"),
+    ] {
+        let output = run(&home, args);
+        assert_eq!(output.status.code(), Some(17), "{output:?}");
+        let actual = String::from_utf8(output.stdout).unwrap();
+        let mut expected = vec!["run", "--rm", "--pull=never", "--interactive"];
+        if target == "/source" {
+            expected.push("--tmpfs=/workspace:exec,nosuid,nodev");
+        }
+        let project = format!(
+            "type=bind,src={base}/my project,dst={target},readonly,bind-recursive=disabled"
+        );
+        let prompt = format!(
+            "type=bind,src={base}/job/PROMPT.md,dst=/PROMPT.md,readonly,bind-recursive=disabled"
+        );
+        expected.extend([
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--workdir=/workspace",
             "--mount",
-            &format!(
-                "type=bind,src={base}/my project,dst=/workspace,readonly,bind-recursive=disabled"
-            ),
+            &project,
             "--mount",
-            &format!(
-                "type=bind,src={base}/job/PROMPT.md,dst=/PROMPT.md,readonly,bind-recursive=disabled"
-            ),
+            &prompt,
             "alpine:3.23",
             "/bin/sh",
-        ]
-    );
+        ]);
+        if target == "/source" {
+            expected.extend(["-c", "cp -RP /source/. /workspace/ && exec /bin/sh"]);
+        }
+        assert_eq!(actual.lines().collect::<Vec<_>>(), expected);
+    }
 }
 
 #[test]

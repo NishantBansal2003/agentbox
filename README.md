@@ -40,8 +40,19 @@ docker pull alpine:3.23
 cargo run -- shell ./my-job
 ```
 
-The shell validates the job first and starts in `/workspace`. The project
-and `/PROMPT.md` are read-only bind mounts. Nested mounts are excluded.
+The shell validates the job first and starts in `/workspace`. By default
+the project is read-only. To experiment on a writable copy, run
+
+```sh
+cargo run -- shell --copy ./my-job
+```
+
+**Edits disappear when the shell exits.** Each run copies the project,
+including hidden files, from read-only `/source` into a fresh `tmpfs`
+at `/workspace`. The copy must fit in that memory-backed filesystem.
+If copying fails, the shell does not start.
+
+In both modes, `/PROMPT.md` is read-only and nested mounts are excluded.
 Docker runs without external networking, drops all capabilities and
 removes the container on exit. The shell also accepts piped commands.
 

@@ -17,17 +17,23 @@ pub(super) enum Error {
     Mount(PathBuf),
 }
 
-/// Build a shell command with only the workspace and prompt mounted.
+/// Build a shell with read-only inputs and an optional temporary project copy.
 ///
 /// # Errors
 ///
 /// Returns an error if either input cannot be resolved or encoded.
-pub(super) fn shell(paths: &Paths) -> Result<Command, Error> {
+pub(super) fn shell(paths: &Paths, copy: bool) -> Result<Command, Error> {
     let mut docker = Command::new("docker");
     docker.args(["run", "--rm", "--pull=never", "--interactive"]);
     if io::stdin().is_terminal() {
         docker.arg("--tty");
     }
+    let project = if copy {
+        docker.arg("--tmpfs=/workspace:exec,nosuid,nodev");
+        "/source"
+    } else {
+        "/workspace"
+    };
     docker.args([
         "--network=none",
         "--read-only",
@@ -35,12 +41,16 @@ pub(super) fn shell(paths: &Paths) -> Result<Command, Error> {
         "--security-opt=no-new-privileges",
         "--workdir=/workspace",
         "--mount",
-        &mount(&paths.workspace, "/workspace")?,
+        &mount(&paths.workspace, project)?,
         "--mount",
         &mount(&paths.prompt, "/PROMPT.md")?,
         "alpine:3.23",
         "/bin/sh",
     ]);
+    if copy {
+        // Only start the interactive shell once the entire project is copied.
+        docker.args(["-c", "cp -RP /source/. /workspace/ && exec /bin/sh"]);
+    }
     Ok(docker)
 }
 
