@@ -23,6 +23,8 @@ pub(super) enum Error {
     Metadata,
     #[error("cannot resume a job in state {0}")]
     Resume(String),
+    #[error("login requires hosted = true in job.toml")]
+    Offline,
 }
 
 /// Where the shell works on the project.
@@ -34,16 +36,18 @@ pub(super) enum Mode<'a> {
     Copy,
     /// Store a copy in a volume specific to this job directory.
     Persist(&'a Path),
+    /// Authenticate the selected CLI without mounting any job files.
+    Login(&'a Path),
     /// Run one agent in the background with a persistent project.
     Start(&'a Path),
 }
 
-/// Build a container command with read-only host inputs.
+/// Configure Docker isolation, resource limits and the agent home.
 ///
 /// # Errors
 ///
 /// Returns an error if either input cannot be resolved or encoded.
-pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
+fn container(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
     let mut docker = Command::new("docker");
     if let Mode::Start(dir) = mode {
         let name = job_name(dir)?;
@@ -57,7 +61,6 @@ pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
             "--label",
             &format!("agentbox.job={name}"),
             "--tmpfs=/tmp:nosuid,nodev",
-            "--env=HOME=/workspace/home",
             "--env=AGENTBOX_OUT=/workspace/out",
         ]);
     } else {
@@ -80,7 +83,57 @@ pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
         docker.arg(format!("--pids-limit={pids}"));
     }
 
+    if let Mode::Login(dir) | Mode::Start(dir) = mode {
+        if job.hosted {
+            let volume = volume_name(dir, &job.workspace)?;
+            docker.args([
+                "--network=bridge",
+                "--env=HOME=/agent-home",
+                "--mount",
+                &format!(
+                    "type=volume,src={volume}-{}-home,dst=/agent-home,volume-nocopy",
+                    job.agent
+                ),
+            ]);
+        } else if matches!(mode, Mode::Login(_)) {
+            return Err(Error::Offline);
+        } else {
+            docker.args(["--env=HOME=/workspace/home", "--network=none"]);
+        }
+    } else {
+        docker.arg("--network=none");
+    }
+    docker.args([
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+    ]);
+    Ok(docker)
+}
+
+/// Mount the inputs needed by this command and select its entry point.
+///
+/// # Errors
+///
+/// Returns an error if Docker cannot represent a job path or login is offline.
+pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
+    let mut docker = container(job, mode)?;
     let project = match mode {
+        Mode::Login(_) => {
+            docker.args([
+                "--tmpfs=/tmp:nosuid,nodev",
+                "--log-driver=none",
+                "--workdir=/tmp",
+                &format!("--entrypoint={}", job.agent),
+                &job.image,
+            ]);
+            if job.agent == "claude" {
+                docker.args(["auth", "login"]);
+            } else {
+                docker.args(["login", "--device-auth"]);
+            }
+            return Ok(docker);
+        }
         Mode::ReadOnly => "/workspace",
         Mode::Copy => {
             docker.arg("--tmpfs=/workspace:exec,nosuid,nodev");
@@ -101,10 +154,6 @@ pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
             .arg(mount(path, &format!("/refs/{name}"))?);
     }
     docker.args([
-        "--network=none",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
         "--workdir=/workspace",
         "--mount",
         &mount(&job.workspace, project)?,
@@ -114,7 +163,7 @@ pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
         &job.image,
     ]);
     match mode {
-        Mode::ReadOnly => {}
+        Mode::ReadOnly | Mode::Login(_) => {}
         Mode::Copy => {
             docker.args(["-c", "cp -RP /source/. /workspace/ && exec /bin/sh"]);
         }

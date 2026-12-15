@@ -120,7 +120,7 @@ fn usage_invalid_arguments() {
         assert_eq!(output.status.code(), Some(2));
         assert_eq!(
             output.stderr,
-            b"usage: agentbox <check|start|stop|resume|status> <job-directory>\n       agentbox logs [-f|--follow] <job-directory>\n       agentbox shell [--copy|--persist] <job-directory>\n"
+            b"usage: agentbox <check|login|start|stop|resume|status> <job-directory>\n       agentbox logs [-f|--follow] <job-directory>\n       agentbox shell [--copy|--persist] <job-directory>\n"
         );
     }
 }
@@ -152,9 +152,6 @@ fn shell_read_only_inputs() {
         assert_eq!(output.status.code(), Some(17), "{output:?}");
         let actual = String::from_utf8(output.stdout).unwrap();
         let mut expected = vec!["run", "--rm", "--pull=never", "--interactive"];
-        if target == "/source" {
-            expected.push("--tmpfs=/workspace:exec,nosuid,nodev");
-        }
         let project = format!(
             "type=bind,src={base}/my project,dst={target},readonly,bind-recursive=disabled"
         );
@@ -166,6 +163,11 @@ fn shell_read_only_inputs() {
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
+        ]);
+        if target == "/source" {
+            expected.push("--tmpfs=/workspace:exec,nosuid,nodev");
+        }
+        expected.extend([
             "--workdir=/workspace",
             "--mount",
             &project,
@@ -528,4 +530,48 @@ fn start_completion_marker() {
     assert_eq!(turn("exit 23").status.code(), Some(1));
     assert!(turn("touch \"$AGENTBOX_OUT/DONE\"").status.success());
     assert!(turn("exit 23").status.success());
+}
+
+#[test]
+fn login_hosted_job() {
+    // Login shares only the selected agent's home with its background container.
+    let home = job();
+    record_docker(home.path());
+    let args = |action| {
+        let output = run(&home, &[action, "job"]);
+        assert_eq!(output.status.code(), Some(17), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(check(&home, VALID).status.success());
+    assert_eq!(
+        failure(&run(&home, &["login", "job"])),
+        "error: login requires hosted = true in job.toml\n"
+    );
+    for (agent, command) in [("claude", "auth\nlogin"), ("codex", "login\n--device-auth")] {
+        let manifest = format!(
+            "hosted = true\n{}\nreferences.docs = '.'",
+            VALID.replace("claude", agent)
+        );
+        assert!(check(&home, &manifest).status.success());
+        let login = args("login");
+        assert!(login.ends_with(&format!("--entrypoint={agent}\nalpine:3.23\n{command}\n")));
+        assert!(login.contains("--log-driver=none"));
+        assert!(!login.contains("type=bind"));
+        assert_eq!(login.matches("type=volume").count(), 1);
+        let volume = login
+            .lines()
+            .find(|s| s.starts_with("type=volume"))
+            .unwrap();
+        assert!(volume.ends_with(&format!("-{agent}-home,dst=/agent-home,volume-nocopy")));
+        let start = args("start");
+        assert!(start.contains(volume));
+        for command in [login, start] {
+            assert!(command.contains("--network=bridge\n--env=HOME=/agent-home"));
+            assert!(!command.contains("--network=none"));
+        }
+        let shell = run(&home, &["shell", "--persist", "job"]);
+        let shell = String::from_utf8(shell.stdout).unwrap();
+        assert!(shell.contains("--network=none"));
+        assert!(!shell.contains("/agent-home"));
+    }
 }

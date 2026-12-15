@@ -27,6 +27,7 @@ fn main() -> ExitCode {
             return execute(sandbox::manage(dir, "follow"));
         }
         (Some("check"), []) => None,
+        (Some("login"), []) => Some(Mode::Login(dir)),
         (Some("start"), []) => Some(Mode::Start(dir)),
         (Some("shell"), []) => Some(Mode::ReadOnly),
         (Some("shell"), [flag]) if flag == "--copy" => Some(Mode::Copy),
@@ -61,7 +62,7 @@ fn execute(result: Result<Option<Command>, sandbox::Error>) -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: agentbox <check|start|stop|resume|status> <job-directory>\n       agentbox logs [-f|--follow] <job-directory>\n       agentbox shell [--copy|--persist] <job-directory>"
+        "usage: agentbox <check|login|start|stop|resume|status> <job-directory>\n       agentbox logs [-f|--follow] <job-directory>\n       agentbox shell [--copy|--persist] <job-directory>"
     );
     ExitCode::from(2)
 }

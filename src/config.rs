@@ -15,6 +15,8 @@ use thiserror::Error;
 struct Job {
     agent: String,
     image: Option<String>,
+    #[serde(default)]
+    hosted: bool,
     workspace: Workspace,
     #[serde(default)]
     limits: Limits,
@@ -72,6 +74,8 @@ pub(super) enum Error {
 pub(super) struct CheckedJob {
     /// Agent CLI selected for this job.
     pub agent: String,
+    /// Allow the agent to use the network and its own provider login.
+    pub hosted: bool,
     /// Local image containing the job's tools.
     pub image: String,
     /// Named directories mounted read-only under /refs.
@@ -143,6 +147,7 @@ pub(super) fn check(dir: &Path) -> Result<CheckedJob, Error> {
     }
     Ok(CheckedJob {
         agent: job.agent,
+        hosted: job.hosted,
         image,
         references,
         workspace,

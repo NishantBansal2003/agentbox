@@ -1,8 +1,7 @@
 # agentbox
 
 Agentbox runs one command-line coding agent per job in a local Docker
-container. The runtime is offline. It requires an image with an agent
-that works without an external service.
+container. Jobs are offline by default.
 
 ## Check a job
 
@@ -54,12 +53,27 @@ Each optional reference is a read-only directory under `/refs`, such
 as `/refs/docs`. Names accept ASCII letters, digits, hyphens and
 underscores. Paths resolve the same way as the project directory.
 
+## Sign in for hosted jobs
+
+For a trusted job, set `hosted = true` at the top of `job.toml`. Then run
+`cargo run -- login ./my-job` and follow the provider's instructions.
+Agentbox invokes `claude auth login` or `codex login --device-auth` in
+the configured image without mounting the source, references or prompt.
+The CLI stores its login in a Docker home volume specific to the job,
+source and provider. Use a trusted image that writes login state under
+`$HOME`. To renew the login, stop the job and run login again.
+
+Hosted login and agent containers have ordinary Docker bridge network
+access, including destinations beyond the provider. The agent and the
+programs it runs can read its home. Interactive shells stay offline and
+do not mount that home. Agentbox does not import host credentials.
+Removing the project volume does not remove the separate login volume.
+
 ## Run a background job
 
 Set `image` to a trusted local image providing the selected `claude` or
 `codex` executable. The default Alpine shell image has neither. Agentbox
-does not install clients, forward host logins or provide access to hosted
-models. The image user must be able to write to the workspace volume.
+does not install clients. The image user must be able to write to the workspace volume.
 
 ```sh
 cargo run -- start ./my-job
@@ -80,8 +94,8 @@ and timestamps for the latest invocation.
 
 Each invocation passes `PROMPT.md` on stdin to Claude Code in print mode
 or Codex in exec mode, requesting JSON events. The agent runs in
-`/workspace/project`. Its home and output directory live in the same
-persistent volume at `/workspace/home` and `/workspace/out`.
+`/workspace/project`. Its home is `/agent-home` for hosted jobs and
+`/workspace/home` otherwise. Output persists at `/workspace/out`.
 
 Tell the agent in the prompt to record its progress and write
 `$AGENTBOX_OUT/DONE` only after completing the task. A successful exit
@@ -164,7 +178,7 @@ Docker host's cgroup support.
 ## Shell restrictions
 
 In all modes, `/PROMPT.md` is read-only and nested mounts are excluded.
-Docker runs without external networking, drops all capabilities and
+Docker drops all capabilities and
 removes interactive shell containers on exit. Background containers stay
 available for inspection. The shell also accepts piped commands.
 
