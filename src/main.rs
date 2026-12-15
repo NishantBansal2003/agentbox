@@ -25,8 +25,8 @@ fn main() -> ExitCode {
         _ => return usage(),
     };
 
-    let paths = match config::check(Path::new(job)) {
-        Ok(paths) => paths,
+    let job = match config::check(Path::new(job)) {
+        Ok(job) => job,
         Err(error) => {
             eprintln!("error: {error}");
             return ExitCode::FAILURE;
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
     };
 
     // Replace this process so Docker receives terminal signals directly.
-    match sandbox::shell(&paths, mode) {
+    match sandbox::shell(&job, mode) {
         Ok(mut docker) => eprintln!("error: cannot start docker: {}", docker.exec()),
         Err(error) => eprintln!("error: {error}"),
     }

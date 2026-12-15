@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::io;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -13,6 +14,22 @@ use thiserror::Error;
 struct Job {
     agent: String,
     workspace: Workspace,
+    #[serde(default)]
+    limits: Limits,
+}
+
+/// Optional Docker resource limits for a job.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Limits {
+    /// Physical memory allowance in GiB.
+    pub memory_gib: Option<NonZeroU16>,
+    /// Additional swap space in GiB.
+    pub swap_gib: Option<u16>,
+    /// CPU quota in whole cores.
+    pub cpus: Option<NonZeroU16>,
+    /// Maximum number of tasks, including threads.
+    pub pids: Option<NonZeroU32>,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +46,8 @@ pub(super) enum Error {
     Parse(PathBuf, #[source] toml::de::Error),
     #[error("expected agent to be 'claude' or 'codex', got {0:?}")]
     Agent(String),
+    #[error("limits.swap_gib requires limits.memory_gib")]
+    SwapWithoutMemory,
     #[error("workspace.path must not be empty")]
     EmptyPath,
     #[error("cannot expand '~' without a home directory")]
@@ -39,12 +58,14 @@ pub(super) enum Error {
     Prompt(PathBuf),
 }
 
-/// Paths checked against the job manifest.
-pub(super) struct Paths {
+/// Validated inputs for a sandbox.
+pub(super) struct CheckedJob {
     /// Project directory resolved relative to the job.
     pub workspace: PathBuf,
     /// Task instructions in the job directory.
     pub prompt: PathBuf,
+    /// Resource limits for all shell modes.
+    pub limits: Limits,
 }
 
 /// Check the manifest and required paths relative to the job directory.
@@ -53,12 +74,16 @@ pub(super) struct Paths {
 ///
 /// Returns an error for an unreadable or invalid manifest, an unresolved
 /// workspace directory or a missing prompt file.
-pub(super) fn check(dir: &Path) -> Result<Paths, Error> {
+pub(super) fn check(dir: &Path) -> Result<CheckedJob, Error> {
     let manifest = dir.join("job.toml");
     let text = fs::read_to_string(&manifest).map_err(|e| Error::Read(manifest.clone(), e))?;
     let job: Job = toml::from_str(&text).map_err(|e| Error::Parse(manifest, e))?;
     if !matches!(job.agent.as_str(), "claude" | "codex") {
         return Err(Error::Agent(job.agent));
+    }
+
+    if job.limits.swap_gib.is_some() && job.limits.memory_gib.is_none() {
+        return Err(Error::SwapWithoutMemory);
     }
 
     let path = job.workspace.path;
@@ -77,5 +102,9 @@ pub(super) fn check(dir: &Path) -> Result<Paths, Error> {
     if !prompt.is_file() {
         return Err(Error::Prompt(prompt));
     }
-    Ok(Paths { workspace, prompt })
+    Ok(CheckedJob {
+        workspace,
+        prompt,
+        limits: job.limits,
+    })
 }

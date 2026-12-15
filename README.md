@@ -71,6 +71,29 @@ volume. Reusing both paths reopens the previous copy. The volume stays
 on disk after the shell exits. To discard its contents permanently,
 stop all shells using it and run `docker volume rm <volume-name>`.
 
+## Limit shell resources
+
+Add an optional `[limits]` table to `job.toml`. The same settings apply
+to every shell mode.
+
+```toml
+[limits]
+memory_gib = 16
+swap_gib = 0
+cpus = 6
+pids = 4096
+```
+
+Each setting is optional. Use positive whole numbers for memory, CPU
+quota and the process limit (including threads). Swap is additional
+space in GiB and requires a memory limit. It defaults to zero when
+memory is capped. For example, `memory_gib = 20` and `swap_gib = 2`
+allow up to 20 GiB of RAM plus 2 GiB of swap.
+
+Without this table, Agentbox leaves resource limits to Docker.
+`check` validates the settings locally. Enforcement depends on the
+Docker host's cgroup support.
+
 ## Shell restrictions
 
 In all modes, `/PROMPT.md` is read-only and nested mounts are excluded.
@@ -79,8 +102,7 @@ removes the container on exit. The shell also accepts piped commands.
 
 Choose a trusted project directory. Files in it, including hidden files,
 are visible to the shell. Read-only mounts do not prevent interaction
-with Unix sockets in that directory. The shell does not set resource
-limits. Mount paths must be UTF-8 without commas, double quotes or line
-breaks.
+with Unix sockets in that directory. Mount paths must be UTF-8 without
+commas, double quotes or line breaks.
 
 See [AGENTS.md](AGENTS.md) for contribution guidelines.

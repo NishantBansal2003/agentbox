@@ -270,3 +270,81 @@ fn shell_persistent_copy_recovery() {
         "original"
     );
 }
+
+#[test]
+fn check_invalid_limits() {
+    // A typo or invalid cap must not silently disable a requested limit.
+    let home = job();
+    for limits in [
+        "cpu = 1",
+        "cpus = 0",
+        "cpus = 1.5",
+        "pids = 0",
+        "memory_gib = 0",
+        "memory_gib = 1\nswap_gib = -1",
+    ] {
+        let output = check(&home, &format!("{VALID}\n[limits]\n{limits}"));
+        assert!(
+            failure(&output).contains("invalid job/job.toml"),
+            "{output:?}"
+        );
+    }
+    let output = check(&home, &format!("{VALID}\n[limits]\nswap_gib = 0"));
+    assert_eq!(
+        failure(&output),
+        "error: limits.swap_gib requires limits.memory_gib\n"
+    );
+}
+
+#[test]
+fn shell_resource_limits() {
+    // Jobs can bound memory alone or combine it with CPU and process quotas.
+    let home = job();
+    record_docker(home.path());
+    for (mode, limits, expected) in [
+        (
+            &["shell", "job"][..],
+            "memory_gib = 20\nswap_gib = 2",
+            vec!["--memory=20g", "--memory-swap=22g"],
+        ),
+        (
+            &["shell", "--copy", "job"],
+            "memory_gib = 16\ncpus = 6\npids = 4096",
+            vec![
+                "--memory=16g",
+                "--memory-swap=16g",
+                "--cpus=6",
+                "--pids-limit=4096",
+            ],
+        ),
+        (
+            &["shell", "--persist", "job"],
+            "memory_gib = 1\nswap_gib = 0\ncpus = 1\npids = 1",
+            vec![
+                "--memory=1g",
+                "--memory-swap=1g",
+                "--cpus=1",
+                "--pids-limit=1",
+            ],
+        ),
+        (&["shell", "job"], "cpus = 2", vec!["--cpus=2"]),
+    ] {
+        fs::write(
+            home.path().join("job/job.toml"),
+            format!("{VALID}\n[limits]\n{limits}"),
+        )
+        .unwrap();
+        let output = run(&home, mode);
+        assert_eq!(output.status.code(), Some(17), "{output:?}");
+        let args = String::from_utf8(output.stdout).unwrap();
+        let flags = args
+            .lines()
+            .take_while(|arg| *arg != "alpine:3.23")
+            .filter(|arg| {
+                arg.starts_with("--memory")
+                    || arg.starts_with("--cpus")
+                    || arg.starts_with("--pids")
+            });
+        assert_eq!(flags.collect::<Vec<_>>(), expected);
+    }
+}

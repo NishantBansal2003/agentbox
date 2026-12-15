@@ -6,7 +6,7 @@ use std::process::Command;
 
 use thiserror::Error;
 
-use crate::config::Paths;
+use crate::config::CheckedJob;
 
 /// A job input could not be represented as a Docker bind mount.
 #[derive(Debug, Error)]
@@ -33,20 +33,34 @@ pub(super) enum Mode<'a> {
 /// # Errors
 ///
 /// Returns an error if either input cannot be resolved or encoded.
-pub(super) fn shell(paths: &Paths, mode: Mode<'_>) -> Result<Command, Error> {
+pub(super) fn shell(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
     let mut docker = Command::new("docker");
     docker.args(["run", "--rm", "--pull=never", "--interactive"]);
     if io::stdin().is_terminal() {
         docker.arg("--tty");
     }
+    if let Some(memory) = job.limits.memory_gib {
+        // Docker counts RAM and swap together for --memory-swap.
+        let total = u32::from(memory.get()) + u32::from(job.limits.swap_gib.unwrap_or(0));
+        docker
+            .arg(format!("--memory={memory}g"))
+            .arg(format!("--memory-swap={total}g"));
+    }
+    if let Some(cpus) = job.limits.cpus {
+        docker.arg(format!("--cpus={cpus}"));
+    }
+    if let Some(pids) = job.limits.pids {
+        docker.arg(format!("--pids-limit={pids}"));
+    }
+
     let project = match mode {
         Mode::ReadOnly => "/workspace",
         Mode::Copy => {
             docker.arg("--tmpfs=/workspace:exec,nosuid,nodev");
             "/source"
         }
-        Mode::Persist(job) => {
-            let name = volume_name(job, &paths.workspace)?;
+        Mode::Persist(dir) => {
+            let name = volume_name(dir, &job.workspace)?;
             eprintln!("workspace volume: {name}");
             docker.arg("--mount").arg(format!(
                 "type=volume,src={name},dst=/workspace,volume-nocopy"
@@ -61,9 +75,9 @@ pub(super) fn shell(paths: &Paths, mode: Mode<'_>) -> Result<Command, Error> {
         "--security-opt=no-new-privileges",
         "--workdir=/workspace",
         "--mount",
-        &mount(&paths.workspace, project)?,
+        &mount(&job.workspace, project)?,
         "--mount",
-        &mount(&paths.prompt, "/PROMPT.md")?,
+        &mount(&job.prompt, "/PROMPT.md")?,
         "alpine:3.23",
         "/bin/sh",
     ]);
