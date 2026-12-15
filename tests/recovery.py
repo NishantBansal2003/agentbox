@@ -76,5 +76,47 @@ echo '{{"type":"system","subtype":"init","session_id":"{SESSION}"}}'
         self.assertEqual(self.turn("sleep 30", timeout=0.05), 1)
 
 
+    def test_limit_wait_and_resume(self):
+        # A manual stop and resume must honor the last recorded deadline.
+        with patch.object(runner.time, "time", return_value=1000):
+            code = self.turn("""echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1100}}'
+echo '{"type":"result","is_error":true,"result":"failed"}'
+exit 1""")
+            self.assertEqual(code, runner.LIMITED)
+            self.assertEqual(self.turn("exit 0"), runner.INCOMPLETE)
+            self.assertEqual(self.waits, [100 + runner.RESET_MARGIN])
+
+    def test_structured_errors(self):
+        # Account and quota failures require different next steps.
+        auth = """echo '{"type":"turn.failed","error":{"code":"invalid_api_key"}}'"""
+        self.assertEqual(self.turn(auth, attempts=3), runner.LOGIN)
+        self.assertEqual(self.turn("echo 'Not logged in' >&2; exit 1", attempts=3), runner.LOGIN)
+        self.assertEqual(self.waits, [])
+        with patch.object(runner.time, "time", return_value=1000):
+            code = self.turn("""echo '{"type":"turn.failed","error":{"code":"usage_limit_reached","resets_at":1300}}'""", attempts=2)
+            self.assertEqual(code, runner.LIMITED)
+            self.assertEqual(self.waits, [300 + runner.RESET_MARGIN])
+
+    def test_error_with_successful_exit(self):
+        # A failed result takes precedence over the CLI's zero exit code.
+        self.assertEqual(self.turn("""echo '{"type":"result","is_error":true}'"""), 1)
+
+    def test_transcript_is_not_a_failure(self):
+        # Project text and a successful summary can both quote errors.
+        code = self.turn("""echo '{"type":"item.completed","text":"invalid API key"}'
+echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}'
+echo '{"type":"result","is_error":false,"result":"usage limit"}'
+echo 'too many requests' >&2""")
+        self.assertEqual(code, runner.INCOMPLETE)
+
+    def test_reset_fallback(self):
+        # Never parse arbitrary numbers or reset timestamps in milliseconds.
+        self.assertEqual(runner.reset_epoch("limit reached|1900000000"), 1900000000)
+        self.assertIsNone(runner.reset_epoch("1900000000"))
+        for reset in [None, 1000, "later", 1900000000000]:
+            self.assertEqual(runner.deadline(reset, 1000), 1000 + runner.UNKNOWN_RESET)
+        self.assertEqual(runner.deadline(1001, 1000), 1001 + runner.RESET_MARGIN)
+
+
 if __name__ == "__main__":
     unittest.main()

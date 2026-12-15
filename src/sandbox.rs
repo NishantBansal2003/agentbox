@@ -300,6 +300,8 @@ pub(super) fn manage(dir: &Path, action: &str) -> Result<Option<Command>, Error>
         ("exited", _) if *oom == "true" => "out-of-memory",
         ("exited", "0") => "done",
         ("exited", "75") => "incomplete",
+        ("exited", "76") => "limited",
+        ("exited", "77") => "login-required",
         ("exited", "143" | "137") => "interrupted",
         ("exited", _) => "failed",
         _ => state,

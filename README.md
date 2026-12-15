@@ -136,6 +136,16 @@ enabled, Agentbox records the provider session ID on the project volume
 and passes it to the next invocation. If no ID was reported, the next
 invocation starts fresh. Stopping the container stops pending retries.
 
+With recovery enabled, recognized login failures stop with
+`login-required`. Sign in again before resuming. A rejected quota event
+or a recognized usage-limit error waits until two minutes after the
+reported Unix reset time. Without a usable timestamp the wait is 30
+minutes. Each invocation counts toward the budget. A quota rejection on
+the final attempt reports `limited`. A manual resume honors the saved
+deadline. The supervisor uses structured errors and failed CLI stderr,
+and ignores ordinary transcript text. Unknown failures follow the
+normal crash backoff.
+
 ## Inspect a job
 
 Use a local Docker daemon. Pull Alpine once, then open a shell from the

@@ -451,6 +451,8 @@ fi
         ("exited 137 true", "out-of-memory"),
         ("exited 143", "interrupted"),
         ("exited 75", "incomplete"),
+        ("exited 76", "limited"),
+        ("exited 77", "login-required"),
     ] {
         fs::write(dir.join("status"), format!("{state}\n")).unwrap();
         let output = run(&home, &["status", "job"]);
