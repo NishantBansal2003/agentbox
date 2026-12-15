@@ -575,3 +575,33 @@ fn login_hosted_job() {
         assert!(!shell.contains("/agent-home"));
     }
 }
+
+#[test]
+fn start_recovery() {
+    // Supervision is opt-in and its bounds must be nonzero.
+    let home = job();
+    record_docker(home.path());
+    for (attempts, timeout) in [(0, 5), (1, 0)] {
+        let manifest =
+            format!("{VALID}\n[recovery]\nattempts = {attempts}\ntimeout_seconds = {timeout}");
+        assert!(failure(&check(&home, &manifest)).contains("invalid job/job.toml"));
+    }
+    for (setting, mode) in [("", "fresh"), ("resume_session = true", "resume")] {
+        let manifest = format!("{VALID}\n[recovery]\nattempts = 1\ntimeout_seconds = 5\n{setting}");
+        assert!(check(&home, &manifest).status.success());
+        let output = run(&home, &["start", "job"]);
+        let args = String::from_utf8(output.stdout).unwrap();
+        assert!(args.contains("exec python3 -I -u -c \"$@\""));
+        assert!(args.contains(&format!("\n1\n5\n{mode}\nclaude\n")));
+    }
+}
+
+#[test]
+fn supervisor_offline_fixtures() {
+    // Exercise the same supervisor source that gets embedded into the binary.
+    let output = Command::new("python3")
+        .args(["-I", "-B", "tests/recovery.py"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}

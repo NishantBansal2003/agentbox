@@ -18,8 +18,22 @@ struct Job {
     #[serde(default)]
     hosted: bool,
     workspace: Workspace,
+    recovery: Option<Recovery>,
     #[serde(default)]
     limits: Limits,
+}
+
+/// Bounded retries for a background job.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Recovery {
+    /// Maximum invocations per start or manual resume.
+    pub attempts: NonZeroU16,
+    /// Wall-clock budget for each individual invocation.
+    pub timeout_seconds: NonZeroU32,
+    /// Continue the recorded provider conversation when available.
+    #[serde(default)]
+    pub resume_session: bool,
 }
 
 /// Optional Docker resource limits for a job.
@@ -84,6 +98,8 @@ pub(super) struct CheckedJob {
     pub workspace: PathBuf,
     /// Task instructions in the job directory.
     pub prompt: PathBuf,
+    /// Optional session supervisor settings.
+    pub recovery: Option<Recovery>,
     /// Resource limits for all shell modes.
     pub limits: Limits,
 }
@@ -152,6 +168,7 @@ pub(super) fn check(dir: &Path) -> Result<CheckedJob, Error> {
         references,
         workspace,
         prompt,
+        recovery: job.recovery,
         limits: job.limits,
     })
 }

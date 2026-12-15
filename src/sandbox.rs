@@ -171,7 +171,23 @@ pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
             docker.args(["-ec", &format!("{PREPARE}\nexec /bin/sh")]);
         }
         Mode::Start(_) => {
-            docker.args(["-ec", &format!("{PREPARE}\n{RUN}"), "agentbox"]);
+            if let Some(policy) = &job.recovery {
+                docker.args([
+                    "-ec",
+                    &format!("{PREPARE}\nexec python3 -I -u -c \"$@\""),
+                    "agentbox",
+                    include_str!("runner.py"),
+                    &policy.attempts.to_string(),
+                    &policy.timeout_seconds.to_string(),
+                    if policy.resume_session {
+                        "resume"
+                    } else {
+                        "fresh"
+                    },
+                ]);
+            } else {
+                docker.args(["-ec", &format!("{PREPARE}\n{RUN}"), "agentbox"]);
+            }
             if job.agent == "claude" {
                 docker.args([
                     "claude",

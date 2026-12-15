@@ -105,11 +105,36 @@ report `interrupted` unless Docker reports an out-of-memory kill.
 
 `resume` restarts an unfinished container with the original Docker
 configuration. It launches a fresh CLI process using the saved files.
-There is no automatic retry or conversation replay. To inspect files
+By default each start or resume runs one turn. To inspect files
 after a stop, use `shell --persist` with the same job and source paths.
 To change container settings, remove the stopped container with
 `docker rm <container-id>` before starting again. This removes the
 container's logs and retains the named volume, including any DONE file.
+
+## Continue unfinished jobs
+
+To opt into automatic recovery, add the following table to `job.toml`.
+The job image then needs Python 3.10 or newer. The supervisor ships
+inside the Agentbox binary and uses only the Python standard library.
+
+```toml
+[recovery]
+attempts = 8
+timeout_seconds = 3600
+resume_session = true
+```
+
+The two positive integers are required when the table is present.
+Each manual start or resume gets a new invocation budget. A timeout
+kills the invocation's process group. Failed turns wait one minute,
+doubling up to 30 minutes. A successful turn without DONE waits ten
+seconds. After three consecutive turns under two minutes without an
+update to `$AGENTBOX_OUT/PROGRESS.md`, that wait rises to 30 minutes.
+
+By default each turn uses a fresh conversation. With `resume_session`
+enabled, Agentbox records the provider session ID on the project volume
+and passes it to the next invocation. If no ID was reported, the next
+invocation starts fresh. Stopping the container stops pending retries.
 
 ## Inspect a job
 
