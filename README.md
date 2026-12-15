@@ -3,6 +3,24 @@
 Agentbox runs one command-line coding agent per job in a local Docker
 container. Jobs are offline by default.
 
+## Build the local workbench
+
+The optional [workbench image](images/workbench/Dockerfile) includes
+Python, Git, CA certificates and both agent CLIs. On Linux with a local
+Docker daemon, standalone Linux executables in `~/.local/bin` and GNU
+tar, run this from the repository root.
+
+```sh
+tar --dereference --create --file=- -C images/workbench Dockerfile \
+    -C "$HOME/.local/bin" claude codex | docker build -t agentbox-workbench:local -
+```
+
+The build context contains only the Dockerfile and those two executables.
+Use native binaries for the target architecture. Package-manager wrapper
+scripts that need other files on the host will not work. The build
+checks both versions offline. Rebuild after upgrading the host CLIs.
+Set `image = "agentbox-workbench:local"` above `[workspace]` to use it.
+
 ## Check a job
 
 Create a directory containing `PROMPT.md` and `job.toml`. Put the task
@@ -39,7 +57,7 @@ overrides its entrypoint with `/bin/sh`. Writable modes also need
 
 ```toml
 agent = "claude"
-image = "tools:1"
+image = "agentbox-workbench:local"
 
 [workspace]
 path = "../myproject"
@@ -73,7 +91,8 @@ Removing the project volume does not remove the separate login volume.
 
 Set `image` to a trusted local image providing the selected `claude` or
 `codex` executable. The default Alpine shell image has neither. Agentbox
-does not install clients. The image user must be able to write to the workspace volume.
+does not install clients at runtime. The image user must be able to
+write to the workspace volume.
 
 ```sh
 cargo run -- start ./my-job
@@ -231,9 +250,9 @@ Docker host's cgroup support.
 
 ## Shell restrictions
 
-In all modes, `/PROMPT.md` is read-only and nested mounts are excluded.
-Docker drops all capabilities and
-removes interactive shell containers on exit. Background containers stay
+The agent and inspection shells mount `/PROMPT.md` read-only and exclude
+nested mounts. Docker drops all capabilities and removes interactive
+shell containers on exit. Background containers stay
 available for inspection. The shell also accepts piped commands.
 
 Choose a trusted project directory. Files in it, including hidden files,
