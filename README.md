@@ -52,7 +52,28 @@ including hidden files, from read-only `/source` into a fresh `tmpfs`
 at `/workspace`. The copy must fit in that memory-backed filesystem.
 If copying fails, the shell does not start.
 
-In both modes, `/PROMPT.md` is read-only and nested mounts are excluded.
+## Keep edits between shells
+
+Run this command again to reopen the same writable copy.
+
+```sh
+cargo run -- shell --persist ./my-job
+```
+
+The first run copies the project into `/workspace/project` in a Docker
+volume. Later runs start there with your edits intact. Changes in the
+original project remain visible at `/source` and are never merged into
+the copy. If the initial copy fails, the next run retries from scratch.
+
+Agentbox prints the volume name. It depends on the canonical paths of
+the job and source directories. Moving either selects a different
+volume. Reusing both paths reopens the previous copy. The volume stays
+on disk after the shell exits. To discard its contents permanently,
+stop all shells using it and run `docker volume rm <volume-name>`.
+
+## Shell restrictions
+
+In all modes, `/PROMPT.md` is read-only and nested mounts are excluded.
 Docker runs without external networking, drops all capabilities and
 removes the container on exit. The shell also accepts piped commands.
 

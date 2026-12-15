@@ -109,15 +109,24 @@ fn usage_invalid_arguments() {
         &["other", "job"],
         &["check", "--copy", "job"],
         &["shell", "--copy"],
+        &["shell", "--persist"],
+        &["shell", "--copy", "--persist", "job"],
+        &["check", "--persist", "job"],
         &["shell", "--unknown", "job"],
     ] {
         let output = run(&home, args);
         assert_eq!(output.status.code(), Some(2));
         assert_eq!(
             output.stderr,
-            b"usage: agentbox check <job-directory>\n       agentbox shell [--copy] <job-directory>\n"
+            b"usage: agentbox check <job-directory>\n       agentbox shell [--copy|--persist] <job-directory>\n"
         );
     }
+}
+
+fn record_docker(dir: &std::path::Path) {
+    let docker = dir.join("docker");
+    fs::write(&docker, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 17\n").unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
@@ -125,9 +134,7 @@ fn shell_read_only_inputs() {
     // Record the Docker arguments without requiring a daemon or a terminal.
     let home = job();
     let dir = home.path().canonicalize().unwrap();
-    let docker = dir.join("docker");
-    fs::write(&docker, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 17\n").unwrap();
-    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+    record_docker(&dir);
     fs::rename(dir.join("job/project"), dir.join("my project")).unwrap();
     fs::write(
         dir.join("job/job.toml"),
@@ -190,4 +197,76 @@ fn shell_invalid_inputs() {
     }
     fs::write(dir.join("job.toml"), VALID).unwrap();
     assert!(failure(&shell()).contains("cannot start docker"));
+}
+
+#[test]
+fn shell_persistent_volume_identity() {
+    // Reopening a job through a different spelling must preserve its edits.
+    let home = job();
+    let dir = home.path().canonicalize().unwrap();
+    record_docker(&dir);
+    let volume = |job: &str, project: &str| {
+        fs::write(
+            dir.join(job).join("job.toml"),
+            VALID.replace("project", project),
+        )
+        .unwrap();
+        let output = run(&home, &["shell", "--persist", job]);
+        assert_eq!(output.status.code(), Some(17), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let name = stderr
+            .trim()
+            .strip_prefix("workspace volume: agentbox-")
+            .unwrap();
+        let args = String::from_utf8(output.stdout).unwrap();
+        assert!(args.contains(&format!(
+            "--mount\ntype=volume,src=agentbox-{name},dst=/workspace,volume-nocopy\n"
+        )));
+        assert!(args.contains("dst=/source,readonly,bind-recursive=disabled"));
+        assert!(args.contains("dst=/PROMPT.md,readonly,bind-recursive=disabled"));
+        assert!(!args.contains("--tmpfs"));
+        name.to_owned()
+    };
+    fs::create_dir(dir.join("other")).unwrap();
+    fs::write(dir.join("other/PROMPT.md"), "Other job").unwrap();
+    let first = volume("job", "project");
+    assert_eq!(first, volume("job/../job", "./project"));
+    assert_ne!(first, volume("other", "../job/project"));
+    assert_ne!(first, volume("job", "../other"));
+}
+
+#[test]
+fn shell_persistent_copy_recovery() {
+    // A failed initial copy must not become the next shell's working tree.
+    let home = job();
+    let dir = home.path();
+    record_docker(dir);
+    fs::write(dir.join("job/job.toml"), VALID).unwrap();
+    let output = run(&home, &["shell", "--persist", "job"]);
+    let args = String::from_utf8(output.stdout).unwrap();
+    let (_, script) = args.split_once("\n-ec\n").unwrap();
+    let script = script.replace("/source/.", "../source/.");
+    let work = dir.join("volume");
+    fs::create_dir(&work).unwrap();
+    let open = || {
+        Command::new("/bin/sh")
+            .current_dir(&work)
+            .args(["-ec", &script])
+            .output()
+            .unwrap()
+    };
+    assert!(!open().status.success());
+    assert!(!work.join("project").exists());
+    fs::create_dir(dir.join("source")).unwrap();
+    fs::write(dir.join("source/.item"), "original").unwrap();
+    assert!(open().status.success());
+    let copy = work.join("project/.item");
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "original");
+    fs::write(&copy, "edited").unwrap();
+    assert!(open().status.success());
+    assert_eq!(fs::read_to_string(copy).unwrap(), "edited");
+    assert_eq!(
+        fs::read_to_string(dir.join("source/.item")).unwrap(),
+        "original"
+    );
 }

@@ -17,22 +17,42 @@ pub(super) enum Error {
     Mount(PathBuf),
 }
 
-/// Build a shell with read-only inputs and an optional temporary project copy.
+/// Where the shell works on the project.
+#[derive(Clone, Copy)]
+pub(super) enum Mode<'a> {
+    /// Inspect the original read-only bind mount.
+    ReadOnly,
+    /// Copy the project into temporary memory.
+    Copy,
+    /// Store a copy in a volume specific to this job directory.
+    Persist(&'a Path),
+}
+
+/// Build a shell command with read-only host inputs.
 ///
 /// # Errors
 ///
 /// Returns an error if either input cannot be resolved or encoded.
-pub(super) fn shell(paths: &Paths, copy: bool) -> Result<Command, Error> {
+pub(super) fn shell(paths: &Paths, mode: Mode<'_>) -> Result<Command, Error> {
     let mut docker = Command::new("docker");
     docker.args(["run", "--rm", "--pull=never", "--interactive"]);
     if io::stdin().is_terminal() {
         docker.arg("--tty");
     }
-    let project = if copy {
-        docker.arg("--tmpfs=/workspace:exec,nosuid,nodev");
-        "/source"
-    } else {
-        "/workspace"
+    let project = match mode {
+        Mode::ReadOnly => "/workspace",
+        Mode::Copy => {
+            docker.arg("--tmpfs=/workspace:exec,nosuid,nodev");
+            "/source"
+        }
+        Mode::Persist(job) => {
+            let name = volume_name(job, &paths.workspace)?;
+            eprintln!("workspace volume: {name}");
+            docker.arg("--mount").arg(format!(
+                "type=volume,src={name},dst=/workspace,volume-nocopy"
+            ));
+            "/source"
+        }
     };
     docker.args([
         "--network=none",
@@ -47,11 +67,43 @@ pub(super) fn shell(paths: &Paths, copy: bool) -> Result<Command, Error> {
         "alpine:3.23",
         "/bin/sh",
     ]);
-    if copy {
-        // Only start the interactive shell once the entire project is copied.
-        docker.args(["-c", "cp -RP /source/. /workspace/ && exec /bin/sh"]);
+    match mode {
+        Mode::ReadOnly => {}
+        Mode::Copy => {
+            docker.args(["-c", "cp -RP /source/. /workspace/ && exec /bin/sh"]);
+        }
+        Mode::Persist(_) => {
+            // Publish the copy only after it succeeds. An interrupted copy is never resumed.
+            docker.args([
+                "-ec",
+                r#"if [ ! -d project ]; then
+    staging=$(mktemp -d .init.XXXXXX)
+    cp -RP /source/. "$staging/"
+    mv -T "$staging" project
+fi
+cd project
+exec /bin/sh"#,
+            ]);
+        }
     }
     Ok(docker)
+}
+
+/// Derive a stable volume name from the canonical job and source paths.
+///
+/// # Errors
+///
+/// Returns an error if either path cannot be resolved.
+fn volume_name(job: &Path, source: &Path) -> Result<String, Error> {
+    let mut hash = blake3::Hasher::new();
+    for path in [job, source] {
+        let absolute = path
+            .canonicalize()
+            .map_err(|e| Error::Resolve(path.into(), e))?;
+        hash.update(absolute.as_os_str().as_encoded_bytes())
+            .update(&[0]);
+    }
+    Ok(format!("agentbox-{}", hash.finalize().to_hex()))
 }
 
 /// Encode one read-only mount without including nested mounts.
