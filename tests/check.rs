@@ -107,6 +107,8 @@ fn usage_invalid_arguments() {
         &["check"][..],
         &["check", "job", "extra"],
         &["other", "job"],
+        &["logs", "--invalid", "job"],
+        &["status", "-f", "job"],
         &["check", "--copy", "job"],
         &["shell", "--copy"],
         &["shell", "--persist"],
@@ -118,7 +120,7 @@ fn usage_invalid_arguments() {
         assert_eq!(output.status.code(), Some(2));
         assert_eq!(
             output.stderr,
-            b"usage: agentbox <check|start|stop|resume|status|logs> <job-directory>\n       agentbox shell [--copy|--persist] <job-directory>\n"
+            b"usage: agentbox <check|start|stop|resume|status> <job-directory>\n       agentbox logs [-f|--follow] <job-directory>\n       agentbox shell [--copy|--persist] <job-directory>\n"
         );
     }
 }
@@ -430,8 +432,8 @@ fn manage_job_states() {
         &docker,
         r#"#!/bin/sh
 if [ "$1" = container ]; then
-    read -r state code < status
-    printf "job-id %s %s %s\n" "$5" "$state" "$code"
+    read -r state code oom < status
+    printf "job-id %s %s %s %s begin end\n" "$5" "$state" "$code" "${oom:-false}"
 else
     echo "$@"
 fi
@@ -444,16 +446,22 @@ fi
         ("exited 0", "done"),
         ("exited 1", "failed"),
         ("exited 137", "interrupted"),
+        ("exited 137 true", "out-of-memory"),
         ("exited 143", "interrupted"),
         ("exited 75", "incomplete"),
     ] {
         fs::write(dir.join("status"), format!("{state}\n")).unwrap();
         let output = run(&home, &["status", "job"]);
         assert!(output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .starts_with(status)
+        let line = if status == "running" {
+            "running  started begin".to_string()
+        } else {
+            let code = state.split_whitespace().nth(1).unwrap();
+            format!("{status} (exit {code})  started begin  finished end")
+        };
+        assert_eq!(
+            output.stdout,
+            format!("{line}\ncontainer job-id\n").as_bytes()
         );
         let resume = run(&home, &["resume", "job"]);
         if matches!(status, "running" | "done") {
@@ -464,6 +472,10 @@ fi
         } else {
             assert_eq!(resume.stdout, b"start job-id\n");
         }
+    }
+    for option in ["-f", "--follow"] {
+        let output = run(&home, &["logs", option, "job"]);
+        assert_eq!(output.stdout, b"logs --follow job-id\n");
     }
     for action in ["stop", "logs"] {
         let output = run(&home, &[action, "job"]);
@@ -480,7 +492,7 @@ fn manage_unknown_container() {
     assert!(failure(&stop()).contains("cannot inspect job"));
     record_docker(home.path());
     assert!(failure(&stop()).contains("docker inspect failed"));
-    for response in ["invalid", "id other running 0"] {
+    for response in ["invalid", "id other running 0 false begin end"] {
         fs::write(&docker, format!("#!/bin/sh\necho '{response}'\n")).unwrap();
         assert!(failure(&stop()).contains("unexpected Docker job metadata"));
     }

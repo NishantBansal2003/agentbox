@@ -216,7 +216,7 @@ pub(super) fn manage(dir: &Path, action: &str) -> Result<Option<Command>, Error>
     let name = job_name(dir)?;
     let info = Command::new("docker")
         .args(["container", "inspect", "--format",
-            r#"{{.Id}} {{index .Config.Labels "agentbox.job"}} {{.State.Status}} {{.State.ExitCode}}"#, &name])
+            r#"{{.Id}} {{index .Config.Labels "agentbox.job"}} {{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.StartedAt}} {{.State.FinishedAt}}"#, &name])
         .output()?;
     if !info.status.success() {
         return Err(Error::Docker(
@@ -225,13 +225,14 @@ pub(super) fn manage(dir: &Path, action: &str) -> Result<Option<Command>, Error>
     }
     let text = String::from_utf8_lossy(&info.stdout);
     let fields: Vec<_> = text.split_whitespace().collect();
-    let [id, owner, state, code] = fields.as_slice() else {
+    let [id, owner, state, code, oom, started, finished] = fields.as_slice() else {
         return Err(Error::Metadata);
     };
     if *owner != name {
         return Err(Error::Metadata);
     }
     let status = match (*state, *code) {
+        ("exited", _) if *oom == "true" => "out-of-memory",
         ("exited", "0") => "done",
         ("exited", "75") => "incomplete",
         ("exited", "143" | "137") => "interrupted",
@@ -241,7 +242,12 @@ pub(super) fn manage(dir: &Path, action: &str) -> Result<Option<Command>, Error>
     let mut docker = Command::new("docker");
     match action {
         "status" => {
-            println!("{status} (exit {code})");
+            if *state == "exited" {
+                println!("{status} (exit {code})  started {started}  finished {finished}");
+            } else {
+                println!("{status}  started {started}");
+            }
+            println!("container {id}");
             return Ok(None);
         }
         "resume" if *state != "exited" || status == "done" => {
@@ -250,6 +256,7 @@ pub(super) fn manage(dir: &Path, action: &str) -> Result<Option<Command>, Error>
         "resume" => docker.arg("start"),
         "stop" => docker.arg("stop"),
         "logs" => docker.arg("logs"),
+        "follow" => docker.args(["logs", "--follow"]),
         _ => unreachable!("the CLI should validate management commands"),
     };
     docker.arg(id);

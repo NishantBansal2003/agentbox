@@ -65,6 +65,7 @@ models. The image user must be able to write to the workspace volume.
 cargo run -- start ./my-job
 cargo run -- status ./my-job
 cargo run -- logs ./my-job
+cargo run -- logs -f ./my-job
 cargo run -- stop ./my-job
 cargo run -- resume ./my-job
 ```
@@ -72,7 +73,10 @@ cargo run -- resume ./my-job
 `start` prints the container ID once Docker launches it. Check `status`
 and `logs` for the result. Docker reserves one container name per job
 directory and retains the container after exit. Logs contain the agent's
-raw output across invocations, subject to Docker log retention.
+raw output across invocations, subject to Docker log retention. Use
+`logs -f` or `logs --follow` to follow new output. Ctrl-C stops the
+viewer and leaves the job running. `status` includes the container ID
+and timestamps for the latest invocation.
 
 Each invocation passes `PROMPT.md` on stdin to Claude Code in print mode
 or Codex in exec mode, requesting JSON events. The agent runs in
@@ -83,7 +87,7 @@ Tell the agent in the prompt to record its progress and write
 `$AGENTBOX_OUT/DONE` only after completing the task. A successful exit
 with this file reports `done`. A successful exit without it reports
 `incomplete`. A failed invocation reports `failed`. Exits 137 and 143
-report `interrupted`.
+report `interrupted` unless Docker reports an out-of-memory kill.
 
 `resume` restarts an unfinished container with the original Docker
 configuration. It launches a fresh CLI process using the saved files.
