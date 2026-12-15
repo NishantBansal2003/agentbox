@@ -60,6 +60,14 @@ fn container(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
             &name,
             "--label",
             &format!("agentbox.job={name}"),
+            &format!("--label=agentbox.agent={}", job.agent),
+            &format!(
+                "--label=agentbox.title={}",
+                dir.canonicalize()?
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            ),
             "--tmpfs=/tmp:nosuid,nodev",
             "--env=AGENTBOX_OUT=/workspace/out",
         ]);
@@ -223,7 +231,7 @@ if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
 /// # Errors
 ///
 /// Returns an error if the job directory cannot be resolved.
-fn job_name(dir: &Path) -> Result<String, Error> {
+pub(super) fn job_name(dir: &Path) -> Result<String, Error> {
     let path = dir
         .canonicalize()
         .map_err(|e| Error::Resolve(dir.into(), e))?;
@@ -296,16 +304,7 @@ pub(super) fn manage(dir: &Path, action: &str) -> Result<Option<Command>, Error>
     if *owner != name {
         return Err(Error::Metadata);
     }
-    let status = match (*state, *code) {
-        ("exited", _) if *oom == "true" => "out-of-memory",
-        ("exited", "0") => "done",
-        ("exited", "75") => "incomplete",
-        ("exited", "76") => "limited",
-        ("exited", "77") => "login-required",
-        ("exited", "143" | "137") => "interrupted",
-        ("exited", _) => "failed",
-        _ => state,
-    };
+    let status = phase(state, code, *oom == "true");
     let mut docker = Command::new("docker");
     match action {
         "status" => {
@@ -328,4 +327,18 @@ pub(super) fn manage(dir: &Path, action: &str) -> Result<Option<Command>, Error>
     };
     docker.arg(id);
     Ok(Some(docker))
+}
+
+/// Report the same job phase in the CLI and the dashboard.
+pub(super) fn phase<'a>(state: &'a str, code: &str, oom: bool) -> &'a str {
+    match (state, code) {
+        ("exited", _) if oom => "out-of-memory",
+        ("exited", "0") => "done",
+        ("exited", "75") => "incomplete",
+        ("exited", "76") => "limited",
+        ("exited", "77") => "login-required",
+        ("exited", "143" | "137") => "interrupted",
+        ("exited", _) => "failed",
+        _ => state,
+    }
 }

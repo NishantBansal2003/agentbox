@@ -146,6 +146,25 @@ deadline. The supervisor uses structured errors and failed CLI stderr,
 and ignores ordinary transcript text. Unknown failures follow the
 normal crash backoff.
 
+## Monitor jobs
+
+Run `cargo run -- dash` and open <http://127.0.0.1:8765/>. The
+read-only page refreshes every 15 seconds. Pass a job directory to
+restrict the view to one job. Ctrl-C stops the dashboard only. To
+save a standalone HTML snapshot, run
+
+```sh
+cargo run -- dash --once ./my-job > job.html
+```
+
+The dashboard shows Docker state, the last reported activity, retry
+deadlines, provider reset timestamps and token counts by model. Times
+are Unix seconds with a countdown. It reads retained Docker logs on
+each refresh. Counts cover reported final results and completed turns
+only. They exclude rotated logs. Cached reads can overlap the input
+count, depending on the provider. Missing model names appear as
+**Unspecified**. No prompt, transcript or tool arguments are rendered.
+
 ## Inspect a job
 
 Use a local Docker daemon. Pull Alpine once, then open a shell from the
