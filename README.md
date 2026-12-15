@@ -1,7 +1,7 @@
 # agentbox
 
-Agentbox checks a job directory for a coding agent. It does not start
-the agent or modify the workspace.
+Agentbox validates jobs and opens a Docker shell to inspect their inputs.
+It does not run a coding agent yet.
 
 ## Check a job
 
@@ -29,5 +29,26 @@ starting with `~/` also work.
 
 The check verifies that `PROMPT.md` is a file. It does not evaluate the
 instructions or check whether the agent is installed.
+
+## Inspect a job
+
+Use a local Docker daemon. Pull Alpine once, then open a shell from the
+agentbox repository.
+
+```sh
+docker pull alpine:3.23
+cargo run -- shell ./my-job
+```
+
+The shell validates the job first and starts in `/workspace`. The project
+and `/PROMPT.md` are read-only bind mounts. Nested mounts are excluded.
+Docker runs without external networking, drops all capabilities and
+removes the container on exit. The shell also accepts piped commands.
+
+Choose a trusted project directory. Files in it, including hidden files,
+are visible to the shell. Read-only mounts do not prevent interaction
+with Unix sockets in that directory. The shell does not set resource
+limits. Mount paths must be UTF-8 without commas, double quotes or line
+breaks.
 
 See [AGENTS.md](AGENTS.md) for contribution guidelines.

@@ -1,6 +1,7 @@
-//! Exercise the check command from outside the job directory.
+//! Exercise job commands from outside the job directory.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
@@ -11,6 +12,7 @@ fn run(home: &TempDir, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_agentbox"))
         .current_dir(home.path())
         .env("HOME", home.path())
+        .env("PATH", home.path())
         .args(args)
         .output()
         .unwrap()
@@ -108,6 +110,73 @@ fn usage_invalid_arguments() {
     ] {
         let output = run(&home, args);
         assert_eq!(output.status.code(), Some(2));
-        assert_eq!(output.stderr, b"usage: agentbox check <job-directory>\n");
+        assert_eq!(
+            output.stderr,
+            b"usage: agentbox <check|shell> <job-directory>\n"
+        );
     }
+}
+
+#[test]
+fn shell_read_only_inputs() {
+    // Record the Docker arguments without requiring a daemon or a terminal.
+    let home = job();
+    let dir = home.path().canonicalize().unwrap();
+    let docker = dir.join("docker");
+    fs::write(&docker, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 17\n").unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(dir.join("job/project"), dir.join("my project")).unwrap();
+    fs::write(
+        dir.join("job/job.toml"),
+        VALID.replace("project", "../my project"),
+    )
+    .unwrap();
+    let output = run(&home, &["shell", "job"]);
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    let base = dir.display();
+    let args = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        [
+            "run",
+            "--rm",
+            "--pull=never",
+            "--interactive",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--workdir=/workspace",
+            "--mount",
+            &format!(
+                "type=bind,src={base}/my project,dst=/workspace,readonly,bind-recursive=disabled"
+            ),
+            "--mount",
+            &format!(
+                "type=bind,src={base}/job/PROMPT.md,dst=/PROMPT.md,readonly,bind-recursive=disabled"
+            ),
+            "alpine:3.23",
+            "/bin/sh",
+        ]
+    );
+}
+
+#[test]
+fn shell_invalid_inputs() {
+    // Invalid jobs and paths must fail before Docker is launched.
+    let home = job();
+    let dir = home.path().join("job");
+    let shell = || run(&home, &["shell", "job"]);
+    assert!(failure(&shell()).contains("cannot read job/job.toml"));
+    for name in ["a,b", "a\"b", "a\nb", "a\rb"] {
+        fs::create_dir(dir.join(name)).unwrap();
+        fs::write(
+            dir.join("job.toml"),
+            format!("agent = 'codex'\nworkspace.path = {name:?}"),
+        )
+        .unwrap();
+        assert!(failure(&shell()).contains("Docker mount requires"));
+    }
+    fs::write(dir.join("job.toml"), VALID).unwrap();
+    assert!(failure(&shell()).contains("cannot start docker"));
 }

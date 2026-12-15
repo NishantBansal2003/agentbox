@@ -2,7 +2,8 @@
 
 Keep the implementation simple. Read the affected code and its callers
 first. Add files, crates and dependencies only when the change uses
-them. Avoid placeholders for possible future designs. Check
+them. Feel free to add a widely used dependency when it simplifies
+the code. Avoid placeholders for possible future designs. Check
 external CLI behaviour against the version in use.
 
 For larger changes, outline the files, public APIs, dependencies and

@@ -39,13 +39,21 @@ pub(super) enum Error {
     Prompt(PathBuf),
 }
 
+/// Paths checked against the job manifest.
+pub(super) struct Paths {
+    /// Project directory resolved relative to the job.
+    pub workspace: PathBuf,
+    /// Task instructions in the job directory.
+    pub prompt: PathBuf,
+}
+
 /// Check the manifest and required paths relative to the job directory.
 ///
 /// # Errors
 ///
 /// Returns an error for an unreadable or invalid manifest, an unresolved
 /// workspace directory or a missing prompt file.
-pub(super) fn check(dir: &Path) -> Result<(), Error> {
+pub(super) fn check(dir: &Path) -> Result<Paths, Error> {
     let manifest = dir.join("job.toml");
     let text = fs::read_to_string(&manifest).map_err(|e| Error::Read(manifest.clone(), e))?;
     let job: Job = toml::from_str(&text).map_err(|e| Error::Parse(manifest, e))?;
@@ -69,5 +77,5 @@ pub(super) fn check(dir: &Path) -> Result<(), Error> {
     if !prompt.is_file() {
         return Err(Error::Prompt(prompt));
     }
-    Ok(())
+    Ok(Paths { workspace, prompt })
 }
