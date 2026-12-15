@@ -1,0 +1,63 @@
+# Working on agentbox
+
+Keep the implementation simple. Read the affected code and its callers
+first. Add files, crates and dependencies only when the change uses
+them. Avoid placeholders for possible future designs. Check
+external CLI behaviour against the version in use.
+
+For larger changes, outline the files, public APIs, dependencies and
+commit split before editing. Keep unrelated changes out of the diff.
+
+## Rust
+
+- Use Rust 2024.
+- Deny warnings and Clippy pedantic lints. Scope any justified lint
+  exception to the item that requires it and explain why.
+- Group imports by standard library, external crates and local modules.
+- Use `thiserror` for runtime errors and `log` for logging. Never log
+  credentials. Use descriptive assertions and `expect` messages for
+  broken invariants. Reserve bare `unwrap()` for tests.
+- Name and document timeouts, retry counts and limits. Keep constants
+  local to the function when only one function uses them.
+
+## Documentation
+
+- Start each module with a short `//!` summary. List modules in the
+  crate root once it has them. Document public items and fields.
+- Document error and panic conditions, including on private functions.
+  Explain non-obvious decisions in short, complete sentences.
+- Update documentation alongside code. Describe only what exists.
+  Keep design proposals out of usage instructions.
+
+## Tests and checks
+
+- Test each new behaviour in the same commit. For fixes, verify that
+  the regression test fails before the fix. Avoid redundant tests.
+- Cover boundaries and failures. Derive limits from constants and
+  assert exact validation errors. Test malformed and truncated inputs.
+- Keep tests deterministic and offline. Prefer local files and sockets.
+  Use recorded fixtures or fake agents for repeatable session tests.
+- Put unit tests in a final `#[cfg(test)] mod tests`. Name them
+  `<function>_<situation>` and describe the scenario in a short comment.
+- For Rust changes, run `taplo format --check`, `cargo fmt --all --check`,
+  `cargo clippy --all-targets --all-features -- -D warnings`, `cargo build`
+  and `cargo test`. Report skipped or failed checks. Never weaken checks
+  to get a passing result.
+- Mutation-test changed logic with `cargo mutants --in-diff <diff-file>`.
+  Manually mutate meaningful cases the tool misses.
+
+## Git
+
+Use short kebab-case branches off `master`. Never force-push `master`.
+Draft branch and commit names at handoff. Only commit when asked, using
+`git commit -s`. Keep build output and secrets out of Git.
+
+Keep each commit focused, buildable and tested. Separate preparatory
+refactors from behaviour changes. Use a subject of at most 70 characters
+without a trailing full stop, such as `docs: describe the project`. For
+tree-wide changes, omit the prefix and capitalise the first word.
+Use a body only when the reasoning needs explanation. Wrap it at 72
+columns. Omit tool attribution.
+
+Update this file in a separate `agents:` commit when lasting conventions
+change. Leave one-off decisions out.
