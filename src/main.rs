@@ -1,9 +1,9 @@
-//! Check an agentbox job or inspect it in a container.
+//! Command-line entry point for agentbox jobs.
 
 use std::env;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use crate::sandbox::Mode;
 
@@ -12,35 +12,45 @@ mod sandbox;
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let (job, mode) = match args.as_slice() {
-        [cmd, job] if cmd == "check" => (job, None),
-        [cmd, job] if cmd == "shell" && !job.as_encoded_bytes().starts_with(b"--") => {
-            (job, Some(Mode::ReadOnly))
+    let [command, options @ .., job] = args.as_slice() else {
+        return usage();
+    };
+    if job.as_encoded_bytes().starts_with(b"--") {
+        return usage();
+    }
+    let dir = Path::new(job);
+    let mode = match (command.to_str(), options) {
+        (Some(action @ ("stop" | "resume" | "status" | "logs")), []) => {
+            return execute(sandbox::manage(dir, action));
         }
-        [cmd, flag, job] if cmd == "shell" => match flag.to_str() {
-            Some("--copy") => (job, Some(Mode::Copy)),
-            Some("--persist") => (job, Some(Mode::Persist(Path::new(job)))),
-            _ => return usage(),
-        },
+        (Some("check"), []) => None,
+        (Some("start"), []) => Some(Mode::Start(dir)),
+        (Some("shell"), []) => Some(Mode::ReadOnly),
+        (Some("shell"), [flag]) if flag == "--copy" => Some(Mode::Copy),
+        (Some("shell"), [flag]) if flag == "--persist" => Some(Mode::Persist(dir)),
         _ => return usage(),
     };
-
-    let job = match config::check(Path::new(job)) {
-        Ok(job) => job,
+    match config::check(dir) {
+        Ok(job) => {
+            if let Some(mode) = mode {
+                execute(sandbox::run(&job, mode).map(Some))
+            } else {
+                println!("job configuration is valid");
+                ExitCode::SUCCESS
+            }
+        }
         Err(error) => {
             eprintln!("error: {error}");
-            return ExitCode::FAILURE;
+            ExitCode::FAILURE
         }
-    };
+    }
+}
 
-    let Some(mode) = mode else {
-        println!("job configuration is valid");
-        return ExitCode::SUCCESS;
-    };
-
+fn execute(result: Result<Option<Command>, sandbox::Error>) -> ExitCode {
     // Replace this process so Docker receives terminal signals directly.
-    match sandbox::shell(&job, mode) {
-        Ok(mut docker) => eprintln!("error: cannot start docker: {}", docker.exec()),
+    match result {
+        Ok(None) => return ExitCode::SUCCESS,
+        Ok(Some(mut docker)) => eprintln!("error: cannot start docker: {}", docker.exec()),
         Err(error) => eprintln!("error: {error}"),
     }
     ExitCode::FAILURE
@@ -48,7 +58,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: agentbox check <job-directory>\n       agentbox shell [--copy|--persist] <job-directory>"
+        "usage: agentbox <check|start|stop|resume|status|logs> <job-directory>\n       agentbox shell [--copy|--persist] <job-directory>"
     );
     ExitCode::from(2)
 }

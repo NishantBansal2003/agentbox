@@ -1,4 +1,4 @@
-//! Build an offline Docker shell for inspecting job inputs.
+//! Build Docker commands for interactive shells and background jobs.
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -8,13 +8,21 @@ use thiserror::Error;
 
 use crate::config::CheckedJob;
 
-/// A job input could not be represented as a Docker bind mount.
+/// A job input or Docker operation failed.
 #[derive(Debug, Error)]
 pub(super) enum Error {
     #[error("cannot resolve {0}: {1}")]
     Resolve(PathBuf, #[source] io::Error),
     #[error("Docker mount requires a UTF-8 path without commas, quotes or line breaks: {0:?}")]
     Mount(PathBuf),
+    #[error("cannot inspect job: {0}")]
+    Inspect(#[from] io::Error),
+    #[error("docker inspect failed: {0}")]
+    Docker(String),
+    #[error("unexpected Docker job metadata")]
+    Metadata,
+    #[error("cannot resume a job in state {0}")]
+    Resume(String),
 }
 
 /// Where the shell works on the project.
@@ -26,18 +34,37 @@ pub(super) enum Mode<'a> {
     Copy,
     /// Store a copy in a volume specific to this job directory.
     Persist(&'a Path),
+    /// Run one agent in the background with a persistent project.
+    Start(&'a Path),
 }
 
-/// Build a shell command with read-only host inputs.
+/// Build a container command with read-only host inputs.
 ///
 /// # Errors
 ///
 /// Returns an error if either input cannot be resolved or encoded.
-pub(super) fn shell(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
+pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
     let mut docker = Command::new("docker");
-    docker.args(["run", "--rm", "--pull=never", "--interactive"]);
-    if io::stdin().is_terminal() {
-        docker.arg("--tty");
+    if let Mode::Start(dir) = mode {
+        let name = job_name(dir)?;
+        docker.args([
+            "run",
+            "--detach",
+            "--init",
+            "--pull=never",
+            "--name",
+            &name,
+            "--label",
+            &format!("agentbox.job={name}"),
+            "--tmpfs=/tmp:nosuid,nodev",
+            "--env=HOME=/workspace/home",
+            "--env=AGENTBOX_OUT=/workspace/out",
+        ]);
+    } else {
+        docker.args(["run", "--rm", "--pull=never", "--interactive"]);
+        if io::stdin().is_terminal() {
+            docker.arg("--tty");
+        }
     }
     if let Some(memory) = job.limits.memory_gib {
         // Docker counts RAM and swap together for --memory-swap.
@@ -59,7 +86,7 @@ pub(super) fn shell(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> 
             docker.arg("--tmpfs=/workspace:exec,nosuid,nodev");
             "/source"
         }
-        Mode::Persist(dir) => {
+        Mode::Persist(dir) | Mode::Start(dir) => {
             let name = volume_name(dir, &job.workspace)?;
             eprintln!("workspace volume: {name}");
             docker.arg("--mount").arg(format!(
@@ -92,20 +119,53 @@ pub(super) fn shell(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> 
             docker.args(["-c", "cp -RP /source/. /workspace/ && exec /bin/sh"]);
         }
         Mode::Persist(_) => {
-            // Publish the copy only after it succeeds. An interrupted copy is never resumed.
-            docker.args([
-                "-ec",
-                r#"if [ ! -d project ]; then
+            docker.args(["-ec", &format!("{PREPARE}\nexec /bin/sh")]);
+        }
+        Mode::Start(_) => {
+            docker.args(["-ec", &format!("{PREPARE}\n{RUN}"), "agentbox"]);
+            if job.agent == "claude" {
+                docker.args([
+                    "claude",
+                    "-p",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                ]);
+            } else {
+                docker.args(["codex", "exec", "--json", "-"]);
+            }
+        }
+    }
+    Ok(docker)
+}
+
+/// Publish the project only when the entire copy succeeds.
+const PREPARE: &str = r#"if [ ! -d project ]; then
     staging=$(mktemp -d .init.XXXXXX)
     cp -RP /source/. "$staging/"
     mv -T "$staging" project
 fi
-cd project
-exec /bin/sh"#,
-            ]);
-        }
-    }
-    Ok(docker)
+cd project"#;
+
+/// Keep prompt text out of shell syntax. Exit 75 means a clean but unfinished turn.
+const RUN: &str = r#"mkdir -p "$HOME" "$AGENTBOX_OUT"
+if [ -f "$AGENTBOX_OUT/DONE" ]; then exit 0; fi
+"$@" < /PROMPT.md || exit 1
+if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
+
+/// Identify the job independently of edits to its manifest.
+///
+/// # Errors
+///
+/// Returns an error if the job directory cannot be resolved.
+fn job_name(dir: &Path) -> Result<String, Error> {
+    let path = dir
+        .canonicalize()
+        .map_err(|e| Error::Resolve(dir.into(), e))?;
+    Ok(format!(
+        "agentbox-{}",
+        blake3::hash(path.as_os_str().as_encoded_bytes())
+    ))
 }
 
 /// Derive a stable volume name from the canonical job and source paths.
@@ -144,4 +204,54 @@ fn mount(path: &Path, target: &str) -> Result<String, Error> {
     Ok(format!(
         "type=bind,src={value},dst={target},readonly,bind-recursive=disabled"
     ))
+}
+
+/// Inspect the retained container and operate on its immutable ID.
+///
+/// # Errors
+///
+/// Returns an error if Docker cannot find the job, the ownership label
+/// does not match, or the current state does not permit resuming.
+pub(super) fn manage(dir: &Path, action: &str) -> Result<Option<Command>, Error> {
+    let name = job_name(dir)?;
+    let info = Command::new("docker")
+        .args(["container", "inspect", "--format",
+            r#"{{.Id}} {{index .Config.Labels "agentbox.job"}} {{.State.Status}} {{.State.ExitCode}}"#, &name])
+        .output()?;
+    if !info.status.success() {
+        return Err(Error::Docker(
+            String::from_utf8_lossy(&info.stderr).trim().into(),
+        ));
+    }
+    let text = String::from_utf8_lossy(&info.stdout);
+    let fields: Vec<_> = text.split_whitespace().collect();
+    let [id, owner, state, code] = fields.as_slice() else {
+        return Err(Error::Metadata);
+    };
+    if *owner != name {
+        return Err(Error::Metadata);
+    }
+    let status = match (*state, *code) {
+        ("exited", "0") => "done",
+        ("exited", "75") => "incomplete",
+        ("exited", "143" | "137") => "interrupted",
+        ("exited", _) => "failed",
+        _ => state,
+    };
+    let mut docker = Command::new("docker");
+    match action {
+        "status" => {
+            println!("{status} (exit {code})");
+            return Ok(None);
+        }
+        "resume" if *state != "exited" || status == "done" => {
+            return Err(Error::Resume(status.into()));
+        }
+        "resume" => docker.arg("start"),
+        "stop" => docker.arg("stop"),
+        "logs" => docker.arg("logs"),
+        _ => unreachable!("the CLI should validate management commands"),
+    };
+    docker.arg(id);
+    Ok(Some(docker))
 }

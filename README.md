@@ -1,7 +1,8 @@
 # agentbox
 
-Agentbox validates jobs and opens a Docker shell to inspect their inputs.
-It does not run a coding agent yet.
+Agentbox runs one command-line coding agent per job in a local Docker
+container. The runtime is offline. It requires an image with an agent
+that works without an external service.
 
 ## Check a job
 
@@ -53,6 +54,45 @@ Each optional reference is a read-only directory under `/refs`, such
 as `/refs/docs`. Names accept ASCII letters, digits, hyphens and
 underscores. Paths resolve the same way as the project directory.
 
+## Run a background job
+
+Set `image` to a trusted local image providing the selected `claude` or
+`codex` executable. The default Alpine shell image has neither. Agentbox
+does not install clients, forward host logins or provide access to hosted
+models. The image user must be able to write to the workspace volume.
+
+```sh
+cargo run -- start ./my-job
+cargo run -- status ./my-job
+cargo run -- logs ./my-job
+cargo run -- stop ./my-job
+cargo run -- resume ./my-job
+```
+
+`start` prints the container ID once Docker launches it. Check `status`
+and `logs` for the result. Docker reserves one container name per job
+directory and retains the container after exit. Logs contain the agent's
+raw output across invocations, subject to Docker log retention.
+
+Each invocation passes `PROMPT.md` on stdin to Claude Code in print mode
+or Codex in exec mode, requesting JSON events. The agent runs in
+`/workspace/project`. Its home and output directory live in the same
+persistent volume at `/workspace/home` and `/workspace/out`.
+
+Tell the agent in the prompt to record its progress and write
+`$AGENTBOX_OUT/DONE` only after completing the task. A successful exit
+with this file reports `done`. A successful exit without it reports
+`incomplete`. A failed invocation reports `failed`. Exits 137 and 143
+report `interrupted`.
+
+`resume` restarts an unfinished container with the original Docker
+configuration. It launches a fresh CLI process using the saved files.
+There is no automatic retry or conversation replay. To inspect files
+after a stop, use `shell --persist` with the same job and source paths.
+To change container settings, remove the stopped container with
+`docker rm <container-id>` before starting again. This removes the
+container's logs and retains the named volume, including any DONE file.
+
 ## Inspect a job
 
 Use a local Docker daemon. Pull Alpine once, then open a shell from the
@@ -94,10 +134,10 @@ volume. Reusing both paths reopens the previous copy. The volume stays
 on disk after the shell exits. To discard its contents permanently,
 stop all shells using it and run `docker volume rm <volume-name>`.
 
-## Limit shell resources
+## Limit job resources
 
 Add an optional `[limits]` table to `job.toml`. The same settings apply
-to every shell mode.
+to the agent and every shell mode.
 
 ```toml
 [limits]
@@ -121,7 +161,8 @@ Docker host's cgroup support.
 
 In all modes, `/PROMPT.md` is read-only and nested mounts are excluded.
 Docker runs without external networking, drops all capabilities and
-removes the container on exit. The shell also accepts piped commands.
+removes interactive shell containers on exit. Background containers stay
+available for inspection. The shell also accepts piped commands.
 
 Choose a trusted project directory. Files in it, including hidden files,
 are visible to the shell. Read-only mounts do not prevent interaction

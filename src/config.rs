@@ -70,6 +70,8 @@ pub(super) enum Error {
 
 /// Validated inputs for a sandbox.
 pub(super) struct CheckedJob {
+    /// Agent CLI selected for this job.
+    pub agent: String,
     /// Local image containing the job's tools.
     pub image: String,
     /// Named directories mounted read-only under /refs.
@@ -140,6 +142,7 @@ pub(super) fn check(dir: &Path) -> Result<CheckedJob, Error> {
         return Err(Error::Prompt(prompt));
     }
     Ok(CheckedJob {
+        agent: job.agent,
         image,
         references,
         workspace,
