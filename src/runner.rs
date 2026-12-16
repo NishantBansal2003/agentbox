@@ -105,6 +105,38 @@ impl Backoff {
 }
 
 impl Runner {
+    /// Read the supervisor settings from the internal command and container environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid arguments or an inaccessible agent home.
+    fn from_environment(args: &[OsString]) -> Result<Self, RunnerError> {
+        let args = args
+            .iter()
+            .map(|arg| arg.to_str().ok_or(RunnerError::Arguments))
+            .collect::<Result<Vec<_>, _>>()?;
+        // The sandbox prepends supervisor settings and leaves the remaining arguments to the provider.
+        let [attempts, timeout, mode, prompt, agent, flags @ ..] = args.as_slice() else {
+            return Err(RunnerError::Arguments);
+        };
+        let agent = Agent::parse(agent).ok_or(RunnerError::Arguments)?;
+        let mode = SessionMode::parse(mode).ok_or(RunnerError::Arguments)?;
+        let attempts = attempts.parse().map_err(|_| RunnerError::Arguments)?;
+        let seconds: NonZeroU32 = timeout.parse().map_err(|_| RunnerError::Arguments)?;
+        let output_dir = env::var_os("AGENTBOX_OUT").ok_or(RunnerError::Arguments)?;
+        fs::create_dir_all(env::var_os("HOME").ok_or(RunnerError::Arguments)?)?;
+        Ok(Self {
+            agent,
+            args: flags.iter().map(|s| String::from(*s)).collect(),
+            prompt: prompt.into(),
+            output_dir: output_dir.into(),
+            attempts,
+            timeout: Duration::from_secs(seconds.get().into()),
+            mode,
+            now: || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
+        })
+    }
+
     /// Resume only when the run opted in and a validated session ID is available.
     fn command(&self, mut command: Command, session: Option<Uuid>) -> Command {
         command.env("AGENTBOX_OUT", &self.output_dir);
@@ -212,32 +244,9 @@ impl Runner {
 ///
 /// Returns an error for invalid arguments, missing paths or supervisor failures.
 pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
-    let args = args
-        .iter()
-        .map(|arg| arg.to_str().ok_or(RunnerError::Arguments))
-        .collect::<Result<Vec<_>, _>>()?;
-    // The sandbox prepends supervisor settings and leaves the remaining arguments to the provider.
-    let [attempts, timeout, mode, prompt, agent, flags @ ..] = args.as_slice() else {
-        return Err(RunnerError::Arguments);
-    };
-    let agent = Agent::parse(agent).ok_or(RunnerError::Arguments)?;
-    let mode = SessionMode::parse(mode).ok_or(RunnerError::Arguments)?;
-    let attempts = attempts.parse().map_err(|_| RunnerError::Arguments)?;
-    let seconds: NonZeroU32 = timeout.parse().map_err(|_| RunnerError::Arguments)?;
-    let output_dir = env::var_os("AGENTBOX_OUT").ok_or(RunnerError::Arguments)?;
-    fs::create_dir_all(env::var_os("HOME").ok_or(RunnerError::Arguments)?)?;
-    let runner = Runner {
-        agent,
-        args: flags.iter().map(|s| String::from(*s)).collect(),
-        prompt: prompt.into(),
-        output_dir: output_dir.into(),
-        attempts,
-        timeout: Duration::from_secs(seconds.get().into()),
-        mode,
-        now: || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
-    };
+    let runner = Runner::from_environment(args)?;
     Ok(runner.run(
-        || Command::new(agent.name()),
+        || Command::new(runner.agent.name()),
         |delay| thread::sleep(Duration::from_secs(delay)),
         io::stdout(),
         io::stderr(),

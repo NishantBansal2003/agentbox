@@ -1,7 +1,7 @@
 //! Validate run settings and paths.
 
 use super::CommandError;
-use crate::config;
+use crate::config::Config;
 use clap::Args;
 use std::path::PathBuf;
 
@@ -19,7 +19,7 @@ impl CheckArgs {
     ///
     /// Returns an error if the run settings or paths are invalid.
     pub fn execute(&self) -> Result<(), CommandError> {
-        config::check(&self.task_dir)?;
+        Config::load(&self.task_dir)?;
         println!("run configuration is valid");
         Ok(())
     }

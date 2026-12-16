@@ -1,7 +1,7 @@
 //! Live and snapshot run dashboards.
 
 use super::CommandError;
-use crate::dashboard;
+use crate::dashboard::Dashboard;
 use clap::Args;
 use std::path::PathBuf;
 
@@ -22,7 +22,7 @@ impl DashArgs {
     ///
     /// Returns an error if the dashboard cannot be served or printed.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Ok(dashboard::serve(self.task_dir.as_deref(), self.once)?)
+        Ok(Dashboard::new(self.task_dir.as_deref(), self.once)?.display()?)
     }
 }
 

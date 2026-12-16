@@ -20,6 +20,9 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Keep module-local items private. Use plain `pub` for items shared
   across modules. Avoid restricted visibility such as `pub(super)`
   and `pub(crate)`.
+- Group values that travel together in a struct. Use methods for
+  behavior that depends on the type's data or rules. Keep stateless
+  utilities and short orchestration steps as free functions.
 - Use named error enums for runtime failures. Avoid `Box` and
   ownership workarounds that add complexity without a demonstrated need.
   Keep each command’s arguments and handler in `src/commands/<command>.rs`.

@@ -1,9 +1,9 @@
 //! Command arguments and handlers for the Agentbox CLI.
 
-use crate::config;
+use crate::config::{Config, ConfigError};
 use crate::dashboard::DashboardError;
 use crate::runner::RunnerError;
-use crate::sandbox::{self, Action, Mode};
+use crate::sandbox::{self, Action, ContainerInfo, Mode, Sandbox};
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -33,7 +33,7 @@ pub use supervise::SuperviseArgs;
 pub enum CommandError {
     /// Invalid run settings or paths.
     #[error(transparent)]
-    Config(#[from] config::ConfigError),
+    Config(#[from] ConfigError),
     /// Container setup or management failed.
     #[error(transparent)]
     Sandbox(#[from] sandbox::SandboxError),
@@ -57,8 +57,8 @@ pub enum CommandError {
 ///
 /// Returns an error if validation, container setup or Docker startup fails.
 fn run_in_sandbox(task_dir: &Path, mode: Mode) -> Result<(), CommandError> {
-    let config = config::check(task_dir)?;
-    exec_docker(sandbox::run(task_dir, &config, mode)?)
+    let sandbox = Sandbox::new(Config::load(task_dir)?)?;
+    exec_docker(sandbox.command(mode)?)
 }
 
 /// Manage an existing container even if its manifest has changed.
@@ -67,7 +67,7 @@ fn run_in_sandbox(task_dir: &Path, mode: Mode) -> Result<(), CommandError> {
 ///
 /// Returns an error if container management or Docker startup fails.
 fn manage(task_dir: &Path, action: Action) -> Result<(), CommandError> {
-    exec_docker(sandbox::manage(task_dir, action)?)
+    exec_docker(ContainerInfo::for_task(task_dir)?.manage(action)?)
 }
 
 /// Replace this process so Docker receives terminal signals directly.

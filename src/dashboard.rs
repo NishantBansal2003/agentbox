@@ -48,6 +48,36 @@ struct Summary {
 }
 
 impl Summary {
+    /// Stream logs so the full transcript never has to live in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Docker or its output stream fails.
+    fn load(id: &str) -> io::Result<Self> {
+        let mut child = Command::new("docker")
+            .args(["logs", id])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut summary = Self::default();
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing log stream"))?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            if let Ok(event) = serde_json::from_slice(&line) {
+                summary.event(&event);
+            }
+            line.clear();
+        }
+        if !child.wait()?.success() {
+            return Err(io::Error::other("logs unavailable"));
+        }
+        Ok(summary)
+    }
+
     fn event(&mut self, e: &Value) {
         self.evidence.observe(e);
         if let Some(phase) = e["agentbox"].as_str() {
@@ -119,36 +149,80 @@ impl Summary {
             "cacheReadInputTokens",
         ]));
     }
-}
 
-/// Stream logs so the full transcript never has to live in memory.
-///
-/// # Errors
-///
-/// Returns an error if Docker or its output stream fails.
-fn summary(id: &str) -> io::Result<Summary> {
-    let mut child = Command::new("docker")
-        .args(["logs", id])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut summary = Summary::default();
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("missing log stream"))?;
-    let mut reader = BufReader::new(stdout);
-    let mut line = Vec::new();
-    while reader.read_until(b'\n', &mut line)? != 0 {
-        if let Ok(event) = serde_json::from_slice(&line) {
-            summary.event(&event);
+    fn card(&self, container: &ContainerInfo) -> String {
+        let mut html = format!(
+            "<article><small>{}</small><h2>{}</h2><b>{}</b> · {}",
+            escape(&container.agent),
+            escape(&container.title),
+            escape(container.state.phase()),
+            escape(&self.activity)
+        );
+        if let Some(until) = self.until {
+            html.push_str(" · retry at ");
+            html.push_str(&timestamp(until));
         }
-        line.clear();
+        let _ = write!(
+            html,
+            "<p>Container <code>{}</code></p>",
+            escape(&container.id)
+        );
+        if let Some(start) = &container.state.started_at {
+            let _ = write!(html, "<p>Started {}</p>", escape(start));
+        }
+        if container.state.is_exited() {
+            if let Some(finish) = &container.state.finished_at {
+                let _ = write!(html, "<p>Finished {}</p>", escape(finish));
+            }
+            if let Some(code) = container.state.exit_code {
+                let _ = write!(html, "<p>Exit code {code}</p>");
+            }
+        }
+        if let Some(error) = container
+            .state
+            .error
+            .as_deref()
+            .filter(|error| !error.is_empty())
+        {
+            let _ = write!(html, "<p>Docker error {}</p>", escape(error));
+        }
+        if let Some(problem) = self.evidence.last_problem() {
+            let _ = write!(html, "<p>Last reported issue: {}</p>", escape(&problem));
+        }
+        for (window, reset) in &self.windows {
+            let _ = write!(
+                html,
+                "<p>{} reset {}</p>",
+                escape(window),
+                timestamp(*reset)
+            );
+        }
+        if self.models.is_empty() {
+            html.push_str("<p>Waiting for reported token usage</p>");
+        } else {
+            html.push_str(
+                "<table><tr><th>Model</th><th>Input</th><th>Output</th><th>Cached reads</th></tr>",
+            );
+            for (model, tokens) in &self.models {
+                let label = if model.is_empty() {
+                    "Unspecified"
+                } else {
+                    model
+                };
+                let _ = write!(
+                    html,
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    escape(label),
+                    tokens.input,
+                    tokens.output,
+                    tokens.cached
+                );
+            }
+            html.push_str("</table>");
+        }
+        html.push_str("</article>");
+        html
     }
-    if !child.wait()?.success() {
-        return Err(io::Error::other("logs unavailable"));
-    }
-    Ok(summary)
 }
 
 fn escape(value: &str) -> String {
@@ -166,84 +240,6 @@ fn timestamp(epoch: u64) -> String {
             .as_secs(),
     );
     format!("{epoch} ({}m {}s left)", remaining / 60, remaining % 60)
-}
-
-fn card(
-    title: &str,
-    agent: &str,
-    status: &str,
-    data: &Summary,
-    info: Option<&ContainerInfo>,
-) -> String {
-    let mut html = format!(
-        "<article><small>{}</small><h2>{}</h2><b>{}</b> · {}",
-        escape(agent),
-        escape(title),
-        escape(status),
-        escape(&data.activity)
-    );
-    if let Some(until) = data.until {
-        html.push_str(" · retry at ");
-        html.push_str(&timestamp(until));
-    }
-    if let Some(info) = info {
-        let _ = write!(html, "<p>Container <code>{}</code></p>", escape(&info.id));
-        if let Some(start) = &info.state.started_at {
-            let _ = write!(html, "<p>Started {}</p>", escape(start));
-        }
-        if info.state.status == "exited" {
-            if let Some(finish) = &info.state.finished_at {
-                let _ = write!(html, "<p>Finished {}</p>", escape(finish));
-            }
-            if let Some(code) = info.state.exit_code {
-                let _ = write!(html, "<p>Exit code {code}</p>");
-            }
-        }
-        if let Some(error) = info
-            .state
-            .error
-            .as_deref()
-            .filter(|error| !error.is_empty())
-        {
-            let _ = write!(html, "<p>Docker error {}</p>", escape(error));
-        }
-    }
-    if let Some(problem) = data.evidence.last_problem() {
-        let _ = write!(html, "<p>Last reported issue: {}</p>", escape(&problem));
-    }
-    for (window, reset) in &data.windows {
-        let _ = write!(
-            html,
-            "<p>{} reset {}</p>",
-            escape(window),
-            timestamp(*reset)
-        );
-    }
-    if data.models.is_empty() {
-        html.push_str("<p>Waiting for reported token usage</p>");
-    } else {
-        html.push_str(
-            "<table><tr><th>Model</th><th>Input</th><th>Output</th><th>Cached reads</th></tr>",
-        );
-        for (model, tokens) in &data.models {
-            let label = if model.is_empty() {
-                "Unspecified"
-            } else {
-                model
-            };
-            let _ = write!(
-                html,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                escape(label),
-                tokens.input,
-                tokens.output,
-                tokens.cached
-            );
-        }
-        html.push_str("</table>");
-    }
-    html.push_str("</article>");
-    html
 }
 
 /// Build the page header without rewriting any run content.
@@ -287,79 +283,22 @@ th,span,p{color:#536778;font-size:14px}
 ///
 /// Returns an error if Docker cannot be invoked.
 fn run_card(id: &str, container: &str) -> Result<Option<String>, DashboardError> {
-    let info = match sandbox::inspect(id, container) {
+    let mut info = match ContainerInfo::inspect(id, container) {
         Ok(info) => info,
         Err(SandboxError::Docker(_) | SandboxError::Metadata) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let title = if info.title.is_empty() {
-        container
-    } else {
-        &info.title
-    };
-    let data = summary(id).unwrap_or_else(|error| {
-        log::debug!("cannot read logs for container {id}: {error}");
+    if info.title.is_empty() {
+        container.clone_into(&mut info.title);
+    }
+    let data = Summary::load(&info.id).unwrap_or_else(|error| {
+        log::debug!("cannot read logs for container {}: {error}", info.id);
         Summary {
             activity: "logs unavailable".into(),
             ..Summary::default()
         }
     });
-    Ok(Some(card(
-        title,
-        &info.agent,
-        info.state.phase(),
-        &data,
-        Some(&info),
-    )))
-}
-
-/// Gather only containers owned by Agentbox.
-///
-/// # Errors
-///
-/// Returns an error when Docker cannot list runs or cannot start an inspection.
-fn page(name: Option<&str>, once: bool) -> Result<String, DashboardError> {
-    let filter = name.map_or_else(
-        || "label=agentbox.run".into(),
-        |n| format!("label=agentbox.run={n}"),
-    );
-    let list = Command::new("docker")
-        .args([
-            "ps",
-            "-a",
-            "--no-trunc",
-            "--filter",
-            &filter,
-            "--format",
-            r#"{{.ID}} {{.Names}} {{.Label "agentbox.run"}}"#,
-        ])
-        .output()
-        .map_err(DashboardError::ListIo)?;
-    if !list.status.success() {
-        return Err(DashboardError::ListFailed);
-    }
-    let mut html = header(once);
-    let mut empty = true;
-    for row in String::from_utf8_lossy(&list.stdout).lines() {
-        let mut fields = row.split_whitespace();
-        let [Some(id), Some(container), Some(label), None] = std::array::from_fn(|_| fields.next())
-        else {
-            continue;
-        };
-        if container != label || !container.starts_with("agentbox-") {
-            continue;
-        }
-        let Some(article) = run_card(id, container)? else {
-            continue;
-        };
-        html.push_str(&article);
-        empty = false;
-    }
-    if empty {
-        html.push_str("<p>No retained runs found.</p>");
-    }
-    html.push_str("</main>");
-    Ok(html)
+    Ok(Some(data.card(&info)))
 }
 
 fn response(
@@ -392,36 +331,114 @@ fn response(
     response
 }
 
-/// Serve a fixed, read-only dashboard on loopback or print a single snapshot.
-///
-/// # Errors
-///
-/// Returns an error if the task directory or local listener is unavailable or
-/// Docker cannot render a snapshot.
-pub fn serve(task_dir: Option<&Path>, once: bool) -> Result<(), DashboardError> {
-    let name = task_dir.map(sandbox::run_name).transpose()?;
-    if once {
-        println!("{}", page(name.as_deref(), once)?);
-        return Ok(());
+/// A local view of all sandboxes or the sandbox for one task.
+pub struct Dashboard {
+    filter: String,
+    once: bool,
+}
+
+impl Dashboard {
+    /// Build the Docker filter for the requested task directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the task directory cannot be resolved.
+    pub fn new(task_dir: Option<&Path>, once: bool) -> Result<Self, DashboardError> {
+        let name = task_dir.map(sandbox::run_name).transpose()?;
+        let filter = name.map_or_else(
+            || "label=agentbox.run".into(),
+            |name| format!("label=agentbox.run={name}"),
+        );
+        Ok(Self { filter, once })
     }
-    let server =
-        Server::http(ADDRESS).map_err(|error| DashboardError::Listen(error.to_string()))?;
-    log::info!("Agentbox dashboard at http://{ADDRESS}/");
-    for request in server.incoming_requests() {
-        let response = response(request.method(), request.url(), request.headers(), || {
-            page(name.as_deref(), once).unwrap_or_else(|e| escape(&e.to_string()))
-        });
-        if let Err(error) = request.respond(response) {
-            log::debug!("could not send dashboard response: {error}");
+
+    /// Gather only containers owned by Agentbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Docker cannot list runs or cannot start an inspection.
+    fn page(&self) -> Result<String, DashboardError> {
+        let list = Command::new("docker")
+            .args([
+                "ps",
+                "-a",
+                "--no-trunc",
+                "--filter",
+                &self.filter,
+                "--format",
+                r#"{{.ID}} {{.Names}} {{.Label "agentbox.run"}}"#,
+            ])
+            .output()
+            .map_err(DashboardError::ListIo)?;
+        if !list.status.success() {
+            return Err(DashboardError::ListFailed);
         }
+        let mut html = header(self.once);
+        let mut empty = true;
+        for row in String::from_utf8_lossy(&list.stdout).lines() {
+            let mut fields = row.split_whitespace();
+            let [Some(id), Some(container), Some(label), None] =
+                std::array::from_fn(|_| fields.next())
+            else {
+                continue;
+            };
+            if container != label || !container.starts_with("agentbox-") {
+                continue;
+            }
+            let Some(article) = run_card(id, container)? else {
+                continue;
+            };
+            html.push_str(&article);
+            empty = false;
+        }
+        if empty {
+            html.push_str("<p>No retained runs found.</p>");
+        }
+        html.push_str("</main>");
+        Ok(html)
     }
-    Ok(())
+
+    /// Serve a fixed, read-only dashboard on loopback or print a single snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the local listener is unavailable or
+    /// Docker cannot render a snapshot.
+    pub fn display(&self) -> Result<(), DashboardError> {
+        if self.once {
+            println!("{}", self.page()?);
+            return Ok(());
+        }
+        let server =
+            Server::http(ADDRESS).map_err(|error| DashboardError::Listen(error.to_string()))?;
+        log::info!("Agentbox dashboard at http://{ADDRESS}/");
+        for request in server.incoming_requests() {
+            let response = response(request.method(), request.url(), request.headers(), || {
+                self.page().unwrap_or_else(|e| escape(&e.to_string()))
+            });
+            if let Err(error) = request.respond(response) {
+                log::debug!("could not send dashboard response: {error}");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn inspected_container(title: &str, agent: &str) -> ContainerInfo {
+        serde_json::from_value(json!({
+            "id": "run-id",
+            "owner": "run",
+            "title": title,
+            "agent": agent,
+            "state": {"Status": "running"}
+        }))
+        .unwrap()
+    }
 
     #[test]
     fn header_refresh_policy() {
@@ -480,7 +497,7 @@ mod tests {
                 cached: 6
             }
         );
-        let html = card("run", "codex", "done", &data, None);
+        let html = data.card(&inspected_container("run", "codex"));
         assert!(html.contains("<td>Unspecified</td><td>8</td><td>4</td><td>6</td>"));
     }
 
@@ -490,14 +507,14 @@ mod tests {
         data.event(&json!({"type":"rate_limit_event","rate_limit_info":{
             "rateLimitType":"weekly","resetsAt":42}}));
         data.event(&json!({"agentbox":"waiting_for_limit","until":162}));
-        let html = card("<run>", "A&B", "running", &data, None);
+        let html = data.card(&inspected_container("<run>", "A&B"));
         assert!(html.contains("&lt;run&gt;"));
         assert!(html.contains("A&amp;B"));
         assert!(html.contains("weekly reset 42"));
         assert!(html.contains("retry at 162"));
         data.event(&json!({"agentbox":"running"}));
         data.event(&json!({"type":"item.started","item":{"type":"<script>"}}));
-        let html = card("run", "codex", "running", &data, None);
+        let html = data.card(&inspected_container("run", "codex"));
         assert!(!html.contains("retry at"));
         assert!(html.contains("&lt;script&gt;"));
         data.event(&json!({"type":"assistant","message":{"content":[{"name":"Read"}]}}));

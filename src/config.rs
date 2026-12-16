@@ -16,7 +16,7 @@ struct Manifest {
     // Keep the supplied name for the diagnostic when the provider is unknown.
     agent: String,
     image: Option<String>,
-    workspace: Workspace,
+    workspace: WorkspaceManifest,
     recovery: Option<Recovery>,
     #[serde(default)]
     limits: Limits,
@@ -51,7 +51,7 @@ pub struct Limits {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Workspace {
+struct WorkspaceManifest {
     path: PathBuf,
     #[serde(default)]
     mode: WorkspaceMode,
@@ -116,18 +116,25 @@ pub struct Reference {
     pub directory: PathBuf,
 }
 
+/// Validated project paths and workspace mode.
+pub struct Workspace {
+    /// Project directory resolved from the task directory.
+    pub directory: PathBuf,
+    /// Where the agent saves project edits.
+    pub mode: WorkspaceMode,
+    /// Named directories in mount name order.
+    pub references: Vec<Reference>,
+}
+
 /// Validated inputs for a sandbox.
 pub struct Config {
+    task_dir: PathBuf,
     /// Agent CLI selected for this run.
     pub agent: Agent,
     /// Local image containing the run's tools.
     pub image: String,
-    /// Named directories in mount name order.
-    pub references: Vec<Reference>,
-    /// Project directory resolved relative to the run.
-    pub workspace_dir: PathBuf,
-    /// Whether work is saved to the host checkout or an isolated copy.
-    pub workspace_mode: WorkspaceMode,
+    /// The project directory, storage mode and read-only references.
+    pub workspace: Workspace,
     /// Task instructions in the task directory.
     pub prompt: PathBuf,
     /// Host output directory for the run.
@@ -138,95 +145,142 @@ pub struct Config {
     pub limits: Limits,
 }
 
-/// Check the manifest and required paths relative to the task directory.
-///
-/// # Errors
-///
-/// Returns an error for an unreadable or invalid manifest, an unresolved
-/// workspace directory or a missing prompt file.
-pub fn check(task_dir: &Path) -> Result<Config, ConfigError> {
-    let manifest = task_dir.join("run.toml");
-    let text = fs::read_to_string(&manifest).map_err(|source| ConfigError::Read {
-        path: manifest.clone(),
-        source,
-    })?;
-    let config: Manifest = toml::from_str(&text).map_err(|source| ConfigError::Parse {
-        path: manifest,
-        source,
-    })?;
-    let agent = Agent::parse(&config.agent).ok_or(ConfigError::Agent(config.agent))?;
-
-    // Docker's swap limit is a total for RAM plus swap, so we need the RAM limit too.
-    if config.limits.swap_gib.is_some() && config.limits.memory_gib.is_none() {
-        return Err(ConfigError::SwapWithoutMemory);
+impl WorkspaceManifest {
+    /// Resolve the project directory and read-only references named in the manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a path or reference name is invalid.
+    fn resolve(self, task_dir: &Path) -> Result<Workspace, ConfigError> {
+        let references = resolve_references(task_dir, self.references)?;
+        if self.path.as_os_str().is_empty() {
+            return Err(ConfigError::EmptyPath);
+        }
+        let directory = resolve(task_dir, &self.path)?;
+        if !directory.is_dir() {
+            return Err(ConfigError::Workspace(directory));
+        }
+        Ok(Workspace {
+            directory,
+            mode: self.mode,
+            references,
+        })
     }
-
-    let image = config.image.unwrap_or_else(|| "alpine:3.23".into());
-    // A leading dash can make Docker interpret the image argument as an option.
-    if image.is_empty()
-        || image.starts_with('-')
-        || image.contains(char::is_whitespace)
-        || image.contains(char::is_control)
-    {
-        return Err(ConfigError::Image);
-    }
-
-    let references = resolve_references(task_dir, config.workspace.references)?;
-
-    let path = config.workspace.path;
-    if path.as_os_str().is_empty() {
-        return Err(ConfigError::EmptyPath);
-    }
-    let workspace_dir = resolve(task_dir, &path)?;
-    if !workspace_dir.is_dir() {
-        return Err(ConfigError::Workspace(workspace_dir));
-    }
-
-    let prompt = task_dir.join("PROMPT.md");
-    if !prompt.is_file() {
-        return Err(ConfigError::Prompt(prompt));
-    }
-    let output_dir = output_directory(task_dir, &workspace_dir, &references, &prompt)?;
-    if matches!(config.workspace.mode, WorkspaceMode::Host) {
-        validate_host_checkout(&workspace_dir, &references)?;
-    }
-    Ok(Config {
-        output_dir,
-        agent,
-        image,
-        references,
-        workspace_dir,
-        workspace_mode: config.workspace.mode,
-        prompt,
-        recovery: config.recovery,
-        limits: config.limits,
-    })
 }
 
-/// Keep Git metadata and read-only references inside their intended mount boundaries.
-///
-/// # Errors
-///
-/// Returns an error for a linked or incomplete checkout, unresolved paths or overlapping references.
-fn validate_host_checkout(
-    workspace_dir: &Path,
-    references: &[Reference],
-) -> Result<(), ConfigError> {
-    let git = workspace_dir.join(".git");
-    if !fs::symlink_metadata(&git).is_ok_and(|meta| meta.is_dir())
-        || !fs::symlink_metadata(git.join("config")).is_ok_and(|meta| meta.is_file())
-        || !fs::symlink_metadata(git.join("hooks")).is_ok_and(|meta| meta.is_dir())
-    {
-        return Err(ConfigError::HostCheckout(workspace_dir.into()));
-    }
-    let workspace_dir = canonical_path(workspace_dir)?;
-    for reference in references {
-        let reference_dir = canonical_path(&reference.directory)?;
-        if reference_dir.starts_with(&workspace_dir) || workspace_dir.starts_with(&reference_dir) {
-            return Err(ConfigError::HostReference(reference.name.clone()));
+impl Workspace {
+    /// Keep Git metadata and read-only references inside their intended mount boundaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a linked or incomplete checkout, unresolved paths or overlapping references.
+    fn validate_host_checkout(&self) -> Result<(), ConfigError> {
+        let git = self.directory.join(".git");
+        if !fs::symlink_metadata(&git).is_ok_and(|meta| meta.is_dir())
+            || !fs::symlink_metadata(git.join("config")).is_ok_and(|meta| meta.is_file())
+            || !fs::symlink_metadata(git.join("hooks")).is_ok_and(|meta| meta.is_dir())
+        {
+            return Err(ConfigError::HostCheckout(self.directory.clone()));
         }
+        let workspace_dir = canonical_path(&self.directory)?;
+        for reference in &self.references {
+            let reference_dir = canonical_path(&reference.directory)?;
+            if reference_dir.starts_with(&workspace_dir)
+                || workspace_dir.starts_with(&reference_dir)
+            {
+                return Err(ConfigError::HostReference(reference.name.clone()));
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// Reject redirected output and overlap with read-only inputs before writing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if paths cannot be resolved or the output is unsafe.
+    fn output_directory(&self, task_dir: &Path, prompt: &Path) -> Result<PathBuf, ConfigError> {
+        // The task directory is canonical even when the output directory has yet to be created.
+        let output_dir = task_dir.join("out");
+        if output_dir.is_symlink() || (output_dir.exists() && !output_dir.is_dir()) {
+            return Err(ConfigError::Output);
+        }
+        for path in [self.directory.as_path(), prompt].into_iter().chain(
+            self.references
+                .iter()
+                .map(|reference| reference.directory.as_path()),
+        ) {
+            let input = canonical_path(path)?;
+            // Either nesting direction exposes part of a read-only input through the writable mount.
+            if output_dir.starts_with(&input) || input.starts_with(&output_dir) {
+                return Err(ConfigError::Output);
+            }
+        }
+        Ok(output_dir)
+    }
+}
+
+impl Config {
+    /// Check the manifest and required paths relative to the task directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unreadable or invalid manifest, an unresolved
+    /// workspace directory or a missing prompt file.
+    pub fn load(task_dir: &Path) -> Result<Self, ConfigError> {
+        let manifest = task_dir.join("run.toml");
+        let text = fs::read_to_string(&manifest).map_err(|source| ConfigError::Read {
+            path: manifest.clone(),
+            source,
+        })?;
+        let config: Manifest = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+            path: manifest,
+            source,
+        })?;
+        let agent = Agent::parse(&config.agent).ok_or(ConfigError::Agent(config.agent))?;
+
+        // Docker's swap limit is a total for RAM plus swap, so we need the RAM limit too.
+        if config.limits.swap_gib.is_some() && config.limits.memory_gib.is_none() {
+            return Err(ConfigError::SwapWithoutMemory);
+        }
+
+        let image = config.image.unwrap_or_else(|| "alpine:3.23".into());
+        // A leading dash can make Docker interpret the image argument as an option.
+        if image.is_empty()
+            || image.starts_with('-')
+            || image.contains(char::is_whitespace)
+            || image.contains(char::is_control)
+        {
+            return Err(ConfigError::Image);
+        }
+
+        let workspace = config.workspace.resolve(task_dir)?;
+
+        let prompt = task_dir.join("PROMPT.md");
+        if !prompt.is_file() {
+            return Err(ConfigError::Prompt(prompt));
+        }
+        let task_dir = canonical_path(task_dir)?;
+        let output_dir = workspace.output_directory(&task_dir, &prompt)?;
+        if matches!(workspace.mode, WorkspaceMode::Host) {
+            workspace.validate_host_checkout()?;
+        }
+        Ok(Self {
+            task_dir,
+            output_dir,
+            agent,
+            image,
+            workspace,
+            prompt,
+            recovery: config.recovery,
+            limits: config.limits,
+        })
+    }
+
+    /// Canonical directory containing the task's settings and output.
+    pub fn task_dir(&self) -> &Path {
+        &self.task_dir
+    }
 }
 
 /// Resolve a path before checking mount overlap.
@@ -239,36 +293,6 @@ fn canonical_path(path: &Path) -> Result<PathBuf, ConfigError> {
         path: path.into(),
         source,
     })
-}
-
-/// Reject redirected output and overlap with read-only inputs before writing.
-///
-/// # Errors
-///
-/// Returns an error if paths cannot be resolved or the output is unsafe.
-fn output_directory(
-    task_dir: &Path,
-    workspace_dir: &Path,
-    references: &[Reference],
-    prompt: &Path,
-) -> Result<PathBuf, ConfigError> {
-    // Resolve the parent because the output directory may not exist until startup.
-    let output_dir = canonical_path(task_dir)?.join("out");
-    if output_dir.is_symlink() || (output_dir.exists() && !output_dir.is_dir()) {
-        return Err(ConfigError::Output);
-    }
-    for path in [workspace_dir, prompt].into_iter().chain(
-        references
-            .iter()
-            .map(|reference| reference.directory.as_path()),
-    ) {
-        let input = canonical_path(path)?;
-        // Either nesting direction exposes part of a read-only input through the writable mount.
-        if output_dir.starts_with(&input) || input.starts_with(&output_dir) {
-            return Err(ConfigError::Output);
-        }
-    }
-    Ok(output_dir)
 }
 
 /// Resolve reference directories relative to the task directory.
@@ -334,7 +358,7 @@ mod tests {
 
     fn check_manifest(task_dir: &Path, manifest: &str) -> Result<Config, ConfigError> {
         fs::write(task_dir.join("run.toml"), manifest).unwrap();
-        check(task_dir)
+        Config::load(task_dir)
     }
 
     fn rejected(task_dir: &Path, manifest: &str) -> ConfigError {
@@ -357,7 +381,7 @@ mod tests {
         let run = task_dir();
         let task_dir = run.path();
         assert_eq!(
-            check_manifest(task_dir, VALID).unwrap().workspace_dir,
+            check_manifest(task_dir, VALID).unwrap().workspace.directory,
             task_dir.join("project")
         );
     }
@@ -368,7 +392,10 @@ mod tests {
         let project = run.path().join("project");
         let absolute = format!("agent = 'claude'\nworkspace.path = '{}'", project.display());
         assert_eq!(
-            check_manifest(run.path(), &absolute).unwrap().workspace_dir,
+            check_manifest(run.path(), &absolute)
+                .unwrap()
+                .workspace
+                .directory,
             project
         );
     }
@@ -540,7 +567,7 @@ mod tests {
         let task_dir = run.path();
         fs::write(task_dir.join("job.toml"), VALID).unwrap();
         assert!(matches!(
-            check(task_dir),
+            Config::load(task_dir),
             Err(ConfigError::Read { path, source })
                 if path == task_dir.join("run.toml") && source.kind() == io::ErrorKind::NotFound
         ));

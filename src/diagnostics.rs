@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -192,42 +193,44 @@ fn output(args: &[&str]) -> io::Result<String> {
     String::from_utf8(result.stdout).map_err(io::Error::other)
 }
 
-/// Read timestamped logs from the full current container invocation.
-///
-/// # Errors
-///
-/// Returns an error if Docker cannot retrieve the logs.
-fn recent(info: &ContainerInfo) -> io::Result<Recent> {
-    const LOG_LINES: &str = "200";
-    let mut args = vec!["logs", "--timestamps", "--tail", LOG_LINES];
-    if let Some(start) = info.state.started_at.as_deref() {
-        args.extend(["--since", start]);
-    }
-    args.push(&info.id);
-    let result = sandbox::probe(&args)?;
-    if !result.status.success() {
-        return Err(io::Error::other("Docker logs unavailable"));
-    }
-    let mut recent = Recent {
-        has_output: !result.stderr.is_empty(),
-        ..Recent::default()
-    };
-    for line in result.stdout.split(|byte| *byte == b'\n') {
-        let Ok(line) = std::str::from_utf8(line) else {
-            continue;
-        };
-        let Some((timestamp, text)) = line.split_once(' ') else {
-            continue;
-        };
-        recent.has_output = true;
-        if let Ok(event) = serde_json::from_str::<Value>(text) {
-            if event["agentbox"].is_null() && event["type"].is_string() {
-                recent.last_agent_output_at = Some(timestamp.into());
-            }
-            recent.evidence.observe(&event);
+impl Recent {
+    /// Read timestamped logs from the full current container invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Docker cannot retrieve the logs.
+    fn load(info: &ContainerInfo) -> io::Result<Self> {
+        const LOG_LINES: &str = "200";
+        let mut args = vec!["logs", "--timestamps", "--tail", LOG_LINES];
+        if let Some(start) = info.state.started_at.as_deref() {
+            args.extend(["--since", start]);
         }
+        args.push(&info.id);
+        let result = sandbox::probe(&args)?;
+        if !result.status.success() {
+            return Err(io::Error::other("Docker logs unavailable"));
+        }
+        let mut recent = Self {
+            has_output: !result.stderr.is_empty(),
+            ..Self::default()
+        };
+        for line in result.stdout.split(|byte| *byte == b'\n') {
+            let Ok(line) = std::str::from_utf8(line) else {
+                continue;
+            };
+            let Some((timestamp, text)) = line.split_once(' ') else {
+                continue;
+            };
+            recent.has_output = true;
+            if let Ok(event) = serde_json::from_str::<Value>(text) {
+                if event["agentbox"].is_null() && event["type"].is_string() {
+                    recent.last_agent_output_at = Some(timestamp.into());
+                }
+                recent.evidence.observe(&event);
+            }
+        }
+        Ok(recent)
     }
-    Ok(recent)
 }
 
 /// Open an optional regular file beneath the output directory.
@@ -287,191 +290,267 @@ fn blockers(task_dir: &Path) -> io::Result<Option<String>> {
     Ok((!text.is_empty()).then_some(text))
 }
 
-fn unavailable(findings: &mut Vec<Finding>, source: &str, error: &io::Error) {
-    findings.push(Finding {
-        kind: "evidence-unavailable",
-        detail: format!("{source} unavailable ({error})"),
-        next: "Review Docker output and access to the task directory.",
-    });
-}
-
-fn report(task_dir: &Path, info: ContainerInfo) -> Report {
-    let mut findings = Vec::new();
-    if info
-        .state
-        .error
-        .as_deref()
-        .is_some_and(|error| !error.is_empty())
-    {
-        findings.push(Finding {
-            kind: "docker-error",
-            detail: "Docker recorded a container error in its state".into(),
-            next: "Read the Docker error in the health report.",
-        });
-    }
-    let log = match recent(&info) {
-        Ok(log) => Some(log),
-        Err(error) => {
-            unavailable(&mut findings, "Container logs", &error);
-            None
-        }
-    };
-    let blockers = blockers(task_dir).unwrap_or_else(|error| {
-        unavailable(&mut findings, "Blocker note", &error);
-        None
-    });
-    if blockers.is_some() {
-        findings.push(Finding {
-            kind: "task-blocker",
-            detail: "The task recorded a blocker in out/BLOCKERS.md".into(),
-            next: "Read the active blocker note below.",
-        });
-    }
-    let progress = task_file(task_dir, "PROGRESS.md")
-        .and_then(|file| file.map(|file| file.metadata()?.modified()).transpose())
-        .unwrap_or_else(|error| {
-            unavailable(&mut findings, "Progress timestamp", &error);
-            None
-        })
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|time| time.as_secs());
-    let mut resources = None;
-    let current_time = now();
-    let running = info.state.status == "running";
-    if running {
-        resources = sample_resources(&info.id, &mut findings);
-        let expected_wait = log
-            .as_ref()
-            .is_some_and(|log| log.evidence.waiting(current_time));
-        if !expected_wait
-            && progress.is_none_or(|at| current_time.saturating_sub(at) >= QUIET_SECONDS)
+impl Report {
+    fn collect(task_dir: &Path, info: ContainerInfo) -> Self {
+        let log = Recent::load(&info);
+        let mut report = Self {
+            container_id: info.id,
+            phase: info.state.phase().to_owned(),
+            state: info.state,
+            resources: None,
+            last_agent_output_at: None,
+            progress_modified_unix_seconds: None,
+            retry_at_unix_seconds: None,
+            blockers: None,
+            findings: Vec::new(),
+        };
+        if report
+            .state
+            .error
+            .as_deref()
+            .is_some_and(|error| !error.is_empty())
         {
-            check_silence(&info.id, current_time, log.as_ref(), &mut findings);
+            report.findings.push(Finding {
+                kind: "docker-error",
+                detail: "Docker recorded a container error in its state".into(),
+                next: "Read the Docker error in the health report.",
+            });
         }
-    }
-    if info.state.oom_killed || saw_oom(&info, current_time, &mut findings) {
-        findings.push(Finding {
-            kind: "out-of-memory",
-            detail: "Docker recorded an OOM kill for this container".into(),
-            next: "Review memory limits and the last tool activity in the logs.",
-        });
-    }
-    let phase = info.state.phase().to_owned();
-    let problem = log
-        .as_ref()
-        .and_then(|log| log.evidence.last_problem)
-        .or(match phase.as_str() {
-            "login-required" => Some(Problem::Login),
-            "limited" => Some(Problem::Quota),
-            _ => None,
-        });
-    if let Some(problem) = problem {
-        findings.push(problem.finding());
-    }
-    if matches!(phase.as_str(), "failed" | "incomplete" | "interrupted") {
-        findings.push(Finding {
-            kind: "unfinished",
-            detail: format!("The sandbox exited with task state {phase}"),
-            next: "Review agentbox logs and resume the task if appropriate.",
-        });
-    }
-    Report {
-        container_id: info.id,
-        phase,
-        state: info.state,
-        resources,
-        retry_at_unix_seconds: log.as_ref().and_then(|log| log.evidence.until),
-        last_agent_output_at: log.and_then(|log| log.last_agent_output_at),
-        progress_modified_unix_seconds: progress,
-        blockers,
-        findings,
-    }
-}
 
-fn sample_resources(id: &str, findings: &mut Vec<Finding>) -> Option<Resources> {
-    const PRESSURE_PERCENT: f64 = 90.0;
-    let resources = output(&["stats", "--no-stream", "--format", "json", id])
-        .and_then(|text| serde_json::from_str::<Resources>(&text).map_err(io::Error::other))
-        .map_err(|error| unavailable(findings, "Resource sample", &error))
-        .ok();
-    if let Some(sample) = &resources
-        && sample
-            .memory_percent
-            .trim_end_matches('%')
-            .parse::<f64>()
-            .is_ok_and(|percent| percent >= PRESSURE_PERCENT)
-    {
-        findings.push(Finding {
-            kind: "memory-pressure",
-            detail: format!(
-                "Memory is at {} ({})",
-                sample.memory_percent, sample.memory_usage
-            ),
-            next: "Check the memory limit and the most recent tool activity.",
-        });
-    }
-    resources
-}
+        let log = log
+            .map_err(|error| report.unavailable("Container logs", &error))
+            .ok();
+        report.record_task_files(task_dir);
 
-fn check_silence(id: &str, current_time: u64, log: Option<&Recent>, findings: &mut Vec<Finding>) {
-    let Some(log) = log else {
-        return;
-    };
-    if !log.has_output {
-        findings.push(Finding {
-            kind: "activity-unavailable",
-            detail: "The sandbox is running without retained agent output or recent progress"
-                .into(),
-            next: "Check whether the agent has started or a tool is working silently.",
-        });
-        return;
-    }
-    let since = current_time.saturating_sub(QUIET_SECONDS).to_string();
-    match sandbox::probe(&["logs", "--since", &since, "--tail", "1", id]) {
-        Ok(result) if result.status.success() => {
-            if result.stdout.is_empty() && result.stderr.is_empty() {
-                findings.push(Finding {
-                    kind: "possible-stall",
-                    detail: format!(
-                        "No container output or progress updates for {QUIET_SECONDS} seconds"
-                    ),
-                    next: "Check whether a long-running tool is still making progress.",
-                });
+        let current_time = now();
+        if report.state.is_running() {
+            report.sample_resources();
+            let expected_wait = log
+                .as_ref()
+                .is_some_and(|log| log.evidence.waiting(current_time));
+            if !expected_wait
+                && report
+                    .progress_modified_unix_seconds
+                    .is_none_or(|at| current_time.saturating_sub(at) >= QUIET_SECONDS)
+            {
+                report.check_silence(current_time, log.as_ref());
             }
         }
-        Ok(_) => unavailable(
-            findings,
-            "Recent activity check",
-            &io::Error::other("Docker logs unavailable"),
-        ),
-        Err(error) => unavailable(findings, "Recent activity check", &error),
-    }
-}
-
-fn saw_oom(info: &ContainerInfo, now: u64, findings: &mut Vec<Finding>) -> bool {
-    let Some(start) = info.state.started_at.as_deref() else {
-        return false;
-    };
-    let until = now.to_string();
-    let filter = format!("container={}", info.id);
-    match output(&[
-        "events",
-        "--since",
-        start,
-        "--until",
-        &until,
-        "--filter",
-        &filter,
-        "--filter",
-        "event=oom",
-        "--format",
-        "{{.Action}}",
-    ]) {
-        Ok(events) => events.lines().any(|line| line == "oom"),
-        Err(error) => {
-            unavailable(findings, "Docker OOM event history", &error);
-            false
+        if report.state.oom_killed || report.saw_oom(current_time) {
+            report.findings.push(Finding {
+                kind: "out-of-memory",
+                detail: "Docker recorded an OOM kill for this container".into(),
+                next: "Review memory limits and the last tool activity in the logs.",
+            });
         }
+        report.record_outcome(log);
+        report
+    }
+
+    fn record_task_files(&mut self, task_dir: &Path) {
+        self.blockers = blockers(task_dir)
+            .map_err(|error| self.unavailable("Blocker note", &error))
+            .ok()
+            .flatten();
+        if self.blockers.is_some() {
+            self.findings.push(Finding {
+                kind: "task-blocker",
+                detail: "The task recorded a blocker in out/BLOCKERS.md".into(),
+                next: "Read the active blocker note below.",
+            });
+        }
+        self.progress_modified_unix_seconds = task_file(task_dir, "PROGRESS.md")
+            .and_then(|file| file.map(|file| file.metadata()?.modified()).transpose())
+            .map_err(|error| self.unavailable("Progress timestamp", &error))
+            .ok()
+            .flatten()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|time| time.as_secs());
+    }
+
+    fn record_outcome(&mut self, log: Option<Recent>) {
+        let problem =
+            log.as_ref()
+                .and_then(|log| log.evidence.last_problem)
+                .or(match self.phase.as_str() {
+                    "login-required" => Some(Problem::Login),
+                    "limited" => Some(Problem::Quota),
+                    _ => None,
+                });
+        if let Some(problem) = problem {
+            self.findings.push(problem.finding());
+        }
+        if matches!(self.phase.as_str(), "failed" | "incomplete" | "interrupted") {
+            self.findings.push(Finding {
+                kind: "unfinished",
+                detail: format!("The sandbox exited with task state {}", self.phase),
+                next: "Review agentbox logs and resume the task if appropriate.",
+            });
+        }
+        if let Some(log) = log {
+            self.retry_at_unix_seconds = log.evidence.until;
+            self.last_agent_output_at = log.last_agent_output_at;
+        }
+    }
+
+    fn unavailable(&mut self, source: &str, error: &io::Error) {
+        self.findings.push(Finding {
+            kind: "evidence-unavailable",
+            detail: format!("{source} unavailable ({error})"),
+            next: "Review Docker output and access to the task directory.",
+        });
+    }
+
+    fn sample_resources(&mut self) {
+        const PRESSURE_PERCENT: f64 = 90.0;
+        self.resources = output(&[
+            "stats",
+            "--no-stream",
+            "--format",
+            "json",
+            &self.container_id,
+        ])
+        .and_then(|text| serde_json::from_str::<Resources>(&text).map_err(io::Error::other))
+        .map_err(|error| self.unavailable("Resource sample", &error))
+        .ok();
+        if let Some(sample) = &self.resources
+            && sample
+                .memory_percent
+                .trim_end_matches('%')
+                .parse::<f64>()
+                .is_ok_and(|percent| percent >= PRESSURE_PERCENT)
+        {
+            self.findings.push(Finding {
+                kind: "memory-pressure",
+                detail: format!(
+                    "Memory is at {} ({})",
+                    sample.memory_percent, sample.memory_usage
+                ),
+                next: "Check the memory limit and the most recent tool activity.",
+            });
+        }
+    }
+
+    fn check_silence(&mut self, current_time: u64, log: Option<&Recent>) {
+        let Some(log) = log else {
+            return;
+        };
+        if !log.has_output {
+            self.findings.push(Finding {
+                kind: "activity-unavailable",
+                detail: "The sandbox is running without retained agent output or recent progress"
+                    .into(),
+                next: "Check whether the agent has started or a tool is working silently.",
+            });
+            return;
+        }
+        let since = current_time.saturating_sub(QUIET_SECONDS).to_string();
+        match sandbox::probe(&["logs", "--since", &since, "--tail", "1", &self.container_id]) {
+            Ok(result) if result.status.success() => {
+                if result.stdout.is_empty() && result.stderr.is_empty() {
+                    self.findings.push(Finding {
+                        kind: "possible-stall",
+                        detail: format!(
+                            "No container output or progress updates for {QUIET_SECONDS} seconds"
+                        ),
+                        next: "Check whether a long-running tool is still making progress.",
+                    });
+                }
+            }
+            Ok(_) => self.unavailable(
+                "Recent activity check",
+                &io::Error::other("Docker logs unavailable"),
+            ),
+            Err(error) => self.unavailable("Recent activity check", &error),
+        }
+    }
+
+    fn saw_oom(&mut self, now: u64) -> bool {
+        let Some(start) = self.state.started_at.as_deref() else {
+            return false;
+        };
+        let until = now.to_string();
+        let filter = format!("container={}", self.container_id);
+        match output(&[
+            "events",
+            "--since",
+            start,
+            "--until",
+            &until,
+            "--filter",
+            &filter,
+            "--filter",
+            "event=oom",
+            "--format",
+            "{{.Action}}",
+        ]) {
+            Ok(events) => events.lines().any(|line| line == "oom"),
+            Err(error) => {
+                self.unavailable("Docker OOM event history", &error);
+                false
+            }
+        }
+    }
+
+    /// Write the report in the requested format.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the report cannot be serialized or written.
+    fn write(&self, json: bool, mut writer: impl Write) -> io::Result<()> {
+        if json {
+            serde_json::to_writer_pretty(&mut writer, self).map_err(io::Error::other)?;
+            writeln!(writer)?;
+            return Ok(());
+        }
+        writeln!(writer, "{} (container {})", self.phase, self.container_id)?;
+        if let Some(error) = self
+            .state
+            .error
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            let error: String = error.chars().filter(|ch| !ch.is_control()).collect();
+            writeln!(writer, "Docker error {error}")?;
+        }
+        if let Some(sample) = &self.resources {
+            writeln!(
+                writer,
+                "CPU {} · memory {} · processes/threads {}",
+                sample.cpu_percent, sample.memory_usage, sample.pids
+            )?;
+        }
+        if let Some(at) = &self.last_agent_output_at {
+            writeln!(writer, "Last agent output {at}")?;
+        }
+        let current_time = now();
+        if let Some(at) = self.progress_modified_unix_seconds {
+            writeln!(
+                writer,
+                "Progress updated {}s ago",
+                current_time.saturating_sub(at)
+            )?;
+        }
+        if let Some(delay) = self
+            .retry_at_unix_seconds
+            .and_then(|at| NonZeroU64::new(at.saturating_sub(current_time)))
+        {
+            writeln!(writer, "Retry in {delay}s")?;
+        }
+        if self.findings.is_empty() {
+            writeln!(writer, "No issues found in the available evidence.")?;
+        }
+        for finding in &self.findings {
+            writeln!(
+                writer,
+                "{} — {}. {}",
+                finding.kind, finding.detail, finding.next
+            )?;
+        }
+        if let Some(blockers) = &self.blockers {
+            writeln!(writer, "\n{blockers}")?;
+        }
+        Ok(())
     }
 }
 
@@ -480,58 +559,9 @@ fn saw_oom(info: &ContainerInfo, now: u64, findings: &mut Vec<Finding>) -> bool 
 /// # Errors
 ///
 /// Returns an error if the sandbox cannot be identified or the report cannot be written.
-pub fn health(task_dir: &Path, json: bool, mut writer: impl Write) -> Result<(), HealthError> {
-    let name = sandbox::run_name(task_dir)?;
-    let report = report(task_dir, sandbox::inspect(&name, &name)?);
-    if json {
-        serde_json::to_writer_pretty(&mut writer, &report).map_err(io::Error::other)?;
-        writeln!(writer)?;
-        return Ok(());
-    }
-    writeln!(
-        writer,
-        "{} (container {})",
-        report.phase, report.container_id
-    )?;
-    if let Some(error) = report
-        .state
-        .error
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        let error: String = error.chars().filter(|ch| !ch.is_control()).collect();
-        writeln!(writer, "Docker error {error}")?;
-    }
-    if let Some(sample) = &report.resources {
-        writeln!(
-            writer,
-            "CPU {} · memory {} · processes/threads {}",
-            sample.cpu_percent, sample.memory_usage, sample.pids
-        )?;
-    }
-    if let Some(at) = &report.last_agent_output_at {
-        writeln!(writer, "Last agent output {at}")?;
-    }
-    if let Some(at) = report.progress_modified_unix_seconds {
-        writeln!(writer, "Progress updated {}s ago", now().saturating_sub(at))?;
-    }
-    if let Some(at) = report.retry_at_unix_seconds.filter(|at| *at > now()) {
-        writeln!(writer, "Retry in {}s", at.saturating_sub(now()))?;
-    }
-    if report.findings.is_empty() {
-        writeln!(writer, "No issues found in the available evidence.")?;
-    }
-    for finding in &report.findings {
-        writeln!(
-            writer,
-            "{} — {}. {}",
-            finding.kind, finding.detail, finding.next
-        )?;
-    }
-    if let Some(blockers) = &report.blockers {
-        writeln!(writer, "\n{blockers}")?;
-    }
-    Ok(())
+pub fn health(task_dir: &Path, json: bool, writer: impl Write) -> Result<(), HealthError> {
+    let report = Report::collect(task_dir, ContainerInfo::for_task(task_dir)?);
+    Ok(report.write(json, writer)?)
 }
 
 #[cfg(test)]

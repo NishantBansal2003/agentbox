@@ -49,6 +49,27 @@ fn health_confirmed_oom() {
 }
 
 #[test]
+fn health_maps_exited_task_phase() {
+    for (exit_code, phase) in [(1, "failed"), (75, "incomplete")] {
+        let state = format!(r#"{{"Status":"exited","ExitCode":{exit_code}}}"#);
+        let home = fixture(&state, "logs) exit 0 ;;");
+        let data = report(&home);
+        assert_eq!(data["phase"], phase, "{exit_code}");
+    }
+}
+
+#[test]
+fn health_samples_resources_only_while_running() {
+    let home = fixture(
+        r#"{"Status":"exited","ExitCode":0}"#,
+        r#"logs) exit 0 ;;
+        stats) echo '{"CPUPerc":"1%","MemPerc":"20%","MemUsage":"2GiB / 10GiB","PIDs":"3"}' ;;"#,
+    );
+    let data = report(&home);
+    assert!(data["resources"].is_null(), "{data}");
+}
+
+#[test]
 fn health_sigkill_without_oom_evidence() {
     let home = fixture(r#"{"Status":"exited","ExitCode":137}"#, "logs) exit 0 ;;");
     let data = report(&home);
