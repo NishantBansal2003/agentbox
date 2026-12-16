@@ -1,22 +1,22 @@
-//! Retained and streaming run logs.
+//! Show captured output from the Agentbox sandbox.
 
 use super::CommandError;
 use crate::sandbox::Action;
 use clap::Args;
 use std::path::PathBuf;
 
-/// Retained and streaming run logs.
+/// Arguments for viewing the sandbox output.
 #[derive(Debug, Args)]
 pub struct LogsArgs {
     /// Directory used to start the run.
     run_dir: PathBuf,
-    /// Stream new output.
+    /// Keep streaming output as it arrives.
     #[arg(short, long)]
     follow: bool,
 }
 
 impl LogsArgs {
-    /// Show retained output and optionally follow new entries.
+    /// Show captured output from the Agentbox sandbox.
     ///
     /// # Errors
     ///

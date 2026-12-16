@@ -16,7 +16,6 @@ mod health;
 mod login;
 mod logs;
 mod resume;
-mod shell;
 mod start;
 mod stop;
 pub use __run::SuperviseArgs;
@@ -26,7 +25,6 @@ pub use health::HealthArgs;
 pub use login::LoginArgs;
 pub use logs::LogsArgs;
 pub use resume::ResumeArgs;
-pub use shell::ShellArgs;
 pub use start::StartArgs;
 pub use stop::StopArgs;
 

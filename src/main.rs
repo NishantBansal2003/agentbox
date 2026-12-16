@@ -1,8 +1,8 @@
 //! Command-line entry point for agentbox runs.
 
 use crate::commands::{
-    CheckArgs, CommandError, DashArgs, HealthArgs, LoginArgs, LogsArgs, ResumeArgs, ShellArgs,
-    StartArgs, StopArgs, SuperviseArgs,
+    CheckArgs, CommandError, DashArgs, HealthArgs, LoginArgs, LogsArgs, ResumeArgs, StartArgs,
+    StopArgs, SuperviseArgs,
 };
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -40,10 +40,8 @@ enum Commands {
     Resume(ResumeArgs),
     /// Diagnose the sandbox and report blockers for a task.
     Health(HealthArgs),
-    /// Print retained run logs.
+    /// Show captured output from the Agentbox sandbox.
     Logs(LogsArgs),
-    /// Inspect the project in an offline shell.
-    Shell(ShellArgs),
     /// Show the local dashboard for one run or all runs.
     Dash(DashArgs),
     #[command(name = "__run", hide = true, disable_help_flag = true)]
@@ -65,7 +63,6 @@ impl Commands {
             Self::Resume(args) => args.execute()?,
             Self::Health(args) => args.execute()?,
             Self::Logs(args) => args.execute()?,
-            Self::Shell(args) => args.execute()?,
             Self::Dash(args) => args.execute()?,
             Self::Supervise(args) => return args.execute().map(ExitCode::from),
         }

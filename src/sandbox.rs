@@ -1,6 +1,6 @@
-//! Build Docker commands for interactive shells and background runs.
+//! Build Docker commands for provider login and background tasks.
 
-use crate::config::{Config, Limits};
+use crate::config::{Config, Limits, WorkspaceMode};
 use crate::runner::SessionMode;
 use serde::{Deserialize, Serialize};
 use std::io::{self, IsTerminal, Read, Seek};
@@ -30,15 +30,9 @@ pub enum SandboxError {
     Resume(String),
 }
 
-/// Where the shell works on the project.
+/// Container operations that start a new sandbox.
 #[derive(Clone, Copy)]
 pub enum Mode {
-    /// Inspect the original read-only bind mount.
-    ReadOnly,
-    /// Copy the project into temporary memory.
-    Copy,
-    /// Store a copy in a volume specific to this run directory.
-    Persist,
     /// Authenticate the selected CLI without mounting any run files.
     Login,
     /// Run one agent in the background with a persistent project.
@@ -77,23 +71,16 @@ fn container(dir: &Path, config: &Config, mode: Mode) -> Result<Command, Sandbox
         }
     }
     apply_limits(&mut docker, &config.limits);
-    match mode {
-        Mode::Login | Mode::Start => {
-            let volume = volume_name(dir, &config.workspace)?;
-            docker.args([
-                "--network=bridge",
-                "--env=HOME=/agent-home",
-                "--mount",
-                &format!(
-                    "type=volume,src={volume}-{}-home,dst=/agent-home,volume-nocopy",
-                    config.agent
-                ),
-            ]);
-        }
-        Mode::ReadOnly | Mode::Copy | Mode::Persist => {
-            docker.arg("--network=none");
-        }
-    }
+    let volume = volume_name(dir, &config.workspace)?;
+    docker.args([
+        "--network=bridge",
+        "--env=HOME=/agent-home",
+        "--mount",
+        &format!(
+            "type=volume,src={volume}-{}-home,dst=/agent-home,volume-nocopy",
+            config.agent
+        ),
+    ]);
     docker.args([
         "--read-only",
         "--cap-drop=ALL",
@@ -139,32 +126,37 @@ fn login_command(mut docker: Command, config: &Config) -> Command {
 /// Returns an error for invalid mounts or inaccessible output.
 pub fn run(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxError> {
     let mut docker = container(dir, config, mode)?;
-    let project = match mode {
-        Mode::Login => return Ok(login_command(docker, config)),
-        Mode::ReadOnly => "/workspace",
-        Mode::Copy => {
-            docker.arg("--tmpfs=/workspace:exec,nosuid,nodev");
-            "/source"
+    if matches!(mode, Mode::Login) {
+        return Ok(login_command(docker, config));
+    }
+    let name = volume_name(dir, &config.workspace)?;
+    let out = &config.output;
+    let source = mount_source(out)?;
+    std::fs::create_dir_all(out).map_err(|source| SandboxError::Output {
+        path: out.clone(),
+        source,
+    })?;
+    docker.args([
+        "--mount",
+        &format!("type=bind,src={source},dst=/workspace/out,bind-recursive=disabled"),
+        "--mount",
+        &format!("type=volume,src={name},dst=/workspace,volume-nocopy"),
+    ]);
+    let prepare = match config.workspace_mode {
+        WorkspaceMode::Copy => {
+            docker.args([
+                "--workdir=/workspace",
+                "--mount",
+                &mount(&config.workspace, "/source")?,
+            ]);
+            PREPARE
         }
-        Mode::Persist | Mode::Start => {
-            let name = volume_name(dir, &config.workspace)?;
-            let out = &config.output;
-            let source = mount_source(out)?;
-            std::fs::create_dir_all(out).map_err(|source| SandboxError::Output {
-                path: out.clone(),
-                source,
-            })?;
-            docker.arg("--mount").arg(format!(
-                "type=bind,src={source},dst=/workspace/out,bind-recursive=disabled"
-            ));
-            log::info!("workspace volume: {name}");
-            docker.arg("--mount").arg(format!(
-                "type=volume,src={name},dst=/workspace,volume-nocopy"
-            ));
-            "/source"
+        WorkspaceMode::Host => {
+            mount_checkout(&mut docker, &config.workspace)?;
+            ""
         }
     };
-    if matches!(mode, Mode::Start) && config.recovery.is_some() {
+    if config.recovery.is_some() {
         // The host executable supplies the supervisor to images that only contain the agent CLI.
         let executable = std::env::current_exe().map_err(SandboxError::Executable)?;
         docker.arg("--mount").arg(mount(&executable, "/agentbox")?);
@@ -176,29 +168,50 @@ pub fn run(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxEr
         )?);
     }
     docker.args([
-        "--workdir=/workspace",
-        "--mount",
-        &mount(&config.workspace, project)?,
         "--mount",
         &mount(&config.prompt, "/PROMPT.md")?,
         "--entrypoint=/bin/sh",
         &config.image,
     ]);
-    match mode {
-        Mode::ReadOnly | Mode::Login => {}
-        Mode::Copy => {
-            docker.args(["-c", "cp -RP /source/. /workspace/ && exec /bin/sh"]);
-        }
-        Mode::Persist => {
-            docker.args(["-ec", &format!("{PREPARE}\nexec /bin/sh")]);
-        }
-        Mode::Start => start_command(&mut docker, config),
-    }
+    log::info!("workspace volume: {name}");
+    start_command(&mut docker, config, prepare);
     Ok(docker)
 }
 
+/// Attach the checkout and its Git database while protecting hooks and config.
+///
+/// # Errors
+///
+/// Returns an error for inaccessible paths or paths that cannot be encoded for Docker.
+fn mount_checkout(docker: &mut Command, checkout: &Path) -> Result<(), SandboxError> {
+    let checkout = canonical_path(checkout)?;
+    let root = mount_source(&checkout)?;
+    docker.args([
+        "--workdir=/workspace/project",
+        "--mount",
+        &format!("type=bind,src={root},dst=/workspace/project,bind-recursive=disabled"),
+        "--mount",
+        &format!("type=bind,src={root}/.git,dst=/workspace/project/.git,bind-recursive=disabled"),
+        "--mount",
+        &mount(
+            &checkout.join(".git/config"),
+            "/workspace/project/.git/config",
+        )?,
+        "--mount",
+        &mount(
+            &checkout.join(".git/hooks"),
+            "/workspace/project/.git/hooks",
+        )?,
+        // Rootful Docker can run as a different UID from the checkout's owner.
+        "--env=GIT_CONFIG_COUNT=1",
+        "--env=GIT_CONFIG_KEY_0=safe.directory",
+        "--env=GIT_CONFIG_VALUE_0=/workspace/project",
+    ]);
+    Ok(())
+}
+
 /// Select the provider command and optionally supervise it.
-fn start_command(docker: &mut Command, config: &Config) {
+fn start_command(docker: &mut Command, config: &Config, prepare: &str) {
     // Keep prompt text out of shell syntax. Exit 75 means a clean but unfinished turn.
     const RUN: &str = r#"mkdir -p "$HOME" "$AGENTBOX_OUT"
 if [ -f "$AGENTBOX_OUT/DONE" ]; then exit 0; fi
@@ -215,7 +228,7 @@ if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
         };
         docker.args([
             "-ec",
-            &format!("{PREPARE}\nexec /agentbox __run \"$@\""),
+            &format!("{prepare}exec /agentbox __run \"$@\""),
             "agentbox",
             &policy.attempts.to_string(),
             &policy.timeout_seconds.to_string(),
@@ -223,7 +236,7 @@ if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
             "/PROMPT.md",
         ]);
     } else {
-        docker.args(["-ec", &format!("{PREPARE}\n{RUN}"), "agentbox"]);
+        docker.args(["-ec", &format!("{prepare}{RUN}"), "agentbox"]);
     }
     docker
         .arg(config.agent.name())
@@ -236,7 +249,8 @@ const PREPARE: &str = r#"if [ ! -d project ]; then
     cp -RP /source/. "$staging/"
     mv -T "$staging" project
 fi
-cd project"#;
+cd project
+"#;
 
 /// Resolve a Docker input or report the path that failed.
 fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
@@ -309,9 +323,9 @@ pub enum Action {
     Resume,
     /// Stop the task's container.
     Stop,
-    /// Print retained logs.
+    /// Print captured sandbox output.
     Logs,
-    /// Print retained logs and stream new output.
+    /// Print captured sandbox output and stream new messages.
     Follow,
 }
 

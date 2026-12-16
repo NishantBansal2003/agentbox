@@ -186,10 +186,6 @@ fn login_shares_provider_home_with_start() {
             assert!(command.contains("--network=bridge\n--env=HOME=/agent-home"));
             assert!(!command.contains("--network=none"));
         }
-        let shell = run(&home, &["shell", "--persist", "run"]);
-        let shell = String::from_utf8(shell.stdout).unwrap();
-        assert!(shell.contains("--network=none"));
-        assert!(!shell.contains("/agent-home"));
     }
 }
 
@@ -211,7 +207,7 @@ fn start_recovery() {
 
 #[test]
 fn start_output_directory() {
-    // Starting a run and opening a persistent shell share the host output directory.
+    // The run binds its existing output directory without replacing its files.
     let home = setup();
     let dir = home.path().canonicalize().unwrap().join("run");
     record_docker(home.path());
@@ -229,6 +225,6 @@ fn start_output_directory() {
     );
     assert!(args(&["start", "run"]).contains(&mount));
     fs::write(out.join("DONE"), "").unwrap();
-    assert!(args(&["shell", "--persist", "run"]).contains(&mount));
+    assert!(args(&["start", "run"]).contains(&mount));
     assert!(out.join("DONE").is_file());
 }

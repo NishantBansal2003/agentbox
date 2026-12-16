@@ -8,7 +8,7 @@ use tempfile::TempDir;
 mod dashboard;
 mod health;
 mod runs;
-mod shell;
+mod workspace;
 
 const VALID: &str = "agent = 'claude'\n[workspace]\npath = 'project'";
 
@@ -84,23 +84,7 @@ fn usage_invalid_arguments() {
         ),
         (&["status", "run"], "unrecognized subcommand 'status'"),
         (&["check", "--copy", "run"], "unexpected argument '--copy'"),
-        (&["shell", "--copy"], "required arguments were not provided"),
-        (
-            &["shell", "--persist"],
-            "required arguments were not provided",
-        ),
-        (
-            &["shell", "--copy", "--persist", "run"],
-            "'--copy' cannot be used with '--persist'",
-        ),
-        (
-            &["check", "--persist", "run"],
-            "unexpected argument '--persist'",
-        ),
-        (
-            &["shell", "--unknown", "run"],
-            "unexpected argument '--unknown'",
-        ),
+        (&["shell", "run"], "unrecognized subcommand 'shell'"),
     ] {
         let output = run(&home, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -108,7 +92,7 @@ fn usage_invalid_arguments() {
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.starts_with("error: "), "{error}");
         assert!(error.contains(reason), "{error}");
-        let command = if matches!(args[0], "other" | "status") {
+        let command = if matches!(args[0], "other" | "status" | "shell") {
             "<COMMAND>"
         } else {
             args[0]
@@ -135,12 +119,14 @@ fn help_public_commands() {
             "Restart the sandbox to continue unfinished work",
         ),
         (&["help"], "agentbox <COMMAND>"),
-        (&["help", "shell"], "--persist"),
         (&["check", "--help"], "<RUN_DIR>"),
         (&["dash", "--help"], "[RUN_DIR]"),
         (&["health", "--help"], "--json"),
+        (
+            &["--help"],
+            "Show captured output from the Agentbox sandbox",
+        ),
         (&["logs", "-h"], "-f, --follow"),
-        (&["shell", "--help"], "--persist"),
     ] {
         let output = run(&home, args);
         assert!(output.status.success(), "{output:?}");

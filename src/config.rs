@@ -54,7 +54,20 @@ pub struct Limits {
 struct Workspace {
     path: PathBuf,
     #[serde(default)]
+    mode: WorkspaceMode,
+    #[serde(default)]
     references: BTreeMap<String, PathBuf>,
+}
+
+/// Where an agent's project changes are saved.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceMode {
+    /// Edit a copy in the run's Docker volume.
+    #[default]
+    Copy,
+    /// Edit the explicitly selected host checkout.
+    Host,
 }
 
 /// Run manifest and workspace validation errors.
@@ -83,6 +96,12 @@ pub enum ConfigError {
     NoHome,
     #[error("workspace is not an accessible directory: {0}")]
     Workspace(PathBuf),
+    #[error(
+        "workspace.mode = 'host' requires a standalone Git checkout with .git/config and .git/hooks: {0}"
+    )]
+    HostCheckout(PathBuf),
+    #[error("reference {0:?} overlaps the writable host checkout")]
+    HostReference(String),
     #[error("prompt is not an accessible file: {0}")]
     Prompt(PathBuf),
     #[error("out must be a separate directory outside the project and references")]
@@ -107,13 +126,15 @@ pub struct Config {
     pub references: Vec<Reference>,
     /// Project directory resolved relative to the run.
     pub workspace: PathBuf,
+    /// Whether work is saved to the host checkout or an isolated copy.
+    pub workspace_mode: WorkspaceMode,
     /// Task instructions in the run directory.
     pub prompt: PathBuf,
-    /// Host output directory for persistent modes.
+    /// Host output directory for the run.
     pub output: PathBuf,
     /// Optional session supervisor settings.
     pub recovery: Option<Recovery>,
-    /// Resource limits for all shell modes.
+    /// Resource limits for the sandbox.
     pub limits: Limits,
 }
 
@@ -166,15 +187,54 @@ pub fn check(dir: &Path) -> Result<Config, ConfigError> {
         return Err(ConfigError::Prompt(prompt));
     }
     let output = output_directory(dir, &workspace, &references, &prompt)?;
+    if matches!(config.workspace.mode, WorkspaceMode::Host) {
+        validate_host_checkout(&workspace, &references)?;
+    }
     Ok(Config {
         output,
         agent,
         image,
         references,
         workspace,
+        workspace_mode: config.workspace.mode,
         prompt,
         recovery: config.recovery,
         limits: config.limits,
+    })
+}
+
+/// Keep Git metadata and read-only references inside their intended mount boundaries.
+///
+/// # Errors
+///
+/// Returns an error for a linked or incomplete checkout, unresolved paths or overlapping references.
+fn validate_host_checkout(workspace: &Path, references: &[Reference]) -> Result<(), ConfigError> {
+    let git = workspace.join(".git");
+    if !fs::symlink_metadata(&git).is_ok_and(|meta| meta.is_dir())
+        || !fs::symlink_metadata(git.join("config")).is_ok_and(|meta| meta.is_file())
+        || !fs::symlink_metadata(git.join("hooks")).is_ok_and(|meta| meta.is_dir())
+    {
+        return Err(ConfigError::HostCheckout(workspace.into()));
+    }
+    let workspace = canonical_path(workspace)?;
+    for reference in references {
+        let path = canonical_path(&reference.path)?;
+        if path.starts_with(&workspace) || workspace.starts_with(&path) {
+            return Err(ConfigError::HostReference(reference.name.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a path before checking mount overlap.
+///
+/// # Errors
+///
+/// Returns an error if the path cannot be resolved.
+fn canonical_path(path: &Path) -> Result<PathBuf, ConfigError> {
+    path.canonicalize().map_err(|source| ConfigError::Read {
+        path: path.into(),
+        source,
     })
 }
 
@@ -189,14 +249,8 @@ fn output_directory(
     references: &[Reference],
     prompt: &Path,
 ) -> Result<PathBuf, ConfigError> {
-    let canonical = |path: &Path| {
-        path.canonicalize().map_err(|source| ConfigError::Read {
-            path: path.into(),
-            source,
-        })
-    };
     // Resolve the parent because the output directory may not exist until startup.
-    let out = canonical(dir)?.join("out");
+    let out = canonical_path(dir)?.join("out");
     if out.is_symlink() || (out.exists() && !out.is_dir()) {
         return Err(ConfigError::Output);
     }
@@ -204,7 +258,7 @@ fn output_directory(
         .into_iter()
         .chain(references.iter().map(|reference| reference.path.as_path()))
     {
-        let input = canonical(path)?;
+        let input = canonical_path(path)?;
         // Either nesting direction exposes part of a read-only input through the writable mount.
         if out.starts_with(&input) || input.starts_with(&out) {
             return Err(ConfigError::Output);

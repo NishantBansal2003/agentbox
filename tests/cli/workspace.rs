@@ -1,11 +1,12 @@
-//! Shell mounts, resource limits and persistent copies.
+//! Workspace mounts, resource limits and isolated project copies.
 
 use super::{VALID, check, failure, record_docker, run, setup};
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::process::Command;
 
 #[test]
-fn shell_missing_docker() {
+fn start_missing_docker() {
     // At warn level the missing Docker error is visible but the volume message is hidden.
     let home = setup();
     assert!(check(&home, VALID).status.success());
@@ -13,14 +14,14 @@ fn shell_missing_docker() {
         .current_dir(home.path())
         .env("PATH", home.path())
         .env("RUST_LOG", "warn")
-        .args(["shell", "--persist", "run"])
+        .args(["start", "run"])
         .output()
         .unwrap();
     assert!(failure(&output).starts_with("cannot start docker: "));
 }
 
 #[test]
-fn shell_read_only_inputs() {
+fn start_read_only_inputs() {
     // Record the Docker arguments without requiring a daemon or a terminal.
     let home = setup();
     let dir = home.path().canonicalize().unwrap();
@@ -32,52 +33,25 @@ fn shell_read_only_inputs() {
     )
     .unwrap();
     let base = dir.display();
-    for (args, target) in [
-        (&["shell", "run"][..], "/workspace"),
-        (&["shell", "--copy", "run"], "/source"),
-    ] {
-        let output = run(&home, args);
-        assert_eq!(output.status.code(), Some(17), "{output:?}");
-        let actual = String::from_utf8(output.stdout).unwrap();
-        let mut expected = vec!["run", "--rm", "--pull=never", "--interactive"];
-        let project = format!(
-            "type=bind,src={base}/my project,dst={target},readonly,bind-recursive=disabled"
-        );
-        let prompt = format!(
-            "type=bind,src={base}/run/PROMPT.md,dst=/PROMPT.md,readonly,bind-recursive=disabled"
-        );
-        expected.extend([
-            "--network=none",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-        ]);
-        if target == "/source" {
-            expected.push("--tmpfs=/workspace:exec,nosuid,nodev");
-        }
-        expected.extend([
-            "--workdir=/workspace",
-            "--mount",
-            &project,
-            "--mount",
-            &prompt,
-            "--entrypoint=/bin/sh",
-            "alpine:3.23",
-        ]);
-        if target == "/source" {
-            expected.extend(["-c", "cp -RP /source/. /workspace/ && exec /bin/sh"]);
-        }
-        assert_eq!(actual.lines().collect::<Vec<_>>(), expected);
-    }
+    let output = run(&home, &["start", "run"]);
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    let args = String::from_utf8(output.stdout).unwrap();
+    assert!(args.contains(&format!(
+        "type=bind,src={base}/my project,dst=/source,readonly,bind-recursive=disabled"
+    )));
+    assert!(args.contains(&format!(
+        "type=bind,src={base}/run/PROMPT.md,dst=/PROMPT.md,readonly,bind-recursive=disabled"
+    )));
+    assert!(args.contains("--workdir=/workspace\n"));
 }
 
 #[test]
-fn shell_invalid_inputs() {
+fn start_invalid_inputs() {
     // Invalid runs and paths must fail before Docker is launched.
     let home = setup();
     let dir = home.path().join("run");
-    let shell = || run(&home, &["shell", "run"]);
-    assert!(failure(&shell()).contains("cannot read run/run.toml"));
+    let start = || run(&home, &["start", "run"]);
+    assert!(failure(&start()).contains("cannot read run/run.toml"));
     for name in ["a,b", "a\"b", "a\nb", "a\rb"] {
         fs::create_dir(dir.join(name)).unwrap();
         fs::write(
@@ -85,12 +59,12 @@ fn shell_invalid_inputs() {
             format!("agent = 'codex'\nworkspace.path = {name:?}"),
         )
         .unwrap();
-        assert!(failure(&shell()).contains("Docker mount requires"));
+        assert!(failure(&start()).contains("Docker mount requires"));
     }
 }
 
 #[test]
-fn shell_persistent_volume_identity() {
+fn start_persistent_volume_identity() {
     // Reopening a run through a different spelling must preserve its edits.
     let home = setup();
     let dir = home.path().canonicalize().unwrap();
@@ -101,7 +75,7 @@ fn shell_persistent_volume_identity() {
             VALID.replace("project", project),
         )
         .unwrap();
-        let output = run(&home, &["shell", "--persist", dir_name]);
+        let output = run(&home, &["start", dir_name]);
         assert_eq!(output.status.code(), Some(17), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
         let name = stderr
@@ -114,7 +88,6 @@ fn shell_persistent_volume_identity() {
         )));
         assert!(args.contains("dst=/source,readonly,bind-recursive=disabled"));
         assert!(args.contains("dst=/PROMPT.md,readonly,bind-recursive=disabled"));
-        assert!(!args.contains("--tmpfs"));
         name.to_owned()
     };
     fs::create_dir(dir.join("other")).unwrap();
@@ -126,16 +99,17 @@ fn shell_persistent_volume_identity() {
 }
 
 #[test]
-fn shell_persistent_copy_recovery() {
-    // A failed initial copy must not become the next shell's working tree.
+fn start_persistent_copy_recovery() {
+    // A failed initial copy must not become the next attempt's working tree.
     let home = setup();
     let dir = home.path();
     record_docker(dir);
     fs::write(dir.join("run/run.toml"), VALID).unwrap();
-    let output = run(&home, &["shell", "--persist", "run"]);
+    let output = run(&home, &["start", "run"]);
     let args = String::from_utf8(output.stdout).unwrap();
     let (_, script) = args.split_once("\n-ec\n").unwrap();
-    let script = script.replace("/source/.", "../source/.");
+    let (prepare, _) = script.split_once("\ncd project\n").unwrap();
+    let script = prepare.replace("/source/.", "../source/.");
     let work = dir.join("volume");
     fs::create_dir(&work).unwrap();
     let open = || {
@@ -162,18 +136,16 @@ fn shell_persistent_copy_recovery() {
 }
 
 #[test]
-fn shell_resource_limits() {
+fn start_resource_limits() {
     // Runs can bound memory alone or combine it with CPU and process quotas.
     let home = setup();
     record_docker(home.path());
-    for (mode, limits, expected) in [
+    for (limits, expected) in [
         (
-            &["shell", "run"][..],
             "memory_gib = 20\nswap_gib = 2",
             vec!["--memory=20g", "--memory-swap=22g"],
         ),
         (
-            &["shell", "--copy", "run"],
             "memory_gib = 16\ncpus = 6\npids = 4096",
             vec![
                 "--memory=16g",
@@ -183,7 +155,6 @@ fn shell_resource_limits() {
             ],
         ),
         (
-            &["shell", "--persist", "run"],
             "memory_gib = 1\nswap_gib = 0\ncpus = 1\npids = 1",
             vec![
                 "--memory=1g",
@@ -192,14 +163,14 @@ fn shell_resource_limits() {
                 "--pids-limit=1",
             ],
         ),
-        (&["shell", "run"], "cpus = 2", vec!["--cpus=2"]),
+        ("cpus = 2", vec!["--cpus=2"]),
     ] {
         fs::write(
             home.path().join("run/run.toml"),
             format!("{VALID}\n[limits]\n{limits}"),
         )
         .unwrap();
-        let output = run(&home, mode);
+        let output = run(&home, &["start", "run"]);
         assert_eq!(output.status.code(), Some(17), "{output:?}");
         let args = String::from_utf8(output.stdout).unwrap();
         let flags = args
@@ -215,7 +186,7 @@ fn shell_resource_limits() {
 }
 
 #[test]
-fn shell_local_image_and_references() {
+fn start_local_image_and_references() {
     // Two tools can consult the same reference using different path spellings.
     let home = setup();
     let base = home.path().canonicalize().unwrap();
@@ -225,10 +196,10 @@ fn shell_local_image_and_references() {
         "image = 'tools:1'\n{VALID}\n[workspace.references]\napi_v1 = '../my docs'\napi-2 = '~/my docs'"
     );
     fs::write(base.join("run/run.toml"), manifest).unwrap();
-    let output = run(&home, &["shell", "run"]);
+    let output = run(&home, &["start", "run"]);
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     let args = String::from_utf8(output.stdout).unwrap();
-    assert!(args.ends_with("--entrypoint=/bin/sh\ntools:1\n"));
+    assert!(args.contains("--entrypoint=/bin/sh\ntools:1\n"));
     let expected = ["api-2", "api_v1"].map(|name| {
         format!(
             "--mount\ntype=bind,src={}/my docs,dst=/refs/{name},readonly,bind-recursive=disabled\n",
@@ -236,4 +207,114 @@ fn shell_local_image_and_references() {
         )
     });
     assert!(args.contains(&expected.concat()));
+}
+
+#[test]
+fn start_host_checkout_mounts_work_and_git_metadata() {
+    let home = setup();
+    let dir = home.path().canonicalize().unwrap();
+    record_docker(&dir);
+    let checkout = dir.join("run/project");
+    fs::create_dir_all(checkout.join(".git/hooks")).unwrap();
+    fs::write(
+        checkout.join(".git/config"),
+        "[core]\nrepositoryformatversion = 0\n",
+    )
+    .unwrap();
+    fs::write(dir.join("run/run.toml"), format!("{VALID}\nmode = 'host'")).unwrap();
+    let output = run(&home, &["start", "run"]);
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    let args = String::from_utf8(output.stdout).unwrap();
+    let path = checkout.display();
+    for mount in [
+        format!("type=bind,src={path},dst=/workspace/project,bind-recursive=disabled"),
+        format!("type=bind,src={path}/.git,dst=/workspace/project/.git,bind-recursive=disabled"),
+        format!(
+            "type=bind,src={path}/.git/config,dst=/workspace/project/.git/config,readonly,bind-recursive=disabled"
+        ),
+        format!(
+            "type=bind,src={path}/.git/hooks,dst=/workspace/project/.git/hooks,readonly,bind-recursive=disabled"
+        ),
+    ] {
+        assert!(args.lines().any(|line| line == mount), "{mount}");
+    }
+    assert!(args.contains("--workdir=/workspace/project\n"));
+    assert!(!args.contains("/source"), "{args}");
+}
+
+#[test]
+fn start_host_checkout_rejects_linked_worktree_metadata() {
+    let home = setup();
+    let dir = home.path().join("run");
+    fs::write(dir.join("project/.git"), "gitdir: ../git-metadata").unwrap();
+    fs::write(dir.join("run.toml"), format!("{VALID}\nmode = 'host'")).unwrap();
+    let output = run(&home, &["start", "run"]);
+    assert!(
+        failure(&output).starts_with("workspace.mode = 'host' requires a standalone Git checkout")
+    );
+}
+
+#[test]
+fn start_host_checkout_rejects_symlinked_git_config() {
+    let home = setup();
+    let dir = home.path().join("run");
+    fs::create_dir_all(dir.join("project/.git/hooks")).unwrap();
+    symlink("../../PROMPT.md", dir.join("project/.git/config")).unwrap();
+    fs::write(dir.join("run.toml"), format!("{VALID}\nmode = 'host'")).unwrap();
+    let output = run(&home, &["start", "run"]);
+    assert!(
+        failure(&output).starts_with("workspace.mode = 'host' requires a standalone Git checkout")
+    );
+}
+
+#[test]
+fn start_host_checkout_rejects_symlinked_git_hooks() {
+    let home = setup();
+    let dir = home.path().join("run");
+    fs::create_dir(dir.join("project/.git")).unwrap();
+    fs::write(dir.join("project/.git/config"), "").unwrap();
+    symlink("../..", dir.join("project/.git/hooks")).unwrap();
+    fs::write(dir.join("run.toml"), format!("{VALID}\nmode = 'host'")).unwrap();
+    let output = run(&home, &["start", "run"]);
+    assert!(
+        failure(&output).starts_with("workspace.mode = 'host' requires a standalone Git checkout")
+    );
+}
+
+#[test]
+fn start_host_checkout_rejects_read_only_reference_inside_checkout() {
+    let home = setup();
+    let dir = home.path().join("run");
+    fs::create_dir_all(dir.join("project/.git/hooks")).unwrap();
+    fs::write(dir.join("project/.git/config"), "").unwrap();
+    fs::create_dir(dir.join("project/docs")).unwrap();
+    fs::write(
+        dir.join("run.toml"),
+        format!("{VALID}\nmode = 'host'\nreferences.docs = 'project/docs'"),
+    )
+    .unwrap();
+    let output = run(&home, &["start", "run"]);
+    assert_eq!(
+        failure(&output),
+        "reference \"docs\" overlaps the writable host checkout\n"
+    );
+}
+
+#[test]
+fn start_host_checkout_rejects_read_only_reference_containing_checkout() {
+    let home = setup();
+    let dir = home.path().join("run");
+    let checkout = dir.join("sources/project");
+    fs::create_dir_all(checkout.join(".git/hooks")).unwrap();
+    fs::write(checkout.join(".git/config"), "").unwrap();
+    fs::write(
+        dir.join("run.toml"),
+        "agent = 'claude'\n[workspace]\npath = 'sources/project'\nmode = 'host'\nreferences.docs = 'sources'",
+    )
+    .unwrap();
+    let output = run(&home, &["start", "run"]);
+    assert_eq!(
+        failure(&output),
+        "reference \"docs\" overlaps the writable host checkout\n"
+    );
 }

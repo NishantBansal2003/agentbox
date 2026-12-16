@@ -1,8 +1,9 @@
 # Using [Agentbox](README.md)
 
 Give each task a **run directory** beside your project. It holds the
-instructions and results. The agent works on a separate project copy in
-Docker and uses the network to reach its provider.
+instructions and results. The agent uses Docker and the network to reach
+its provider. It works on an isolated copy by default or edits a host
+checkout directly when requested.
 
 ## Set up a run
 
@@ -10,8 +11,7 @@ Docker and uses the network to reach its provider.
 
 Use Linux, Rust with edition 2024 support and a local Docker daemon.
 Run commands from this repository. Use `cargo run -- help` to list
-commands and `cargo run -- help shell` or `cargo run -- shell --help`
-for shell options. Use
+commands. Use
 `cargo run -- --version` to check the package version.
 Diagnostics go to stderr at `info` level by default. Set `RUST_LOG=warn`
 to hide informational messages such as the workspace volume name and
@@ -27,6 +27,19 @@ agent = "claude" # or "codex"
 [workspace]
 path = "../myproject"
 ```
+
+For scanning, leave the default `workspace.mode = "copy"` and ask the
+agent to write reproducible results to `$AGENTBOX_OUT`. For a project
+build, add `mode = "host"` under `[workspace]` and point `path` at a
+dedicated standalone Git checkout. The sandbox can edit and commit
+directly to that checkout. It mounts `.git/config` and `.git/hooks`
+read-only. Set the repository's commit identity on the host before
+starting. A linked Git worktree puts its metadata outside the checkout
+and is unsupported in host mode.
+
+Use rootless Docker with an image that runs as container root to keep
+new files owned by your host user. Use a separate checkout for each
+concurrent task. [Docker UID and GID mapping](https://docs.docker.com/engine/security/rootless/uid-gid-mapping/)
 
 In **`my-run/PROMPT.md`**, describe the task and when to mark it complete.
 
@@ -46,23 +59,20 @@ cargo run -- check ./my-run
 prompt locally. It doesn't check the image or agent. Paths are relative
 to the run directory. Absolute paths and `~/` work too.
 
-`start` and `shell --persist` create `my-run/out/`. The agent can write
+`start` creates `my-run/out/`. The agent can write
 reports, progress and other results there via `$AGENTBOX_OUT`
 (`/workspace/out`). Keep this directory separate from the project and
 references. It cannot be a symlink.
 
-Agents and shells can read `/PROMPT.md` and hidden project files. Nested
+Agents can read `/PROMPT.md` and hidden project files. Nested
 mounts are excluded. Read-only directories can still expose Unix sockets.
 Mount paths must be UTF-8 without commas, double quotes or line breaks.
 
 ## Choose an image
 
-Agentbox only uses local images. For a shell without an agent, run
-`docker pull alpine:3.23` once to get the default image.
-
-For background runs, use a trusted image with the selected CLI,
-your project's tools and write access to the workspace volume. It needs
-`/bin/sh`, `cp -RP`, `mktemp` and `mv -T`.
+Agentbox only uses local images. Use a trusted image with the selected
+CLI, your project's tools, and `/bin/sh`. Copy mode also needs
+`cp -RP`, `mktemp` and `mv -T`. Include Git for project builds that commit.
 
 To build the [workbench](images/workbench/Dockerfile) with
 Git and both agents, put standalone Linux binaries for your architecture
@@ -97,8 +107,13 @@ cargo run -- logs -f ./my-run
 
 `start` launches the task in a background Docker sandbox and prints the
 container ID. A successful run reports `done` with `DONE` and `incomplete`
-without it. Check the logs for `failed`, `interrupted` or `out-of-memory`.
-Omit `-f` for retained logs only. Ctrl-C stops following logs while the
+without it. The dashboard shows states such as `failed`, `interrupted`
+and `out-of-memory`.
+
+`logs` shows what the Agentbox sandbox wrote to stdout and stderr.
+Agent and tool messages appear when they are emitted. With recovery
+enabled, Agentbox can also report retries and timeouts here. Use `-f`
+to keep watching new messages. Ctrl-C closes the log viewer while the
 sandbox keeps running.
 
 ```sh
@@ -142,20 +157,15 @@ that are only visible within its workflow.
 
 ## Inspect and retrieve edits
 
-| Command | Project |
-| --- | --- |
-| `cargo run -- shell ./my-run` | Read-only original at `/workspace` |
-| `cargo run -- shell --copy ./my-run` | In-memory copy at `/workspace`, discarded on exit |
-| `cargo run -- shell --persist ./my-run` | Agent's saved copy at `/workspace/project` |
+With `workspace.mode = "host"`, open the checkout named by
+`workspace.path` to see edits and commits as they happen. Run tests
+there with your host tools. Avoid editing the same checkout while the
+agent is writing to it.
 
-Shells stay offline and have no access to the saved login. Writable modes
-expose the original at `/source` read-only. The saved copy is initialized
-once per run and source path. Moving either directory selects another volume.
-Later source edits don't sync into the copy.
-
-Review results in `my-run/out/`. To retrieve project edits after the
-agent exits, use the container ID shown in the dashboard and a new
-destination.
+Review scan artifacts in `my-run/out/`. In copy mode, the original is
+mounted read-only and the agent's copy is initialized once per run and
+source path. If you need that copy, use the container ID shown in the
+dashboard and a new destination.
 
 ```sh
 id=YOUR_CONTAINER_ID
@@ -169,9 +179,9 @@ cargo run -- logs ./my-run > my-run/session.log 2>&1
    container and its logs with `docker rm "$id"`.
 2. To restart with changed settings, keep the workspace and use `start`.
    Remove `my-run/out/DONE` first or the agent will skip the work.
-3. To discard the workspace instead, exit persistent shells and run
-   `docker volume rm VOLUME_NAME` with the volume name printed by Agentbox.
-   You can now delete `my-run/`. The original project and saved login remain.
+3. To discard the isolated copy or recovery state, remove the workspace
+   volume printed by Agentbox. A host checkout is managed separately.
+   Save any artifacts before deleting `my-run/`.
 
 ## Optional settings
 
@@ -195,7 +205,7 @@ resume_session = true
 
 - **References** accept ASCII letters, digits, hyphens and underscores
   in names.
-- **Limits** apply to agents and shells where Docker supports them.
+- **Limits** apply to sandboxes where Docker supports them.
   Each is optional. Use positive integers for RAM, CPUs and processes
   (including threads). Swap is extra GiB, requires a RAM limit and
   defaults to zero with that limit.
