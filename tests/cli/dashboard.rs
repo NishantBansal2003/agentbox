@@ -1,14 +1,14 @@
-//! Dashboard snapshots from retained Docker jobs.
+//! Dashboard snapshots from retained Docker runs.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use super::{failure, job, run};
+use super::{failure, run, setup};
 
 #[test]
-fn dash_retained_jobs() {
-    // Only owned jobs belong in the snapshot. State and title can both contain pipes.
-    let home = job();
+fn dash_retained_runs() {
+    // Only owned runs belong in the snapshot. State and title can both contain pipes.
+    let home = setup();
     let docker = home.path().join("docker");
     fs::write(
         &docker,
@@ -20,7 +20,7 @@ case "$1" in
             label=agentbox.job) ;;
             *) exit 1 ;;
         esac
-        echo 'one agentbox-job agentbox-job'
+        echo 'one agentbox-run agentbox-run'
         echo 'two agentbox-old agentbox-old'
         echo 'three agentbox-gone agentbox-gone'
         echo 'four wrong wrong'
@@ -52,20 +52,20 @@ esac
     assert!(html.contains("<td>42</td>"));
     assert!(html.contains("agentbox-old"));
     assert!(html.contains("logs unavailable"));
-    let empty = run(&home, &["dash", "--once", "job"]);
+    let empty = run(&home, &["dash", "--once", "run"]);
     assert!(
         String::from_utf8(empty.stdout)
             .unwrap()
-            .contains("No retained jobs")
+            .contains("No retained runs")
     );
     fs::write(docker, "#!/bin/sh\nexit 1\n").unwrap();
-    assert!(failure(&run(&home, &["dash", "--once"])).contains("cannot list Docker jobs"));
+    assert!(failure(&run(&home, &["dash", "--once"])).contains("cannot list Docker runs"));
 }
 
 #[test]
-fn dash_missing_job() {
-    // Resolve a job filter before invoking Docker, preserving the failed path.
-    let home = job();
+fn dash_missing_run() {
+    // Resolve a run filter before invoking Docker, preserving the failed path.
+    let home = setup();
     let output = run(&home, &["dash", "--once", "missing"]);
     let error = fs::canonicalize(home.path().join("missing")).unwrap_err();
     assert_eq!(

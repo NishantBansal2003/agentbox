@@ -1,12 +1,12 @@
 # agentbox
 
-Agentbox runs Claude Code and Codex as background jobs in local Docker
-containers. Each job works on a persistent copy of your project, leaving
-the original untouched.
+Agentbox runs Claude Code and Codex in local Docker containers. Keep
+instructions and results together in a run directory. The agent edits
+a persistent copy of your project, leaving the original untouched.
 
 - **Isolation** — Offline by default, with optional hosted login,
   read-only references, and CPU, memory, and process limits.
-- **Recovery** — Stop and resume jobs, retry failed turns, continue
+- **Recovery** — Stop and resume runs, retry failed turns, continue
   agent sessions, and wait for provider quota resets.
 - **Monitoring** — Follow logs and track activity, retries, and token
   usage in a local dashboard.

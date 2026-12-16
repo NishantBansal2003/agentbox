@@ -1,24 +1,24 @@
-//! Job configuration and workspace validation.
+//! Run configuration and workspace validation.
 
 use std::fs;
 
-use super::{VALID, check, failure, job, run};
+use super::{VALID, check, failure, run, setup};
 
 #[test]
 fn check_workspace_paths() {
     // The caller can run the check from any directory.
-    let home = job();
+    let home = setup();
     for manifest in [
         VALID.to_owned(),
-        "agent = 'codex'\nworkspace.path = '~/job/project'".to_owned(),
+        "agent = 'codex'\nworkspace.path = '~/run/project'".to_owned(),
         format!(
             "agent = 'claude'\nworkspace.path = '{}'",
-            home.path().display()
+            home.path().join("run/project").display()
         ),
     ] {
         let output = check(&home, &manifest);
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(output.stdout, b"job configuration is valid\n");
+        assert_eq!(output.stdout, b"run configuration is valid\n");
         assert_eq!(output.stderr, b"");
     }
 }
@@ -26,9 +26,9 @@ fn check_workspace_paths() {
 #[test]
 fn check_invalid_manifest() {
     // Incomplete edits and misspelled keys must fail before checking paths.
-    let home = job();
+    let home = setup();
     for (manifest, reason) in [
-        ("agent = ", "invalid job/job.toml"),
+        ("agent = ", "invalid run/run.toml"),
         ("workspace.path = '.'", "missing field `agent`"),
         ("agent = 'claude'", "missing field `workspace`"),
         ("agent = 'claude'\n[workspace]", "missing field `path`"),
@@ -47,20 +47,20 @@ fn check_invalid_manifest() {
 
 #[test]
 fn check_missing_or_wrong_file_type() {
-    // A partially prepared job may lack files or point at the wrong kind of path.
-    let home = job();
-    let dir = home.path().join("job");
-    assert!(failure(&run(&home, &["check", "job"])).contains("cannot read job/job.toml"));
+    // A partially prepared run may lack files or point at the wrong kind of path.
+    let home = setup();
+    let dir = home.path().join("run");
+    assert!(failure(&run(&home, &["check", "run"])).contains("cannot read run/run.toml"));
     for path in ["absent", "PROMPT.md"] {
         let output = check(&home, &VALID.replace("project", path));
         assert_eq!(
             failure(&output),
-            format!("workspace is not an accessible directory: job/{path}\n")
+            format!("workspace is not an accessible directory: run/{path}\n")
         );
     }
     let prompt = dir.join("PROMPT.md");
     fs::remove_file(&prompt).unwrap();
-    let expected = "prompt is not an accessible file: job/PROMPT.md\n";
+    let expected = "prompt is not an accessible file: run/PROMPT.md\n";
     assert_eq!(failure(&check(&home, VALID)), expected);
     fs::create_dir(prompt).unwrap();
     assert_eq!(failure(&check(&home, VALID)), expected);
@@ -69,7 +69,7 @@ fn check_missing_or_wrong_file_type() {
 #[test]
 fn check_invalid_limits() {
     // A typo or invalid cap must not silently disable a requested limit.
-    let home = job();
+    let home = setup();
     for limits in [
         "cpu = 1",
         "cpus = 0",
@@ -80,7 +80,7 @@ fn check_invalid_limits() {
     ] {
         let output = check(&home, &format!("{VALID}\n[limits]\n{limits}"));
         assert!(
-            failure(&output).contains("invalid job/job.toml"),
+            failure(&output).contains("invalid run/run.toml"),
             "{output:?}"
         );
     }
@@ -94,7 +94,7 @@ fn check_invalid_limits() {
 #[test]
 fn check_invalid_sandbox_inputs() {
     // Reject option-like images and references that escape their mount directory.
-    let home = job();
+    let home = setup();
     for image in ["", "--privileged", "a b", r"a\u007f"] {
         let output = check(&home, &format!("image = \"{image}\"\n{VALID}"));
         assert!(failure(&output).contains("image must be"), "{output:?}");
@@ -107,4 +107,13 @@ fn check_invalid_sandbox_inputs() {
         let output = check(&home, &format!("{VALID}\nreferences.docs = '{path}'"));
         assert!(failure(&output).contains("not an accessible directory"));
     }
+}
+
+#[test]
+fn check_legacy_manifest() {
+    // A new manifest takes precedence even when it contains an error.
+    let home = setup();
+    fs::write(home.path().join("run/job.toml"), VALID).unwrap();
+    assert!(run(&home, &["check", "run"]).status.success());
+    assert!(failure(&check(&home, "agent = ")).contains("invalid run/run.toml"));
 }

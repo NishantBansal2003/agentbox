@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-/// Recovery state for a single job and provider.
+/// Recovery state for a single run and provider.
 pub struct Checkpoint {
     path: PathBuf,
     fields: Map<String, Value>,
@@ -34,7 +34,7 @@ impl Checkpoint {
         self.fields.get("session")?.as_str()?.parse().ok()
     }
 
-    /// Replace the checkpoint atomically so a stopped job can resume.
+    /// Replace the checkpoint atomically so a stopped run can resume.
     ///
     /// # Errors
     ///

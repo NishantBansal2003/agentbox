@@ -1,4 +1,4 @@
-//! Supervise recovery turns inside a job container.
+//! Supervise recovery turns inside a run container.
 
 use std::env;
 use std::ffi::OsString;
@@ -97,7 +97,7 @@ impl Runner {
     ///
     /// # Errors
     ///
-    /// Returns an error for inaccessible job files, output or agent processes.
+    /// Returns an error for inaccessible run files, output or agent processes.
     fn run(
         &self,
         launch: impl Fn() -> Command,
@@ -228,13 +228,13 @@ mod tests {
     const LIMITED: u8 = 76;
     const LOGIN: u8 = 77;
 
-    struct Job {
+    struct Run {
         root: TempDir,
         resume: bool,
         timeout: Duration,
     }
 
-    impl Job {
+    impl Run {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             fs::write(root.path().join("prompt"), "literal $HOME").unwrap();
@@ -280,28 +280,28 @@ mod tests {
     #[test]
     fn run_claude_resume() {
         // A fresh invocation ignores the saved session without losing it.
-        let mut job = Job::new();
+        let mut run = Run::new();
         let init = format!(
             r#"test "$(cat)" = 'literal $HOME'
 echo '{{"type":"system","subtype":"init","session_id":"{SESSION}"}}'"#
         );
-        assert_eq!(job.claude(&init, 1), (INCOMPLETE, vec![]));
-        job.resume = false;
-        assert_eq!(job.claude(r#"test "$*" = "-p""#, 1), (INCOMPLETE, vec![]));
-        job.resume = true;
+        assert_eq!(run.claude(&init, 1), (INCOMPLETE, vec![]));
+        run.resume = false;
+        assert_eq!(run.claude(r#"test "$*" = "-p""#, 1), (INCOMPLETE, vec![]));
+        run.resume = true;
         let finish = format!(
             r#"test "$*" = "-p --resume {SESSION}"
 touch "$AGENTBOX_OUT/DONE""#
         );
-        assert_eq!(job.claude(&finish, 1), (0, vec![]));
-        assert_eq!(job.claude("exit 9", 1), (0, vec![]));
+        assert_eq!(run.claude(&finish, 1), (0, vec![]));
+        assert_eq!(run.claude("exit 9", 1), (0, vec![]));
     }
 
     #[test]
     fn run_codex_resume() {
         // Only a valid ID from a thread start may change the next command.
-        let job = Job::new();
-        let codex = |body: &str| job.run(&["codex", "exec", "--json", "-"], body, 1);
+        let run = Run::new();
+        let codex = |body: &str| run.run(&["codex", "exec", "--json", "-"], body, 1);
         for (kind, id) in [
             ("thread.started", "--help"),
             ("item.completed", SESSION),
@@ -321,7 +321,7 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
     fn run_error_backoff() {
         // Crashes exhaust the attempt budget with a capped delay.
         assert_eq!(
-            Job::new().claude("exit 9", 8),
+            Run::new().claude("exit 9", 8),
             (1, vec![60, 120, 240, 480, 960, 1800, 1800])
         );
     }
@@ -330,7 +330,7 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
     fn run_stalled_turns() {
         // Three quick turns without progress trigger a longer wait.
         assert_eq!(
-            Job::new().claude("echo text", 4),
+            Run::new().claude("echo text", 4),
             (INCOMPLETE, vec![10, 10, 1800])
         );
     }
@@ -339,26 +339,26 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
     fn run_progress_update() {
         // Create the progress file on turn two to break the streak without relying on clock resolution.
         let body = r#"if test -f "$AGENTBOX_OUT/started"; then touch "$AGENTBOX_OUT/PROGRESS.md"; else touch "$AGENTBOX_OUT/started"; fi"#;
-        assert_eq!(Job::new().claude(body, 4), (INCOMPLETE, vec![10, 10, 10]));
+        assert_eq!(Run::new().claude(body, 4), (INCOMPLETE, vec![10, 10, 10]));
     }
 
     #[test]
     fn run_timeout() {
         // A hung child can keep stdout open after its parent exits.
-        let mut job = Job::new();
-        job.timeout = Duration::from_millis(50);
-        assert_eq!(job.claude("sleep 30", 1), (1, vec![]));
+        let mut run = Run::new();
+        run.timeout = Duration::from_millis(50);
+        assert_eq!(run.claude("sleep 30", 1), (1, vec![]));
     }
 
     #[test]
     fn run_saved_limit() {
         // A manual resume honors the saved deadline even after a generic failure.
-        let job = Job::new();
+        let run = Run::new();
         let body = r#"echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1100}}'
 echo '{"type":"result","is_error":true,"result":"failed"}'
 exit 1"#;
-        assert_eq!(job.claude(body, 1), (LIMITED, vec![]));
-        assert_eq!(job.claude("exit 0", 1), (INCOMPLETE, vec![220]));
+        assert_eq!(run.claude(body, 1), (LIMITED, vec![]));
+        assert_eq!(run.claude("exit 0", 1), (INCOMPLETE, vec![220]));
     }
 
     #[test]
@@ -368,7 +368,7 @@ exit 1"#;
             r#"echo '{"type":"turn.failed","error":{"code":"invalid_api_key"}}'"#,
             "echo 'Not logged in' >&2; exit 1",
         ] {
-            assert_eq!(Job::new().claude(body, 3), (LOGIN, vec![]));
+            assert_eq!(Run::new().claude(body, 3), (LOGIN, vec![]));
         }
     }
 
@@ -376,14 +376,14 @@ exit 1"#;
     fn run_quota_rejection() {
         // The retry includes the reset margin and consumes the last attempt.
         let body = r#"echo '{"type":"turn.failed","error":{"code":"usage_limit_reached","resets_at":1300}}'"#;
-        assert_eq!(Job::new().claude(body, 2), (LIMITED, vec![420]));
+        assert_eq!(Run::new().claude(body, 2), (LIMITED, vec![420]));
     }
 
     #[test]
     fn run_error_after_successful_exit() {
         // A failed result takes precedence over the CLI's zero exit code.
         let body = r#"echo '{"type":"result","is_error":true}'"#;
-        assert_eq!(Job::new().claude(body, 1), (1, vec![]));
+        assert_eq!(Run::new().claude(body, 1), (1, vec![]));
     }
 
     #[test]
@@ -393,7 +393,7 @@ exit 1"#;
 echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}'
 echo '{"type":"result","is_error":false,"result":"usage limit"}'
 echo 'too many requests' >&2"#;
-        assert_eq!(Job::new().claude(body, 1), (INCOMPLETE, vec![]));
+        assert_eq!(Run::new().claude(body, 1), (INCOMPLETE, vec![]));
     }
 
     #[test]
@@ -411,7 +411,7 @@ echo 'too many requests' >&2"#;
                 r#"echo '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{reset}}}}}'"#
             );
             assert_eq!(
-                Job::new().claude(&body, 2),
+                Run::new().claude(&body, 2),
                 (LIMITED, vec![wait]),
                 "{reset}"
             );
@@ -427,7 +427,7 @@ echo 'too many requests' >&2"#;
         ] {
             let body = format!("echo '{message}' >&2; exit 1");
             assert_eq!(
-                Job::new().claude(&body, 2),
+                Run::new().claude(&body, 2),
                 (LIMITED, vec![wait]),
                 "{message}"
             );
@@ -448,13 +448,13 @@ echo 'too many requests' >&2"#;
     #[test]
     fn run_provider_events() {
         // A completed turn supersedes a transient error. Non-init events cannot set a session.
-        let job = Job::new();
+        let run = Run::new();
         let body = format!(
             r#"echo '{{"type":"system","subtype":"other","session_id":"{SESSION}"}}'
 echo '{{"type":"error","message":"temporary"}}'
 echo '{{"type":"turn.completed"}}'"#
         );
-        assert_eq!(job.claude(&body, 1), (INCOMPLETE, vec![]));
-        assert_eq!(job.claude(r#"test "$#" = 1"#, 1), (INCOMPLETE, vec![]));
+        assert_eq!(run.claude(&body, 1), (INCOMPLETE, vec![]));
+        assert_eq!(run.claude(r#"test "$#" = 1"#, 1), (INCOMPLETE, vec![]));
     }
 }

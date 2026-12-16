@@ -1,12 +1,12 @@
-//! Build Docker commands for interactive shells and background jobs.
+//! Build Docker commands for interactive shells and background runs.
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::{CheckedJob, Limits};
+use crate::config::{Config, Limits};
 
-/// A job input or Docker operation failed.
+/// A run input or Docker operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
     #[error("cannot locate agentbox executable: {0}")]
@@ -15,15 +15,17 @@ pub enum SandboxError {
     Resolve { path: PathBuf, source: io::Error },
     #[error("Docker mount requires a UTF-8 path without commas, quotes or line breaks: {0:?}")]
     Mount(PathBuf),
-    #[error("cannot inspect job: {0}")]
+    #[error("cannot create output directory {path}: {source}")]
+    Output { path: PathBuf, source: io::Error },
+    #[error("cannot inspect run: {0}")]
     Inspect(#[from] io::Error),
     #[error("docker inspect failed: {0}")]
     Docker(String),
-    #[error("unexpected Docker job metadata")]
+    #[error("unexpected Docker run metadata")]
     Metadata,
-    #[error("cannot resume a job in state {0}")]
+    #[error("cannot resume a run in state {0}")]
     Resume(String),
-    #[error("login requires hosted = true in job.toml")]
+    #[error("login requires hosted = true")]
     Offline,
 }
 
@@ -34,9 +36,9 @@ pub enum Mode {
     ReadOnly,
     /// Copy the project into temporary memory.
     Copy,
-    /// Store a copy in a volume specific to this job directory.
+    /// Store a copy in a volume specific to this run directory.
     Persist,
-    /// Authenticate the selected CLI without mounting any job files.
+    /// Authenticate the selected CLI without mounting any run files.
     Login,
     /// Run one agent in the background with a persistent project.
     Start,
@@ -47,7 +49,7 @@ pub enum Mode {
 /// # Errors
 ///
 /// Returns an error if either input cannot be resolved or encoded.
-fn container(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, SandboxError> {
+fn container(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxError> {
     let mut docker = Command::new("docker");
     if let Mode::Start = mode {
         let path = canonical_path(dir)?;
@@ -62,7 +64,7 @@ fn container(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, Sandbo
             &name,
             "--label",
             &format!("agentbox.job={name}"),
-            &format!("--label=agentbox.agent={}", job.agent),
+            &format!("--label=agentbox.agent={}", config.agent),
             &format!("--label=agentbox.title={title}"),
             "--tmpfs=/tmp:nosuid,nodev",
             "--env=AGENTBOX_OUT=/workspace/out",
@@ -73,17 +75,17 @@ fn container(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, Sandbo
             docker.arg("--tty");
         }
     }
-    apply_limits(&mut docker, &job.limits);
+    apply_limits(&mut docker, &config.limits);
     match mode {
-        Mode::Login | Mode::Start if job.hosted => {
-            let volume = volume_name(dir, &job.workspace)?;
+        Mode::Login | Mode::Start if config.hosted => {
+            let volume = volume_name(dir, &config.workspace)?;
             docker.args([
                 "--network=bridge",
                 "--env=HOME=/agent-home",
                 "--mount",
                 &format!(
                     "type=volume,src={volume}-{}-home,dst=/agent-home,volume-nocopy",
-                    job.agent
+                    config.agent
                 ),
             ]);
         }
@@ -120,16 +122,16 @@ fn apply_limits(docker: &mut Command, limits: &Limits) {
     }
 }
 
-/// Login runs without mounting job files or retaining provider output.
-fn login_command(mut docker: Command, job: &CheckedJob) -> Command {
+/// Login runs without mounting run files or retaining provider output.
+fn login_command(mut docker: Command, config: &Config) -> Command {
     docker.args([
         "--tmpfs=/tmp:nosuid,nodev",
         "--log-driver=none",
         "--workdir=/tmp",
-        &format!("--entrypoint={}", job.agent),
-        &job.image,
+        &format!("--entrypoint={}", config.agent),
+        &config.image,
     ]);
-    if job.agent == "claude" {
+    if config.agent == "claude" {
         docker.args(["auth", "login"]);
     } else {
         docker.args(["login", "--device-auth"]);
@@ -141,18 +143,28 @@ fn login_command(mut docker: Command, job: &CheckedJob) -> Command {
 ///
 /// # Errors
 ///
-/// Returns an error if Docker cannot represent a job path or login is offline.
-pub fn run(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, SandboxError> {
-    let mut docker = container(dir, job, mode)?;
+/// Returns an error for invalid mounts, inaccessible output or offline login.
+pub fn run(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxError> {
+    let mut docker = container(dir, config, mode)?;
     let project = match mode {
-        Mode::Login => return Ok(login_command(docker, job)),
+        Mode::Login => return Ok(login_command(docker, config)),
         Mode::ReadOnly => "/workspace",
         Mode::Copy => {
             docker.arg("--tmpfs=/workspace:exec,nosuid,nodev");
             "/source"
         }
         Mode::Persist | Mode::Start => {
-            let name = volume_name(dir, &job.workspace)?;
+            let name = volume_name(dir, &config.workspace)?;
+            if let Some(out) = &config.output {
+                let source = mount_source(out)?;
+                std::fs::create_dir_all(out).map_err(|source| SandboxError::Output {
+                    path: out.clone(),
+                    source,
+                })?;
+                docker.arg("--mount").arg(format!(
+                    "type=bind,src={source},dst=/workspace/out,bind-recursive=disabled"
+                ));
+            }
             log::info!("workspace volume: {name}");
             docker.arg("--mount").arg(format!(
                 "type=volume,src={name},dst=/workspace,volume-nocopy"
@@ -160,11 +172,11 @@ pub fn run(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, SandboxE
             "/source"
         }
     };
-    if matches!(mode, Mode::Start) && job.recovery.is_some() {
+    if matches!(mode, Mode::Start) && config.recovery.is_some() {
         let executable = std::env::current_exe().map_err(SandboxError::Executable)?;
         docker.arg("--mount").arg(mount(&executable, "/agentbox")?);
     }
-    for (name, path) in &job.references {
+    for (name, path) in &config.references {
         docker
             .arg("--mount")
             .arg(mount(path, &format!("/refs/{name}"))?);
@@ -172,11 +184,11 @@ pub fn run(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, SandboxE
     docker.args([
         "--workdir=/workspace",
         "--mount",
-        &mount(&job.workspace, project)?,
+        &mount(&config.workspace, project)?,
         "--mount",
-        &mount(&job.prompt, "/PROMPT.md")?,
+        &mount(&config.prompt, "/PROMPT.md")?,
         "--entrypoint=/bin/sh",
-        &job.image,
+        &config.image,
     ]);
     match mode {
         Mode::ReadOnly | Mode::Login => {}
@@ -186,14 +198,14 @@ pub fn run(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, SandboxE
         Mode::Persist => {
             docker.args(["-ec", &format!("{PREPARE}\nexec /bin/sh")]);
         }
-        Mode::Start => start_command(&mut docker, job),
+        Mode::Start => start_command(&mut docker, config),
     }
     Ok(docker)
 }
 
 /// Select the provider command and optionally supervise it.
-fn start_command(docker: &mut Command, job: &CheckedJob) {
-    if let Some(policy) = &job.recovery {
+fn start_command(docker: &mut Command, config: &Config) {
+    if let Some(policy) = &config.recovery {
         docker.args([
             "-ec",
             &format!("{PREPARE}\nexec /agentbox __run \"$@\""),
@@ -210,7 +222,7 @@ fn start_command(docker: &mut Command, job: &CheckedJob) {
     } else {
         docker.args(["-ec", &format!("{PREPARE}\n{RUN}"), "agentbox"]);
     }
-    if job.agent == "claude" {
+    if config.agent == "claude" {
         docker.args([
             "claude",
             "-p",
@@ -245,16 +257,16 @@ fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
     })
 }
 
-/// Identify the job independently of edits to its manifest.
+/// Identify the run independently of edits to its manifest.
 ///
 /// # Errors
 ///
-/// Returns an error if the job directory cannot be resolved.
-pub fn job_name(dir: &Path) -> Result<String, SandboxError> {
+/// Returns an error if the run directory cannot be resolved.
+pub fn run_name(dir: &Path) -> Result<String, SandboxError> {
     Ok(container_name(&canonical_path(dir)?))
 }
 
-/// Derive the container name from the canonical job directory.
+/// Derive the container name from the canonical run directory.
 fn container_name(path: &Path) -> String {
     format!(
         "agentbox-{}",
@@ -262,14 +274,14 @@ fn container_name(path: &Path) -> String {
     )
 }
 
-/// Derive a stable volume name from the canonical job and source paths.
+/// Derive a stable volume name from the canonical run and source paths.
 ///
 /// # Errors
 ///
 /// Returns an error if either path cannot be resolved.
-fn volume_name(job: &Path, source: &Path) -> Result<String, SandboxError> {
+fn volume_name(dir: &Path, source: &Path) -> Result<String, SandboxError> {
     let mut hash = blake3::Hasher::new();
-    for path in [job, source] {
+    for path in [dir, source] {
         let absolute = canonical_path(path)?;
         hash.update(absolute.as_os_str().as_encoded_bytes())
             .update(&[0]);
@@ -284,26 +296,31 @@ fn volume_name(job: &Path, source: &Path) -> Result<String, SandboxError> {
 /// Returns an error for inaccessible paths or unsupported CSV characters.
 fn mount(path: &Path, target: &str) -> Result<String, SandboxError> {
     let source = canonical_path(path)?;
-    // Docker parses --mount as CSV even when no shell is involved.
-    let Some(value) = source
-        .to_str()
-        .filter(|s| !s.contains([',', '"', '\n', '\r']))
-    else {
-        return Err(SandboxError::Mount(source));
-    };
+    let value = mount_source(&source)?;
     Ok(format!(
         "type=bind,src={value},dst={target},readonly,bind-recursive=disabled"
     ))
 }
 
-/// Operations on an existing job container.
+/// Docker parses --mount as CSV even when no shell is involved.
+///
+/// # Errors
+///
+/// Returns an error for paths that cannot be encoded as one field.
+fn mount_source(path: &Path) -> Result<&str, SandboxError> {
+    path.to_str()
+        .filter(|s| !s.contains([',', '"', '\n', '\r']))
+        .ok_or_else(|| SandboxError::Mount(path.into()))
+}
+
+/// Operations on an existing run container.
 #[derive(Clone, Copy)]
 pub enum Action {
     /// Print the current phase and container ID.
     Status,
-    /// Restart an unfinished job.
+    /// Restart an unfinished run.
     Resume,
-    /// Stop the running job.
+    /// Stop the active run.
     Stop,
     /// Print retained logs.
     Logs,
@@ -315,10 +332,10 @@ pub enum Action {
 ///
 /// # Errors
 ///
-/// Returns an error if Docker cannot find the job, the ownership label
+/// Returns an error if Docker cannot find the run, the ownership label
 /// does not match, or the current state does not permit resuming.
 pub fn manage(dir: &Path, action: Action) -> Result<Option<Command>, SandboxError> {
-    let name = job_name(dir)?;
+    let name = run_name(dir)?;
     let info = Command::new("docker")
         .args(["container", "inspect", "--format",
             r#"{{.Id}} {{index .Config.Labels "agentbox.job"}} {{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.StartedAt}} {{.State.FinishedAt}}"#, &name])
@@ -360,7 +377,7 @@ pub fn manage(dir: &Path, action: Action) -> Result<Option<Command>, SandboxErro
     Ok(Some(docker))
 }
 
-/// Report the same job phase in the CLI and the dashboard.
+/// Report the same run phase in the CLI and the dashboard.
 #[must_use]
 pub fn phase(state: &str, code: Option<u64>, oom: bool) -> &str {
     match (state, code) {

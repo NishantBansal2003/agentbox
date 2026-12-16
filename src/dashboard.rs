@@ -204,7 +204,7 @@ fn parse_inspect(text: &str) -> Option<(Value, &str, &str)> {
     Some((state, agent, title))
 }
 
-/// Build the page header without rewriting any job content.
+/// Build the page header without rewriting any run content.
 fn header(once: bool) -> String {
     // Refresh live views every 15 seconds. Saved snapshots stay static.
     const REFRESH_SECONDS: u64 = 15;
@@ -232,16 +232,16 @@ th,span,p{color:#536778;font-size:14px}
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {refresh}
-<title>Agentbox · Jobs</title>
+<title>Agentbox · Runs</title>
 <style>{STYLE}</style>
-<main><header><h1>Agentbox jobs</h1><span>Retained logs · {label}</span></header>
+<main><header><h1>Agentbox runs</h1><span>Retained logs · {label}</span></header>
 "#
     )
 }
 
 /// Skip containers that disappeared or have malformed metadata.
 /// Returns an error if Docker cannot be invoked.
-fn job_card(id: &str, container: &str) -> io::Result<Option<String>> {
+fn run_card(id: &str, container: &str) -> io::Result<Option<String>> {
     let template = r#"{{json .State}}|{{index .Config.Labels "agentbox.agent"}}|{{index .Config.Labels "agentbox.title"}}"#;
     let info = Command::new("docker")
         .args(["container", "inspect", "--format", template, id])
@@ -270,7 +270,7 @@ fn job_card(id: &str, container: &str) -> io::Result<Option<String>> {
 ///
 /// # Errors
 ///
-/// Returns an error when the Docker daemon cannot list jobs.
+/// Returns an error when the Docker daemon cannot list runs.
 fn page(name: Option<&str>, once: bool) -> io::Result<String> {
     let filter = name.map_or_else(
         || "label=agentbox.job".into(),
@@ -288,7 +288,7 @@ fn page(name: Option<&str>, once: bool) -> io::Result<String> {
         ])
         .output()?;
     if !list.status.success() {
-        return Err(io::Error::other("cannot list Docker jobs"));
+        return Err(io::Error::other("cannot list Docker runs"));
     }
     let mut html = header(once);
     let mut empty = true;
@@ -300,14 +300,14 @@ fn page(name: Option<&str>, once: bool) -> io::Result<String> {
         if container != label || !container.starts_with("agentbox-") {
             continue;
         }
-        let Some(article) = job_card(id, container)? else {
+        let Some(article) = run_card(id, container)? else {
             continue;
         };
         html.push_str(&article);
         empty = false;
     }
     if empty {
-        html.push_str("<p>No retained jobs found.</p>");
+        html.push_str("<p>No retained runs found.</p>");
     }
     html.push_str("</main>");
     Ok(html)
@@ -347,10 +347,10 @@ fn response(
 ///
 /// # Errors
 ///
-/// Returns an error if the job path or local listener is unavailable.
+/// Returns an error if the run path or local listener is unavailable.
 pub fn serve(dir: Option<&Path>, once: bool) -> io::Result<()> {
     let name = dir
-        .map(sandbox::job_name)
+        .map(sandbox::run_name)
         .transpose()
         .map_err(io::Error::other)?;
     if once {
@@ -387,8 +387,8 @@ mod tests {
 
     #[test]
     fn parse_inspect_invalid_fields() {
-        // A partial state or missing delimiter cannot identify a job.
-        for text in ["", "{", "{bad}|claude|job", "{}claude|job", "{}|claude"] {
+        // A partial state or missing delimiter cannot identify a run.
+        for text in ["", "{", "{bad}|claude|run", "{}claude|run", "{}|claude"] {
             assert_eq!(parse_inspect(text), None, "{text}");
         }
     }
@@ -442,7 +442,7 @@ mod tests {
                 cached: 6
             }
         );
-        let html = card("job", "codex", "done", &data);
+        let html = card("run", "codex", "done", &data);
         assert!(html.contains("<td>Unspecified</td><td>8</td><td>4</td><td>6</td>"));
     }
 
@@ -453,14 +453,14 @@ mod tests {
         data.event(&json!({"type":"rate_limit_event","rate_limit_info":{
             "rateLimitType":"weekly","resetsAt":42}}));
         data.event(&json!({"agentbox":"waiting_for_limit","until":162}));
-        let html = card("<job>", "A&B", "running", &data);
-        assert!(html.contains("&lt;job&gt;"));
+        let html = card("<run>", "A&B", "running", &data);
+        assert!(html.contains("&lt;run&gt;"));
         assert!(html.contains("A&amp;B"));
         assert!(html.contains("weekly reset 42"));
         assert!(html.contains("retry at 162"));
         data.event(&json!({"agentbox":"running"}));
         data.event(&json!({"type":"item.started","item":{"type":"<script>"}}));
-        let html = card("job", "codex", "running", &data);
+        let html = card("run", "codex", "running", &data);
         assert!(!html.contains("retry at"));
         assert!(html.contains("&lt;script&gt;"));
         data.event(&json!({"type":"assistant","message":{"content":[{"name":"Read"}]}}));

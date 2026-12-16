@@ -3,18 +3,18 @@
 use std::fs;
 use std::process::Command;
 
-use super::{VALID, check, failure, job, record_docker, run};
+use super::{VALID, check, failure, record_docker, run, setup};
 
 #[test]
 fn shell_missing_docker() {
     // At warn level the missing Docker error is visible but the volume message is hidden.
-    let home = job();
+    let home = setup();
     assert!(check(&home, VALID).status.success());
     let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
         .current_dir(home.path())
         .env("PATH", home.path())
         .env("RUST_LOG", "warn")
-        .args(["shell", "--persist", "job"])
+        .args(["shell", "--persist", "run"])
         .output()
         .unwrap();
     assert!(failure(&output).starts_with("cannot start docker: "));
@@ -23,19 +23,19 @@ fn shell_missing_docker() {
 #[test]
 fn shell_read_only_inputs() {
     // Record the Docker arguments without requiring a daemon or a terminal.
-    let home = job();
+    let home = setup();
     let dir = home.path().canonicalize().unwrap();
     record_docker(&dir);
-    fs::rename(dir.join("job/project"), dir.join("my project")).unwrap();
+    fs::rename(dir.join("run/project"), dir.join("my project")).unwrap();
     fs::write(
-        dir.join("job/job.toml"),
+        dir.join("run/run.toml"),
         VALID.replace("project", "../my project"),
     )
     .unwrap();
     let base = dir.display();
     for (args, target) in [
-        (&["shell", "job"][..], "/workspace"),
-        (&["shell", "--copy", "job"], "/source"),
+        (&["shell", "run"][..], "/workspace"),
+        (&["shell", "--copy", "run"], "/source"),
     ] {
         let output = run(&home, args);
         assert_eq!(output.status.code(), Some(17), "{output:?}");
@@ -45,7 +45,7 @@ fn shell_read_only_inputs() {
             "type=bind,src={base}/my project,dst={target},readonly,bind-recursive=disabled"
         );
         let prompt = format!(
-            "type=bind,src={base}/job/PROMPT.md,dst=/PROMPT.md,readonly,bind-recursive=disabled"
+            "type=bind,src={base}/run/PROMPT.md,dst=/PROMPT.md,readonly,bind-recursive=disabled"
         );
         expected.extend([
             "--network=none",
@@ -74,15 +74,15 @@ fn shell_read_only_inputs() {
 
 #[test]
 fn shell_invalid_inputs() {
-    // Invalid jobs and paths must fail before Docker is launched.
-    let home = job();
-    let dir = home.path().join("job");
-    let shell = || run(&home, &["shell", "job"]);
-    assert!(failure(&shell()).contains("cannot read job/job.toml"));
+    // Invalid runs and paths must fail before Docker is launched.
+    let home = setup();
+    let dir = home.path().join("run");
+    let shell = || run(&home, &["shell", "run"]);
+    assert!(failure(&shell()).contains("cannot read run/run.toml"));
     for name in ["a,b", "a\"b", "a\nb", "a\rb"] {
         fs::create_dir(dir.join(name)).unwrap();
         fs::write(
-            dir.join("job.toml"),
+            dir.join("run.toml"),
             format!("agent = 'codex'\nworkspace.path = {name:?}"),
         )
         .unwrap();
@@ -92,17 +92,17 @@ fn shell_invalid_inputs() {
 
 #[test]
 fn shell_persistent_volume_identity() {
-    // Reopening a job through a different spelling must preserve its edits.
-    let home = job();
+    // Reopening a run through a different spelling must preserve its edits.
+    let home = setup();
     let dir = home.path().canonicalize().unwrap();
     record_docker(&dir);
-    let volume = |job: &str, project: &str| {
+    let volume = |dir_name: &str, project: &str| {
         fs::write(
-            dir.join(job).join("job.toml"),
+            dir.join(dir_name).join("run.toml"),
             VALID.replace("project", project),
         )
         .unwrap();
-        let output = run(&home, &["shell", "--persist", job]);
+        let output = run(&home, &["shell", "--persist", dir_name]);
         assert_eq!(output.status.code(), Some(17), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
         let name = stderr
@@ -119,21 +119,21 @@ fn shell_persistent_volume_identity() {
         name.to_owned()
     };
     fs::create_dir(dir.join("other")).unwrap();
-    fs::write(dir.join("other/PROMPT.md"), "Other job").unwrap();
-    let first = volume("job", "project");
-    assert_eq!(first, volume("job/../job", "./project"));
-    assert_ne!(first, volume("other", "../job/project"));
-    assert_ne!(first, volume("job", "../other"));
+    fs::write(dir.join("other/PROMPT.md"), "Other run").unwrap();
+    let first = volume("run", "project");
+    assert_eq!(first, volume("run/../run", "./project"));
+    assert_ne!(first, volume("other", "../run/project"));
+    assert_ne!(first, volume("run", "../other"));
 }
 
 #[test]
 fn shell_persistent_copy_recovery() {
     // A failed initial copy must not become the next shell's working tree.
-    let home = job();
+    let home = setup();
     let dir = home.path();
     record_docker(dir);
-    fs::write(dir.join("job/job.toml"), VALID).unwrap();
-    let output = run(&home, &["shell", "--persist", "job"]);
+    fs::write(dir.join("run/run.toml"), VALID).unwrap();
+    let output = run(&home, &["shell", "--persist", "run"]);
     let args = String::from_utf8(output.stdout).unwrap();
     let (_, script) = args.split_once("\n-ec\n").unwrap();
     let script = script.replace("/source/.", "../source/.");
@@ -164,17 +164,17 @@ fn shell_persistent_copy_recovery() {
 
 #[test]
 fn shell_resource_limits() {
-    // Jobs can bound memory alone or combine it with CPU and process quotas.
-    let home = job();
+    // Runs can bound memory alone or combine it with CPU and process quotas.
+    let home = setup();
     record_docker(home.path());
     for (mode, limits, expected) in [
         (
-            &["shell", "job"][..],
+            &["shell", "run"][..],
             "memory_gib = 20\nswap_gib = 2",
             vec!["--memory=20g", "--memory-swap=22g"],
         ),
         (
-            &["shell", "--copy", "job"],
+            &["shell", "--copy", "run"],
             "memory_gib = 16\ncpus = 6\npids = 4096",
             vec![
                 "--memory=16g",
@@ -184,7 +184,7 @@ fn shell_resource_limits() {
             ],
         ),
         (
-            &["shell", "--persist", "job"],
+            &["shell", "--persist", "run"],
             "memory_gib = 1\nswap_gib = 0\ncpus = 1\npids = 1",
             vec![
                 "--memory=1g",
@@ -193,10 +193,10 @@ fn shell_resource_limits() {
                 "--pids-limit=1",
             ],
         ),
-        (&["shell", "job"], "cpus = 2", vec!["--cpus=2"]),
+        (&["shell", "run"], "cpus = 2", vec!["--cpus=2"]),
     ] {
         fs::write(
-            home.path().join("job/job.toml"),
+            home.path().join("run/run.toml"),
             format!("{VALID}\n[limits]\n{limits}"),
         )
         .unwrap();
@@ -218,15 +218,15 @@ fn shell_resource_limits() {
 #[test]
 fn shell_local_image_and_references() {
     // Two tools can consult the same reference using different path spellings.
-    let home = job();
+    let home = setup();
     let base = home.path().canonicalize().unwrap();
     record_docker(&base);
     fs::create_dir(base.join("my docs")).unwrap();
     let manifest = format!(
         "image = 'tools:1'\n{VALID}\n[workspace.references]\napi_v1 = '../my docs'\napi-2 = '~/my docs'"
     );
-    fs::write(base.join("job/job.toml"), manifest).unwrap();
-    let output = run(&home, &["shell", "job"]);
+    fs::write(base.join("run/run.toml"), manifest).unwrap();
+    let output = run(&home, &["shell", "run"]);
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     let args = String::from_utf8(output.stdout).unwrap();
     assert!(args.ends_with("--entrypoint=/bin/sh\ntools:1\n"));

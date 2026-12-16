@@ -16,7 +16,7 @@ pub struct SuperviseArgs {
 }
 
 impl SuperviseArgs {
-    /// Preserve the supervisor's job status on exit.
+    /// Preserve the supervisor's run status on exit.
     pub fn execute(&self) -> ExitCode {
         runner::supervise(&self.args).unwrap_or_else(failure)
     }

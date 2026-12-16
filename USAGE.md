@@ -1,10 +1,10 @@
 # Using [Agentbox](README.md)
 
-Run Claude Code or Codex in a local Docker container. Each job gets a
-writable copy of your project. **Edits stay in Docker until you copy
-them out.** Jobs are offline by default.
+Give each task a **run directory** beside your project. It holds the
+instructions and results. The agent works offline by default on a
+separate project copy in Docker.
 
-## Set up a job
+## Set up a run
 
 [Images](#choose-an-image) · [Commands](#run-and-monitor) · [Retrieve edits](#inspect-and-retrieve-edits) · [Settings](#optional-settings)
 
@@ -16,9 +16,9 @@ for shell options. Use
 Diagnostics go to stderr. Set `RUST_LOG=warn` to hide informational
 messages such as the workspace volume name and dashboard address.
 
-Create `my-job/` beside `myproject/` and add two files.
+Create `my-run/` beside `myproject/` and add these two files.
 
-**`my-job/job.toml`**
+**`my-run/run.toml`**
 
 ```toml
 agent = "claude" # or "codex"
@@ -27,7 +27,7 @@ agent = "claude" # or "codex"
 path = "../myproject"
 ```
 
-In **`my-job/PROMPT.md`**, describe the task and when to mark it complete.
+In **`my-run/PROMPT.md`**, describe the task and when to mark it complete.
 
 ```text
 Fix the failing tests and run the suite.
@@ -36,12 +36,17 @@ Create $AGENTBOX_OUT/DONE only when all tests pass.
 ```
 
 ```sh
-cargo run -- check ./my-job
+cargo run -- check ./my-run
 ```
 
 `check` validates the configuration, directories and presence of the
 prompt locally. It doesn't check the image or agent. Paths are relative
-to the job directory. Absolute paths and `~/` work too.
+to the run directory. Absolute paths and `~/` work too.
+
+`start` and `shell --persist` create `my-run/out/`. The agent can write
+reports, progress and other results there via `$AGENTBOX_OUT`
+(`/workspace/out`). Keep this directory separate from the project and
+references. It cannot be a symlink.
 
 Agents and shells can read `/PROMPT.md` and hidden project files. Nested
 mounts are excluded. Read-only directories can still expose Unix sockets.
@@ -52,7 +57,7 @@ Mount paths must be UTF-8 without commas, double quotes or line breaks.
 Agentbox only uses local images. For a shell without an agent, run
 `docker pull alpine:3.23` once to get the default image.
 
-For background jobs, use a trusted image with the selected CLI,
+For background runs, use a trusted image with the selected CLI,
 your project's tools and write access to the workspace volume. It needs
 `/bin/sh`, `cp -RP`, `mktemp` and `mv -T`.
 
@@ -66,83 +71,87 @@ tar --dereference --create --file=- -C images/workbench Dockerfile \
     -C "$HOME/.local/bin" claude codex | docker build -t agentbox-workbench:local -
 ```
 
-Add these settings **above `[workspace]`** in `job.toml`. Omit `hosted`
-and skip login for offline jobs.
+Add these settings **above `[workspace]`** in `run.toml`. Omit `hosted`
+and skip login for offline runs.
 
 ```toml
 image = "agentbox-workbench:local"
 hosted = true
 ```
 
-**Only enable hosted access for trusted jobs.** Login and agent
+**Only enable hosted access for trusted runs.** Login and agent
 containers have network access beyond the provider. The agent and its
 tools can read the saved login. Login runs without your project,
 references, prompt or host credentials. Credentials persist in a separate
-Docker volume per job, source and provider.
+Docker volume per run, source and provider.
 
 ## Run and monitor
 
 ```sh
-cargo run -- login ./my-job     # hosted jobs only
-cargo run -- start ./my-job
-cargo run -- status ./my-job
-cargo run -- logs -f ./my-job
+cargo run -- login ./my-run     # hosted runs only
+cargo run -- start ./my-run
+cargo run -- status ./my-run
+cargo run -- logs -f ./my-run
 ```
 
 `start` prints the container ID. A successful run reports `done`
 with `DONE` and `incomplete` without it. Check the logs
 for `failed`, `interrupted` or `out-of-memory`. Omit `-f` for retained
-logs only. Ctrl-C stops following logs and leaves the job running.
+logs only. Ctrl-C stops following logs without stopping the agent.
 
 ```sh
-cargo run -- stop ./my-job
-cargo run -- resume ./my-job
+cargo run -- stop ./my-run
+cargo run -- resume ./my-run
 ```
 
-`resume` restarts an exited, unfinished job with its original settings
-and saved files. To renew a login, stop the job, run `login`, then resume.
+`resume` restarts an exited, unfinished run with its original settings
+and saved files. To renew a login, stop the agent, use `login`, then resume.
 
 Run `cargo run -- dash` and open <http://127.0.0.1:8765/> for activity,
-retry times and token usage across jobs. The page refreshes every 15
-seconds. Counts cover completed turns in retained logs. Append a job
+retry times and token usage across runs. The page refreshes every 15
+seconds. Counts cover completed turns in retained logs. Append a run
 directory to filter, or save a snapshot with
-`cargo run -- dash --once ./my-job > job.html`.
+`cargo run -- dash --once ./my-run > my-run/dashboard.html`.
 
 ## Inspect and retrieve edits
 
 | Command | Project |
 | --- | --- |
-| `cargo run -- shell ./my-job` | Read-only original at `/workspace` |
-| `cargo run -- shell --copy ./my-job` | In-memory copy at `/workspace`, discarded on exit |
-| `cargo run -- shell --persist ./my-job` | Agent's saved copy at `/workspace/project` |
+| `cargo run -- shell ./my-run` | Read-only original at `/workspace` |
+| `cargo run -- shell --copy ./my-run` | In-memory copy at `/workspace`, discarded on exit |
+| `cargo run -- shell --persist ./my-run` | Agent's saved copy at `/workspace/project` |
 
 Shells stay offline without the hosted login. Writable modes expose the
 original at `/source` read-only. The saved copy is initialized once per
-job and source path. Moving either directory selects another volume.
+run and source path. Moving either directory selects another volume.
 Later source edits don't sync into the copy.
 
-After the job exits, use the ID from `status` and new destination paths
-to review the project and output on the host.
+Review results in `my-run/out/`. To retrieve project edits after the
+agent exits, use the ID from `status` and a new destination.
 
 ```sh
 id=YOUR_CONTAINER_ID
 docker cp "$id":/workspace/project ./review
-docker cp "$id":/workspace/out ./output
+cargo run -- logs ./my-run > my-run/session.log 2>&1
 ```
 
-To change settings or switch an existing job to the new recovery runner,
-remove the stopped container with
-`docker rm "$id"` before starting again. This deletes its logs
-but keeps the workspace. An existing `/workspace/out/DONE` skips the
-agent. Remove that file in a persistent shell to run again.
+If only `job.toml` exists, Agentbox keeps the older Docker storage layout.
+Retrieve results with `docker cp "$id":/workspace/out ./output`.
+`run.toml` takes precedence for new containers.
 
-To **discard all saved edits and output**, remove the container, exit
-persistent shells and run `docker volume rm VOLUME_NAME` with the
-workspace volume printed by Agentbox. The hosted login survives.
+## Clean up
+
+1. Save any results and edits you want to keep. Remove the stopped
+   container and its logs with `docker rm "$id"`.
+2. To restart with changed settings, keep the workspace and use `start`.
+   Remove `my-run/out/DONE` first or the agent will skip the work.
+3. To discard the workspace instead, exit persistent shells and run
+   `docker volume rm VOLUME_NAME` with the volume name printed by Agentbox.
+   You can now delete `my-run/`. The original project and hosted login remain.
 
 ## Optional settings
 
-Append any of these tables to `job.toml`.
+Append any of these tables to `run.toml`.
 
 ```toml
 [workspace.references]

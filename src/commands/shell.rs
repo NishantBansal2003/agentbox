@@ -1,17 +1,17 @@
 //! Offline workspace inspection.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Args;
 
-use super::JobArgs;
 use crate::sandbox::Mode;
 
 /// Offline workspace inspection.
 #[derive(Debug, Args)]
 pub struct ShellArgs {
-    #[command(flatten)]
-    job: JobArgs,
+    /// Directory containing run.toml and PROMPT.md.
+    run_dir: PathBuf,
     /// Discard edits when the shell exits.
     #[arg(long, conflicts_with = "persist")]
     copy: bool,
@@ -30,6 +30,6 @@ impl ShellArgs {
         } else {
             Mode::ReadOnly
         };
-        self.job.run(mode)
+        super::run(&self.run_dir, mode)
     }
 }

@@ -1,4 +1,4 @@
-//! Exercise job commands from outside the job directory.
+//! Exercise run commands from outside the run directory.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 mod config;
 mod dashboard;
-mod jobs;
+mod runs;
 mod shell;
 
 const VALID: &str = "agent = 'claude'\n[workspace]\npath = 'project'";
@@ -24,17 +24,17 @@ fn run(home: &TempDir, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn job() -> TempDir {
+fn setup() -> TempDir {
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join("job");
+    let dir = home.path().join("run");
     fs::create_dir_all(dir.join("project")).unwrap();
     fs::write(dir.join("PROMPT.md"), "Run the tests.").unwrap();
     home
 }
 
 fn check(home: &TempDir, manifest: &str) -> Output {
-    fs::write(home.path().join("job/job.toml"), manifest).unwrap();
-    run(home, &["check", "job"])
+    fs::write(home.path().join("run/run.toml"), manifest).unwrap();
+    run(home, &["check", "run"])
 }
 
 fn failure(output: &Output) -> &str {
@@ -58,35 +58,35 @@ fn usage_invalid_arguments() {
     let home = tempfile::tempdir().unwrap();
     for (args, reason) in [
         (&["check"][..], "required arguments were not provided"),
-        (&["check", "job", "extra"], "unexpected argument 'extra'"),
-        (&["other", "job"], "unrecognized subcommand 'other'"),
+        (&["check", "run", "extra"], "unexpected argument 'extra'"),
+        (&["other", "run"], "unrecognized subcommand 'other'"),
         (&["dash", "--bad"], "unexpected argument '--bad'"),
-        (&["dash", "--bad", "job"], "unexpected argument '--bad'"),
+        (&["dash", "--bad", "run"], "unexpected argument '--bad'"),
         (
-            &["logs", "--invalid", "job"],
+            &["logs", "--invalid", "run"],
             "unexpected argument '--invalid'",
         ),
         (
-            &["logs", "--folow", "job"],
+            &["logs", "--folow", "run"],
             "a similar argument exists: '--follow'",
         ),
-        (&["status", "-f", "job"], "unexpected argument '-f'"),
-        (&["check", "--copy", "job"], "unexpected argument '--copy'"),
+        (&["status", "-f", "run"], "unexpected argument '-f'"),
+        (&["check", "--copy", "run"], "unexpected argument '--copy'"),
         (&["shell", "--copy"], "required arguments were not provided"),
         (
             &["shell", "--persist"],
             "required arguments were not provided",
         ),
         (
-            &["shell", "--copy", "--persist", "job"],
+            &["shell", "--copy", "--persist", "run"],
             "'--copy' cannot be used with '--persist'",
         ),
         (
-            &["check", "--persist", "job"],
+            &["check", "--persist", "run"],
             "unexpected argument '--persist'",
         ),
         (
-            &["shell", "--unknown", "job"],
+            &["shell", "--unknown", "run"],
             "unexpected argument '--unknown'",
         ),
     ] {
@@ -111,12 +111,14 @@ fn usage_invalid_arguments() {
 
 #[test]
 fn help_public_commands() {
-    // Help must work without a job or Docker and omit the internal supervisor.
+    // Help must work without a run or Docker and omit the internal supervisor.
     let home = tempfile::tempdir().unwrap();
     for (args, expected) in [
         (&["--help"][..], "agentbox <COMMAND>"),
         (&["help"], "agentbox <COMMAND>"),
         (&["help", "shell"], "--persist"),
+        (&["check", "--help"], "<RUN_DIR>"),
+        (&["dash", "--help"], "[RUN_DIR]"),
         (&["logs", "-h"], "-f, --follow"),
         (&["shell", "--help"], "--persist"),
     ] {
@@ -130,7 +132,7 @@ fn help_public_commands() {
 
 #[test]
 fn version_package_metadata() {
-    // Both flags report the Cargo package version without requiring a job.
+    // Both flags report the Cargo package version without requiring a run.
     let home = tempfile::tempdir().unwrap();
     for flag in ["-V", "--version"] {
         let output = run(&home, &[flag]);

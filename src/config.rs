@@ -1,4 +1,4 @@
-//! Validate a job without starting an agent or modifying its workspace.
+//! Validate a run without starting an agent or modifying its workspace.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Job {
+struct Manifest {
     agent: String,
     image: Option<String>,
     #[serde(default)]
@@ -22,7 +22,7 @@ struct Job {
     limits: Limits,
 }
 
-/// Bounded retries for a background job.
+/// Bounded retries for a background run.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recovery {
@@ -35,7 +35,7 @@ pub struct Recovery {
     pub resume_session: bool,
 }
 
-/// Optional Docker resource limits for a job.
+/// Optional Docker resource limits for a run.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -57,7 +57,7 @@ struct Workspace {
     references: BTreeMap<String, PathBuf>,
 }
 
-/// Job manifest and workspace validation errors.
+/// Manifest manifest and workspace validation errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cannot read {path}: {source}")]
@@ -85,53 +85,64 @@ pub enum ConfigError {
     Workspace(PathBuf),
     #[error("prompt is not an accessible file: {0}")]
     Prompt(PathBuf),
+    #[error("out must be a separate directory outside the project and references")]
+    Output,
 }
 
 /// Validated inputs for a sandbox.
-pub struct CheckedJob {
-    /// Agent CLI selected for this job.
+pub struct Config {
+    /// Agent CLI selected for this run.
     pub agent: String,
     /// Allow the agent to use the network and its own provider login.
     pub hosted: bool,
-    /// Local image containing the job's tools.
+    /// Local image containing the run's tools.
     pub image: String,
     /// Named directories mounted read-only under /refs.
     pub references: BTreeMap<String, PathBuf>,
-    /// Project directory resolved relative to the job.
+    /// Project directory resolved relative to the run.
     pub workspace: PathBuf,
-    /// Task instructions in the job directory.
+    /// Task instructions in the run directory.
     pub prompt: PathBuf,
+    /// Host output directory. Older runs keep output in the Docker volume.
+    pub output: Option<PathBuf>,
     /// Optional session supervisor settings.
     pub recovery: Option<Recovery>,
     /// Resource limits for all shell modes.
     pub limits: Limits,
 }
 
-/// Check the manifest and required paths relative to the job directory.
+/// Check the manifest and required paths relative to the run directory.
 ///
 /// # Errors
 ///
 /// Returns an error for an unreadable or invalid manifest, an unresolved
 /// workspace directory or a missing prompt file.
-pub fn check(dir: &Path) -> Result<CheckedJob, ConfigError> {
-    let manifest = dir.join("job.toml");
+pub fn check(dir: &Path) -> Result<Config, ConfigError> {
+    let manifest = dir.join("run.toml");
+    // Keep existing run directories usable without renaming their manifest.
+    let legacy = !manifest.exists() && dir.join("job.toml").exists();
+    let manifest = if legacy {
+        dir.join("job.toml")
+    } else {
+        manifest
+    };
     let text = fs::read_to_string(&manifest).map_err(|source| ConfigError::Read {
         path: manifest.clone(),
         source,
     })?;
-    let job: Job = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+    let config: Manifest = toml::from_str(&text).map_err(|source| ConfigError::Parse {
         path: manifest,
         source,
     })?;
-    if !matches!(job.agent.as_str(), "claude" | "codex") {
-        return Err(ConfigError::Agent(job.agent));
+    if !matches!(config.agent.as_str(), "claude" | "codex") {
+        return Err(ConfigError::Agent(config.agent));
     }
 
-    if job.limits.swap_gib.is_some() && job.limits.memory_gib.is_none() {
+    if config.limits.swap_gib.is_some() && config.limits.memory_gib.is_none() {
         return Err(ConfigError::SwapWithoutMemory);
     }
 
-    let image = job.image.unwrap_or_else(|| "alpine:3.23".into());
+    let image = config.image.unwrap_or_else(|| "alpine:3.23".into());
     if image.is_empty()
         || image.starts_with('-')
         || image.contains(char::is_whitespace)
@@ -140,10 +151,10 @@ pub fn check(dir: &Path) -> Result<CheckedJob, ConfigError> {
         return Err(ConfigError::Image);
     }
 
-    let mut references = job.workspace.references;
+    let mut references = config.workspace.references;
     resolve_references(dir, &mut references)?;
 
-    let path = job.workspace.path;
+    let path = config.workspace.path;
     if path.as_os_str().is_empty() {
         return Err(ConfigError::EmptyPath);
     }
@@ -156,16 +167,55 @@ pub fn check(dir: &Path) -> Result<CheckedJob, ConfigError> {
     if !prompt.is_file() {
         return Err(ConfigError::Prompt(prompt));
     }
-    Ok(CheckedJob {
-        agent: job.agent,
-        hosted: job.hosted,
+    let output = if legacy {
+        None
+    } else {
+        Some(output_directory(dir, &workspace, &references, &prompt)?)
+    };
+    Ok(Config {
+        output,
+        agent: config.agent,
+        hosted: config.hosted,
         image,
         references,
         workspace,
         prompt,
-        recovery: job.recovery,
-        limits: job.limits,
+        recovery: config.recovery,
+        limits: config.limits,
     })
+}
+
+/// Reject redirected output and overlap with read-only inputs before writing.
+///
+/// # Errors
+///
+/// Returns an error if paths cannot be resolved or the output is unsafe.
+fn output_directory(
+    dir: &Path,
+    workspace: &Path,
+    references: &BTreeMap<String, PathBuf>,
+    prompt: &Path,
+) -> Result<PathBuf, ConfigError> {
+    let canonical = |path: &Path| {
+        path.canonicalize().map_err(|source| ConfigError::Read {
+            path: path.into(),
+            source,
+        })
+    };
+    let out = canonical(dir)?.join("out");
+    if out.is_symlink() || (out.exists() && !out.is_dir()) {
+        return Err(ConfigError::Output);
+    }
+    for path in [workspace, prompt]
+        .into_iter()
+        .chain(references.values().map(PathBuf::as_path))
+    {
+        let input = canonical(path)?;
+        if out.starts_with(&input) || input.starts_with(&out) {
+            return Err(ConfigError::Output);
+        }
+    }
+    Ok(out)
 }
 
 /// Resolve reference directories and reject invalid mount names or paths.
@@ -191,7 +241,7 @@ fn resolve_references(
     Ok(())
 }
 
-/// Resolve a manifest path against the job directory.
+/// Resolve a manifest path against the run directory.
 ///
 /// # Errors
 ///

@@ -18,7 +18,7 @@ commit split before editing. Keep unrelated changes out of the diff.
   across modules. Avoid restricted visibility such as `pub(super)`
   and `pub(crate)`.
 - Use named error enums for runtime failures. Avoid boxed trait objects.
-  Keep command arguments and handlers together under `src/commands/`.
+  Keep each command’s arguments and handler in `src/commands/<command>.rs`.
 - Deny warnings and Clippy pedantic lints. Scope any justified lint
   exception to the item that requires it and explain why.
 - Group imports by standard library, external crates and local modules.
