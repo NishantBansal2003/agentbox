@@ -1,5 +1,9 @@
 //! Supervise recovery turns inside a run container.
 
+use self::checkpoint::Checkpoint;
+use self::events::Outcome;
+use crate::agent::Agent;
+use serde_json::json;
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -9,12 +13,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
-
-use serde_json::json;
 use uuid::Uuid;
-
-use self::checkpoint::Checkpoint;
-use self::events::Outcome;
 
 mod checkpoint;
 mod events;
@@ -29,14 +28,39 @@ pub enum RunnerError {
     Io(#[from] io::Error),
 }
 
+/// How recovery turns handle a recorded session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    /// Start a new conversation on each turn.
+    Fresh,
+    /// Continue the recorded conversation when available.
+    Resume,
+}
+
+impl SessionMode {
+    /// Encode the session mode for the internal container command.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Resume => "resume",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        [Self::Fresh, Self::Resume]
+            .into_iter()
+            .find(|mode| mode.as_str() == value)
+    }
+}
+
 struct Runner {
-    agent: String,
+    agent: Agent,
     args: Vec<String>,
     prompt: PathBuf,
     out: PathBuf,
     attempts: NonZeroU16,
     timeout: Duration,
-    resume: bool,
+    mode: SessionMode,
     now: fn() -> u64,
 }
 
@@ -78,17 +102,14 @@ impl Backoff {
 }
 
 impl Runner {
-    /// Build the provider-specific resume command, accepting only validated IDs.
+    /// Resume only when the run opted in and a validated session ID is available.
     fn command(&self, mut command: Command, session: Option<Uuid>) -> Command {
         command.env("AGENTBOX_OUT", &self.out);
-        let Some(id) = session.filter(|_| self.resume) else {
-            command.args(&self.args);
-            return command;
-        };
-        if self.agent == "codex" {
-            command.args(["exec", "resume", "--json", &id.to_string(), "-"]);
-        } else {
-            command.args(&self.args).arg("--resume").arg(id.to_string());
+        match (self.mode, session) {
+            (SessionMode::Resume, Some(id)) => self.agent.resume(&mut command, &self.args, id),
+            _ => {
+                command.args(&self.args);
+            }
         }
         command
     }
@@ -105,11 +126,13 @@ impl Runner {
         mut output: impl Write,
         mut errors: impl Write + Send,
     ) -> io::Result<u8> {
-        let agent = &self.agent;
+        let agent = self.agent.name();
         let done = self.out.join("DONE");
         let progress = self.out.join("PROGRESS.md");
         let modified = || progress.metadata().and_then(|m| m.modified()).ok();
         fs::create_dir_all(&self.out)?;
+        // Keep supervisor state in the workspace volume, beside the host-mounted out directory.
+        // Even fresh turns must honor a quota reset saved by an earlier invocation.
         let mut state = Checkpoint::load(self.out.with_file_name(format!(".{agent}-state.json")))?;
         let mut backoff = Backoff::default();
         for turn in 1..=self.attempts.get() {
@@ -182,28 +205,28 @@ pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
         .iter()
         .map(|arg| arg.to_str().ok_or(RunnerError::Arguments))
         .collect::<Result<Vec<_>, _>>()?;
+    // The sandbox prepends supervisor settings and leaves the remaining arguments to the provider.
     let [attempts, timeout, mode, prompt, agent, flags @ ..] = args.as_slice() else {
         return Err(RunnerError::Arguments);
     };
-    if !matches!(*agent, "claude" | "codex") || !matches!(*mode, "resume" | "fresh") {
-        return Err(RunnerError::Arguments);
-    }
+    let agent = Agent::parse(agent).ok_or(RunnerError::Arguments)?;
+    let mode = SessionMode::parse(mode).ok_or(RunnerError::Arguments)?;
     let attempts = attempts.parse().map_err(|_| RunnerError::Arguments)?;
     let seconds: NonZeroU32 = timeout.parse().map_err(|_| RunnerError::Arguments)?;
     let out = env::var_os("AGENTBOX_OUT").ok_or(RunnerError::Arguments)?;
     fs::create_dir_all(env::var_os("HOME").ok_or(RunnerError::Arguments)?)?;
     let runner = Runner {
-        agent: (*agent).into(),
+        agent,
         args: flags.iter().map(|s| String::from(*s)).collect(),
         prompt: prompt.into(),
         out: out.into(),
         attempts,
         timeout: Duration::from_secs(seconds.get().into()),
-        resume: *mode == "resume",
+        mode,
         now: || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
     };
     Ok(runner.run(
-        || Command::new(agent),
+        || Command::new(agent.name()),
         |delay| thread::sleep(Duration::from_secs(delay)),
         io::stdout(),
         io::stderr(),
@@ -212,23 +235,18 @@ pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
 
 #[cfg(test)]
 mod tests {
-    //! Exercise the recovery supervisor with offline agents and a fixed clock.
-
+    use super::*;
     use std::fs;
     use std::time::Duration;
-
     use tempfile::TempDir;
-
-    use super::*;
 
     const SESSION: &str = "b0043530-ee60-4cd2-9d06-871d2be1b637";
     const INCOMPLETE: u8 = 75;
     const LIMITED: u8 = 76;
-    const LOGIN: u8 = 77;
 
     struct Run {
         root: TempDir,
-        resume: bool,
+        mode: SessionMode,
         timeout: Duration,
     }
 
@@ -238,29 +256,28 @@ mod tests {
             fs::write(root.path().join("prompt"), "literal $HOME").unwrap();
             Self {
                 root,
-                resume: true,
-                // Allow five seconds for each local fake agent to finish.
+                mode: SessionMode::Resume,
                 timeout: Duration::from_secs(5),
             }
         }
 
-        fn run(&self, args: &[&str], body: &str, attempts: u16) -> (u8, Vec<u64>) {
+        fn run(&self, agent: Agent, args: &[&str], body: &str, attempts: u16) -> (u8, Vec<u64>) {
             let dir = self.root.path();
             let launch = || {
                 let mut shell = Command::new("/bin/sh");
-                shell.current_dir(dir).args(["-euc", body, args[0]]);
+                shell.current_dir(dir).args(["-euc", body, agent.name()]);
                 shell
             };
             let prompt = dir.join("prompt");
             let out = dir.join("out");
             let runner = Runner {
-                agent: args[0].into(),
-                args: args[1..].iter().map(|s| String::from(*s)).collect(),
+                agent,
+                args: args.iter().map(|s| String::from(*s)).collect(),
                 prompt,
                 out,
                 attempts: attempts.try_into().unwrap(),
                 timeout: self.timeout,
-                resume: self.resume,
+                mode: self.mode,
                 now: || 1000,
             };
             let mut waits = Vec::new();
@@ -271,22 +288,21 @@ mod tests {
         }
 
         fn claude(&self, body: &str, attempts: u16) -> (u8, Vec<u64>) {
-            self.run(&["claude", "-p"], body, attempts)
+            self.run(Agent::Claude, &["-p"], body, attempts)
         }
     }
 
     #[test]
     fn run_claude_resume() {
-        // A fresh invocation ignores the saved session without losing it.
         let mut run = Run::new();
         let init = format!(
             r#"test "$(cat)" = 'literal $HOME'
 echo '{{"type":"system","subtype":"init","session_id":"{SESSION}"}}'"#
         );
         assert_eq!(run.claude(&init, 1), (INCOMPLETE, vec![]));
-        run.resume = false;
+        run.mode = SessionMode::Fresh;
         assert_eq!(run.claude(r#"test "$*" = "-p""#, 1), (INCOMPLETE, vec![]));
-        run.resume = true;
+        run.mode = SessionMode::Resume;
         let finish = format!(
             r#"test "$*" = "-p --resume {SESSION}"
 touch "$AGENTBOX_OUT/DONE""#
@@ -297,9 +313,8 @@ touch "$AGENTBOX_OUT/DONE""#
 
     #[test]
     fn run_codex_resume() {
-        // Only a valid ID from a thread start may change the next command.
         let run = Run::new();
-        let codex = |body: &str| run.run(&["codex", "exec", "--json", "-"], body, 1);
+        let codex = |body: &str| run.run(Agent::Codex, &["exec", "--json", "-"], body, 1);
         for (kind, id) in [
             ("thread.started", "--help"),
             ("item.completed", SESSION),
@@ -317,7 +332,6 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
 
     #[test]
     fn run_error_backoff() {
-        // Crashes exhaust the attempt budget with a capped delay.
         assert_eq!(
             Run::new().claude("exit 9", 8),
             (1, vec![60, 120, 240, 480, 960, 1800, 1800])
@@ -326,7 +340,6 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
 
     #[test]
     fn run_stalled_turns() {
-        // Three quick turns without progress trigger a longer wait.
         assert_eq!(
             Run::new().claude("echo text", 4),
             (INCOMPLETE, vec![10, 10, 1800])
@@ -335,14 +348,12 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
 
     #[test]
     fn run_progress_update() {
-        // Create the progress file on turn two to break the streak without relying on clock resolution.
         let body = r#"if test -f "$AGENTBOX_OUT/started"; then touch "$AGENTBOX_OUT/PROGRESS.md"; else touch "$AGENTBOX_OUT/started"; fi"#;
         assert_eq!(Run::new().claude(body, 4), (INCOMPLETE, vec![10, 10, 10]));
     }
 
     #[test]
     fn run_timeout() {
-        // A hung child can keep stdout open after its parent exits.
         let mut run = Run::new();
         run.timeout = Duration::from_millis(50);
         assert_eq!(run.claude("sleep 30", 1), (1, vec![]));
@@ -350,7 +361,6 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
 
     #[test]
     fn run_saved_limit() {
-        // A manual resume honors the saved deadline even after a generic failure.
         let run = Run::new();
         let body = r#"echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1100}}'
 echo '{"type":"result","is_error":true,"result":"failed"}'
@@ -361,7 +371,7 @@ exit 1"#;
 
     #[test]
     fn run_login_required() {
-        // Both structured errors and failed CLI diagnostics stop retries.
+        const LOGIN: u8 = 77;
         for body in [
             r#"echo '{"type":"turn.failed","error":{"code":"invalid_api_key"}}'"#,
             "echo 'Not logged in' >&2; exit 1",
@@ -372,21 +382,18 @@ exit 1"#;
 
     #[test]
     fn run_quota_rejection() {
-        // The retry includes the reset margin and consumes the last attempt.
         let body = r#"echo '{"type":"turn.failed","error":{"code":"usage_limit_reached","resets_at":1300}}'"#;
         assert_eq!(Run::new().claude(body, 2), (LIMITED, vec![420]));
     }
 
     #[test]
     fn run_error_after_successful_exit() {
-        // A failed result takes precedence over the CLI's zero exit code.
         let body = r#"echo '{"type":"result","is_error":true}'"#;
         assert_eq!(Run::new().claude(body, 1), (1, vec![]));
     }
 
     #[test]
     fn run_transcript_quotes_errors() {
-        // Project text and a successful summary can both quote errors.
         let body = r#"echo '{"type":"item.completed","text":"invalid API key"}'
 echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}'
 echo '{"type":"result","is_error":false,"result":"usage limit"}'
@@ -396,7 +403,6 @@ echo 'too many requests' >&2"#;
 
     #[test]
     fn run_reset_boundaries() {
-        // Only future timestamps in seconds qualify for the two-minute margin.
         for (reset, wait) in [
             ("null", 1800),
             ("1000", 1800),
@@ -418,7 +424,6 @@ echo 'too many requests' >&2"#;
 
     #[test]
     fn run_reset_diagnostics() {
-        // Bare numbers in diagnostics must not become deadlines.
         for (message, wait) in [
             ("limit reached|1900000000", 1_900_000_000 - 1000 + 120),
             ("quota exceeded 1900000000", 1800),
@@ -434,7 +439,6 @@ echo 'too many requests' >&2"#;
 
     #[test]
     fn next_stall_boundary() {
-        // A full two-minute turn resets an otherwise unbroken fast streak.
         let mut backoff = Backoff::default();
         let short = Backoff::FAST.checked_sub(Duration::from_nanos(1)).unwrap();
         for duration in [short, short, Backoff::FAST, short, short] {
@@ -445,7 +449,6 @@ echo 'too many requests' >&2"#;
 
     #[test]
     fn run_provider_events() {
-        // A completed turn supersedes a transient error. Non-init events cannot set a session.
         let run = Run::new();
         let body = format!(
             r#"echo '{{"type":"system","subtype":"other","session_id":"{SESSION}"}}'

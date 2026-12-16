@@ -136,10 +136,6 @@ docker cp "$id":/workspace/project ./review
 cargo run -- logs ./my-run > my-run/session.log 2>&1
 ```
 
-If only `job.toml` exists, Agentbox keeps the older Docker storage layout.
-Retrieve results with `docker cp "$id":/workspace/out ./output`.
-`run.toml` takes precedence for new containers.
-
 ## Clean up
 
 1. Save any results and edits you want to keep. Remove the stopped

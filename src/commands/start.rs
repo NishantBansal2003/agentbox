@@ -1,11 +1,9 @@
 //! Start the agent in the background.
 
-use std::path::PathBuf;
-
-use clap::Args;
-
 use super::CommandError;
 use crate::sandbox::Mode;
+use clap::Args;
+use std::path::PathBuf;
 
 /// Arguments for `agentbox start`.
 #[derive(Debug, Args)]

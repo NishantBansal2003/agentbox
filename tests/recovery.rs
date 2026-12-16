@@ -1,13 +1,14 @@
 //! Exercise the container entry point without Docker or provider credentials.
 
+use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::process::Command;
 
-use serde_json::{Value, json};
-
 #[test]
-fn supervise_checkpoint_compatibility() {
+fn supervise_recovers_session_from_checkpoint() {
     // Reuse a saved session, but start fresh after interrupted checkpoint writes.
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
@@ -65,13 +66,25 @@ echo '{broken'
 fn supervise_invalid_arguments() {
     // Reject malformed settings before opening files or launching an agent.
     let root = tempfile::tempdir().unwrap();
-    for args in [
+    let invalid: &[&[&str]] = &[
         &[][..],
+        &["1", "5", "fresh", "prompt"],
         &["0", "5", "fresh", "prompt", "claude"],
         &["1", "0", "fresh", "prompt", "claude"],
         &["1", "5", "bad", "prompt", "claude"],
+        &["1", "5", "Resume", "prompt", "claude"],
         &["1", "5", "fresh", "prompt", "other"],
-    ] {
+        &["1", "5", "fresh", "prompt", "CLAUDE"],
+    ];
+    let mut malformed = ["1", "5", "fresh", "prompt", "claude"]
+        .map(OsStr::new)
+        .to_vec();
+    malformed.push(OsStr::from_bytes(b"\xff"));
+    let invalid = invalid
+        .iter()
+        .map(|args| args.iter().map(OsStr::new).collect::<Vec<_>>())
+        .chain([malformed]);
+    for args in invalid {
         let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
             .env_remove("RUST_LOG")
             .current_dir(root.path())
@@ -86,6 +99,8 @@ fn supervise_invalid_arguments() {
             output.stderr,
             b"ERROR [agentbox] invalid recovery arguments\n"
         );
+        assert!(!root.path().join("home").exists());
+        assert!(!root.path().join("out").exists());
     }
 }
 

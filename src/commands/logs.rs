@@ -1,11 +1,9 @@
 //! Retained and streaming run logs.
 
-use std::path::PathBuf;
-
-use clap::Args;
-
 use super::CommandError;
 use crate::sandbox::Action;
+use clap::Args;
+use std::path::PathBuf;
 
 /// Retained and streaming run logs.
 #[derive(Debug, Args)]

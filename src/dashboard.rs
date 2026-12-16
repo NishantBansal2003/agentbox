@@ -1,15 +1,13 @@
 //! Local read-only dashboard built from retained Docker events.
 
+use crate::sandbox;
+use serde_json::{Deserializer, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
-
-use serde_json::{Deserializer, Value};
 use tiny_http::{Header, Method, Response, Server};
-
-use crate::sandbox;
 
 /// Only serve local requests addressed to the dashboard itself.
 const ADDRESS: &str = "127.0.0.1:8765";
@@ -308,8 +306,8 @@ fn run_card(id: &str, container: &str) -> Result<Option<String>, DashboardError>
 /// Returns an error when Docker cannot list runs or cannot start an inspection.
 fn page(name: Option<&str>, once: bool) -> Result<String, DashboardError> {
     let filter = name.map_or_else(
-        || "label=agentbox.job".into(),
-        |n| format!("label=agentbox.job={n}"),
+        || "label=agentbox.run".into(),
+        |n| format!("label=agentbox.run={n}"),
     );
     let list = Command::new("docker")
         .args([
@@ -319,7 +317,7 @@ fn page(name: Option<&str>, once: bool) -> Result<String, DashboardError> {
             "--filter",
             &filter,
             "--format",
-            r#"{{.ID}} {{.Names}} {{.Label "agentbox.job"}}"#,
+            r#"{{.ID}} {{.Names}} {{.Label "agentbox.run"}}"#,
         ])
         .output()
         .map_err(DashboardError::ListIo)?;
@@ -407,13 +405,11 @@ pub fn serve(dir: Option<&Path>, once: bool) -> Result<(), DashboardError> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn header_refresh_policy() {
-        // Only a live dashboard should reload itself.
         let live = header(false);
         assert!(live.contains(r#"<meta http-equiv="refresh" content="15">"#));
         assert!(live.contains("Retained logs · Refreshes every 15 seconds"));
@@ -424,7 +420,6 @@ mod tests {
 
     #[test]
     fn parse_inspect_invalid_fields() {
-        // A partial state or missing delimiter cannot identify a run.
         for text in ["", "{", "{bad}|claude|run", "{}claude|run", "{}|claude"] {
             assert_eq!(parse_inspect(text), None, "{text}");
         }
@@ -432,7 +427,6 @@ mod tests {
 
     #[test]
     fn response_dashboard_requests() {
-        // A browser may send a cross-origin request to a loopback IP.
         fn allowed(method: &Method, path: &str, headers: &[Header]) -> bool {
             response(method, path, headers, String::new).status_code().0 == 200
         }
@@ -449,7 +443,6 @@ mod tests {
 
     #[test]
     fn event_provider_totals() {
-        // Claude reports both per-model and aggregate totals for the same turn.
         let mut data = Summary::default();
         data.event(&json!({"type":"assistant","usage":{"input_tokens":100}}));
         data.event(
@@ -485,7 +478,6 @@ mod tests {
 
     #[test]
     fn card_escaped_activity_and_reset() {
-        // Treat every agent-controlled name as text, including malformed events.
         let mut data = Summary::default();
         data.event(&json!({"type":"rate_limit_event","rate_limit_info":{
             "rateLimitType":"weekly","resetsAt":42}}));

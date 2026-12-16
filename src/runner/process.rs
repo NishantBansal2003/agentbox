@@ -1,16 +1,14 @@
 //! Stream a single agent process and enforce its wall-clock budget.
 
+use super::events::{self, Outcome};
+use rustix::process::{Pid, Signal, kill_process_group};
+use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
-
-use rustix::process::{Pid, Signal, kill_process_group};
-use serde_json::Value;
-
-use super::events::{self, Outcome};
 
 // Bound memory even when an agent emits a large diagnostic without newlines.
 const TAIL: usize = 4096;
@@ -123,7 +121,6 @@ mod tests {
 
     #[test]
     fn diagnostics_partial_last_chunk() {
-        // Keep exactly the last buffer of bytes while forwarding the full stream.
         let mut input = vec![b'x'; TAIL];
         input.extend_from_slice(b"end");
         let mut output = Vec::new();

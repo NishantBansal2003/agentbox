@@ -1,11 +1,9 @@
 //! Sign in to the provider for a hosted run.
 
-use std::path::PathBuf;
-
-use clap::Args;
-
 use super::CommandError;
 use crate::sandbox::Mode;
+use clap::Args;
+use std::path::PathBuf;
 
 /// Arguments for `agentbox login`.
 #[derive(Debug, Args)]

@@ -1,10 +1,9 @@
 //! Interpret provider control events without classifying transcript text.
 
-use std::sync::LazyLock;
-use std::time::Duration;
-
 use regex::Regex;
 use serde_json::Value;
+use std::sync::LazyLock;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Result of one agent invocation.

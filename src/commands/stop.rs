@@ -1,11 +1,9 @@
 //! Stop an active run.
 
-use std::path::PathBuf;
-
-use clap::Args;
-
 use super::CommandError;
 use crate::sandbox::Action;
+use clap::Args;
+use std::path::PathBuf;
 
 /// Arguments for `agentbox stop`.
 #[derive(Debug, Args)]

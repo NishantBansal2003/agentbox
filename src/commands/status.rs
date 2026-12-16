@@ -1,11 +1,9 @@
 //! Show run state and container ID.
 
-use std::path::PathBuf;
-
-use clap::Args;
-
 use super::CommandError;
 use crate::sandbox::Action;
+use clap::Args;
+use std::path::PathBuf;
 
 /// Arguments for `agentbox status`.
 #[derive(Debug, Args)]

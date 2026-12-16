@@ -1,9 +1,8 @@
 //! Dashboard snapshots from retained Docker runs.
 
+use super::{failure, run, setup};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-
-use super::{failure, run, setup};
 
 #[test]
 fn dash_retained_runs() {
@@ -16,8 +15,8 @@ fn dash_retained_runs() {
 case "$1" in
     ps)
         case "$5" in
-            label=agentbox.job=agentbox-*) exit 0 ;;
-            label=agentbox.job) ;;
+            label=agentbox.run=agentbox-*) exit 0 ;;
+            label=agentbox.run) ;;
             *) exit 1 ;;
         esac
         echo 'one agentbox-run agentbox-run'

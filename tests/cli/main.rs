@@ -3,10 +3,8 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
-
 use tempfile::TempDir;
 
-mod config;
 mod dashboard;
 mod runs;
 mod shell;
@@ -50,6 +48,19 @@ fn record_docker(dir: &std::path::Path) {
     let docker = dir.join("docker");
     fs::write(&docker, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 17\n").unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn check_from_outside_run_directory() {
+    // The CLI uses the supplied run directory and the caller's home.
+    let home = setup();
+    let output = check(&home, "agent = 'codex'\nworkspace.path = '~/run/project'");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"run configuration is valid\n");
+    assert_eq!(output.stderr, b"");
+
+    let output = check(&home, "agent = 'claude'\nworkspace.path = ''");
+    assert_eq!(failure(&output), "workspace.path must not be empty\n");
 }
 
 #[test]

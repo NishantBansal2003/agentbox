@@ -1,14 +1,13 @@
 //! Command-line entry point for agentbox runs.
 
-use std::process::ExitCode;
-
-use clap::{Parser, Subcommand};
-
 use crate::commands::{
     CheckArgs, CommandError, DashArgs, LoginArgs, LogsArgs, ResumeArgs, ShellArgs, StartArgs,
     StatusArgs, StopArgs, SuperviseArgs,
 };
+use clap::{Parser, Subcommand};
+use std::process::ExitCode;
 
+mod agent;
 mod commands;
 mod config;
 mod dashboard;
@@ -74,7 +73,11 @@ impl Commands {
 }
 
 fn main() -> ExitCode {
-    simple_logger::init_with_env().expect("Failed to initialize logger");
+    simple_logger::SimpleLogger::new()
+        .with_level(log::LevelFilter::Info)
+        .env()
+        .init()
+        .expect("Failed to initialize logger");
 
     match Cli::parse().command.execute() {
         Ok(status) => status,

@@ -1,10 +1,9 @@
 //! Persist a provider session and pending quota reset between invocations.
 
+use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-
-use serde_json::{Map, Value, json};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
@@ -108,7 +107,6 @@ mod tests {
 
     #[test]
     fn wait_for_reset_at_deadline() {
-        // At the exact deadline the next turn can start without a waiting event.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         let mut state = Checkpoint::load(path.clone()).unwrap();
@@ -123,7 +121,6 @@ mod tests {
 
     #[test]
     fn record_session_preserves_checkpoint_fields() {
-        // Updating a session must preserve unrelated fields and the retry deadline.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         fs::write(&path, r#"{"reset":120,"extra":true}"#).unwrap();

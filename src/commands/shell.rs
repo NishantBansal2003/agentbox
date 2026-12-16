@@ -1,11 +1,9 @@
 //! Offline workspace inspection.
 
-use std::path::PathBuf;
-
-use clap::Args;
-
 use super::CommandError;
 use crate::sandbox::Mode;
+use clap::Args;
+use std::path::PathBuf;
 
 /// Offline workspace inspection.
 #[derive(Debug, Args)]

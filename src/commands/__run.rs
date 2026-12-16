@@ -1,11 +1,9 @@
 //! Internal entry point for container recovery.
 
-use std::ffi::OsString;
-
-use clap::Args;
-
 use super::CommandError;
 use crate::runner;
+use clap::Args;
+use std::ffi::OsString;
 
 /// Forward provider flags verbatim to the recovery supervisor.
 #[derive(Debug, Args)]
@@ -27,14 +25,12 @@ impl SuperviseArgs {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
-
     use super::*;
     use crate::{Cli, Commands};
+    use clap::Parser;
 
     #[test]
     fn parse_provider_flags() {
-        // The provider owns all flags after the internal command.
         let args = [
             "1",
             "5",

@@ -1,11 +1,9 @@
 //! Resume an unfinished run.
 
-use std::path::PathBuf;
-
-use clap::Args;
-
 use super::CommandError;
 use crate::sandbox::Action;
+use clap::Args;
+use std::path::PathBuf;
 
 /// Arguments for `agentbox resume`.
 #[derive(Debug, Args)]

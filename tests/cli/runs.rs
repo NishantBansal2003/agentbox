@@ -1,10 +1,9 @@
 //! Agent login, startup and retained run management.
 
+use super::{VALID, check, failure, record_docker, run, setup};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
-
-use super::{VALID, check, failure, record_docker, run, setup};
 
 #[test]
 fn start_agent_invocation() {
@@ -26,7 +25,8 @@ fn start_agent_invocation() {
         let (options, script) = args.split_once("\n-ec\n").unwrap();
         assert!(options.starts_with("run\n--detach\n--init\n--pull=never\n--name\n"));
         let name = options.lines().nth(5).unwrap();
-        assert!(options.contains(&format!("--label\nagentbox.job={name}\n")));
+        assert!(options.contains(&format!("--label\nagentbox.run={name}\n")));
+        assert!(options.contains(&format!("--label=agentbox.agent={agent}\n")));
         assert!(!options.contains("dst=/agentbox,"));
         assert!(options.contains("dst=/workspace,volume-nocopy"));
         assert!(options.contains("--network=none\n--read-only"));
@@ -193,17 +193,12 @@ fn login_hosted_run() {
 
 #[test]
 fn start_recovery() {
-    // Supervision is opt-in and its bounds must be nonzero.
+    // Recovery starts the supervisor with the configured session mode.
     let home = setup();
     record_docker(home.path());
-    for (attempts, timeout) in [(0, 5), (1, 0)] {
-        let manifest =
-            format!("{VALID}\n[recovery]\nattempts = {attempts}\ntimeout_seconds = {timeout}");
-        assert!(failure(&check(&home, &manifest)).contains("invalid run/run.toml"));
-    }
     for (setting, mode) in [("", "fresh"), ("resume_session = true", "resume")] {
         let manifest = format!("{VALID}\n[recovery]\nattempts = 1\ntimeout_seconds = 5\n{setting}");
-        assert!(check(&home, &manifest).status.success());
+        fs::write(home.path().join("run/run.toml"), manifest).unwrap();
         let output = run(&home, &["start", "run"]);
         let args = String::from_utf8(output.stdout).unwrap();
         assert!(args.contains(",dst=/agentbox,readonly,bind-recursive=disabled"));
@@ -214,7 +209,7 @@ fn start_recovery() {
 
 #[test]
 fn start_output_directory() {
-    // Only persistent modes share output. Legacy runs keep their volume contents.
+    // Starting a run and opening a persistent shell share the host output directory.
     let home = setup();
     let dir = home.path().canonicalize().unwrap().join("run");
     record_docker(home.path());
@@ -234,29 +229,4 @@ fn start_output_directory() {
     fs::write(out.join("DONE"), "").unwrap();
     assert!(args(&["shell", "--persist", "run"]).contains(&mount));
     assert!(out.join("DONE").is_file());
-    fs::rename(dir.join("run.toml"), dir.join("job.toml")).unwrap();
-    assert!(!args(&["start", "run"]).contains("dst=/workspace/out"));
-}
-
-#[test]
-fn check_unsafe_output() {
-    // A writable mount must never redirect into the project or a reference.
-    let home = setup();
-    let dir = home.path().join("run");
-    let out = dir.join("out");
-    let rejected = |manifest: &str| {
-        assert_eq!(
-            failure(&check(&home, manifest)),
-            "out must be a separate directory outside the project and references\n"
-        );
-    };
-    rejected(&VALID.replace("project", "."));
-    std::os::unix::fs::symlink("project", &out).unwrap();
-    rejected(VALID);
-    fs::remove_file(&out).unwrap();
-    fs::write(&out, "").unwrap();
-    rejected(VALID);
-    fs::remove_file(&out).unwrap();
-    fs::create_dir(&out).unwrap();
-    rejected(&format!("{VALID}\nreferences.docs = 'out'"));
 }

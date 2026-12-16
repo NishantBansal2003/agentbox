@@ -1,11 +1,9 @@
 //! Live and snapshot run dashboards.
 
-use std::path::PathBuf;
-
-use clap::Args;
-
 use super::CommandError;
 use crate::dashboard;
+use clap::Args;
+use std::path::PathBuf;
 
 /// Live and snapshot run dashboards.
 #[derive(Debug, Args)]
@@ -30,14 +28,12 @@ impl DashArgs {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
-
     use super::*;
     use crate::{Cli, Commands};
+    use clap::Parser;
 
     #[test]
     fn parse_live_dashboard() {
-        // Check both live views without opening a listener.
         for expected in [None, Some("run")] {
             let args = ["agentbox", "dash"].into_iter().chain(expected);
             let Commands::Dash(DashArgs { run_dir, once }) =

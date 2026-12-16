@@ -6,6 +6,9 @@ them. Feel free to add a widely used dependency when it simplifies
 the code. Avoid placeholders for possible future designs. Check
 external CLI behaviour against the version in use.
 
+During early development, support only the current Agentbox config and
+storage formats. Revisit backward compatibility when the project hardens.
+
 For larger changes, outline the files, public APIs, dependencies and
 commit split before editing. Keep unrelated changes out of the diff.
 
@@ -22,7 +25,7 @@ commit split before editing. Keep unrelated changes out of the diff.
   Keep each command’s arguments and handler in `src/commands/<command>.rs`.
 - Deny warnings and Clippy pedantic lints. Scope any justified lint
   exception to the item that requires it and explain why.
-- Group imports by standard library, external crates and local modules.
+- Keep consecutive imports together without blank lines.
 - Use `thiserror` for runtime errors and include the operation that
   failed. Use descriptive assertions and `expect` messages for broken
   invariants. Reserve bare `unwrap()` for tests.
@@ -36,8 +39,9 @@ commit split before editing. Keep unrelated changes out of the diff.
 
 ## Documentation
 
-- Start each module with a short `//!` summary. List modules in the
-  crate root once it has them. Document public items and fields.
+- Start each module with a short `//!` summary, except inline test
+  modules. List modules in the crate root once it has them. Document
+  public items and fields.
 - Document error and panic conditions, including on private functions.
   Explain non-obvious decisions in short, complete sentences. Omit
   comments that repeat the code.
@@ -50,17 +54,22 @@ commit split before editing. Keep unrelated changes out of the diff.
   the regression test fails before the fix. Avoid redundant tests.
 - Cover boundaries and failures. Derive limits from constants and
   assert exact validation errors. Test malformed and truncated inputs.
+- Give each test one behavior or failure to verify. Use a table for
+  inputs that verify the same rule, and include the input in assertion
+  failures.
 - Keep tests deterministic and offline. Prefer local files and sockets.
   Use recorded fixtures or fake agents for repeatable session tests.
 - Inline unit tests in a final `#[cfg(test)] mod tests` when the combined
   file stays around 500 lines or fewer. Name them
-  `<function>_<situation>` and describe the scenario in a short comment.
+  `<function>_<situation>` and keep inline tests free of comments.
 - Run `./check.sh` for the same checks as CI. It requires Taplo, rustfmt
   and Clippy. It checks TOML and Rust formatting, runs strict Clippy,
   builds the project and runs all tests. Report skipped or failed checks.
   Never weaken checks to get a passing result.
 - Mutation-test changed logic with `cargo mutants --in-diff <diff-file>`.
-  Manually mutate meaningful cases the tool misses.
+  Add a focused test for each viable, non-equivalent surviving mutation
+  and rerun the mutation check. Manually mutate meaningful cases the
+  tool misses. Report equivalent, unviable and skipped mutations.
 
 ## Git
 

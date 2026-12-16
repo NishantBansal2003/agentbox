@@ -1,11 +1,9 @@
 //! Validate run settings and paths.
 
-use std::path::PathBuf;
-
-use clap::Args;
-
 use super::CommandError;
 use crate::config;
+use clap::Args;
+use std::path::PathBuf;
 
 /// Arguments for `agentbox check`.
 #[derive(Debug, Args)]

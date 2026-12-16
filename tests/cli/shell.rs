@@ -1,9 +1,8 @@
 //! Shell mounts, resource limits and persistent copies.
 
+use super::{VALID, check, failure, record_docker, run, setup};
 use std::fs;
 use std::process::Command;
-
-use super::{VALID, check, failure, record_docker, run, setup};
 
 #[test]
 fn shell_missing_docker() {
@@ -230,10 +229,11 @@ fn shell_local_image_and_references() {
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     let args = String::from_utf8(output.stdout).unwrap();
     assert!(args.ends_with("--entrypoint=/bin/sh\ntools:1\n"));
-    for name in ["api_v1", "api-2"] {
-        assert!(args.contains(&format!(
+    let expected = ["api-2", "api_v1"].map(|name| {
+        format!(
             "--mount\ntype=bind,src={}/my docs,dst=/refs/{name},readonly,bind-recursive=disabled\n",
             base.display()
-        )));
-    }
+        )
+    });
+    assert!(args.contains(&expected.concat()));
 }

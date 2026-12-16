@@ -1,10 +1,10 @@
 //! Build Docker commands for interactive shells and background runs.
 
+use crate::config::{Config, Limits};
+use crate::runner::SessionMode;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-use crate::config::{Config, Limits};
 
 /// A run input or Docker operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -63,7 +63,7 @@ fn container(dir: &Path, config: &Config, mode: Mode) -> Result<Command, Sandbox
             "--name",
             &name,
             "--label",
-            &format!("agentbox.job={name}"),
+            &format!("agentbox.run={name}"),
             &format!("--label=agentbox.agent={}", config.agent),
             &format!("--label=agentbox.title={title}"),
             "--tmpfs=/tmp:nosuid,nodev",
@@ -131,11 +131,7 @@ fn login_command(mut docker: Command, config: &Config) -> Command {
         &format!("--entrypoint={}", config.agent),
         &config.image,
     ]);
-    if config.agent == "claude" {
-        docker.args(["auth", "login"]);
-    } else {
-        docker.args(["login", "--device-auth"]);
-    }
+    docker.args(config.agent.login_args());
     docker
 }
 
@@ -155,16 +151,15 @@ pub fn run(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxEr
         }
         Mode::Persist | Mode::Start => {
             let name = volume_name(dir, &config.workspace)?;
-            if let Some(out) = &config.output {
-                let source = mount_source(out)?;
-                std::fs::create_dir_all(out).map_err(|source| SandboxError::Output {
-                    path: out.clone(),
-                    source,
-                })?;
-                docker.arg("--mount").arg(format!(
-                    "type=bind,src={source},dst=/workspace/out,bind-recursive=disabled"
-                ));
-            }
+            let out = &config.output;
+            let source = mount_source(out)?;
+            std::fs::create_dir_all(out).map_err(|source| SandboxError::Output {
+                path: out.clone(),
+                source,
+            })?;
+            docker.arg("--mount").arg(format!(
+                "type=bind,src={source},dst=/workspace/out,bind-recursive=disabled"
+            ));
             log::info!("workspace volume: {name}");
             docker.arg("--mount").arg(format!(
                 "type=volume,src={name},dst=/workspace,volume-nocopy"
@@ -173,13 +168,15 @@ pub fn run(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxEr
         }
     };
     if matches!(mode, Mode::Start) && config.recovery.is_some() {
+        // The host executable supplies the supervisor to images that only contain the agent CLI.
         let executable = std::env::current_exe().map_err(SandboxError::Executable)?;
         docker.arg("--mount").arg(mount(&executable, "/agentbox")?);
     }
-    for (name, path) in &config.references {
-        docker
-            .arg("--mount")
-            .arg(mount(path, &format!("/refs/{name}"))?);
+    for reference in &config.references {
+        docker.arg("--mount").arg(mount(
+            &reference.path,
+            &format!("/refs/{}", reference.name),
+        )?);
     }
     docker.args([
         "--workdir=/workspace",
@@ -205,34 +202,35 @@ pub fn run(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxEr
 
 /// Select the provider command and optionally supervise it.
 fn start_command(docker: &mut Command, config: &Config) {
+    // Keep prompt text out of shell syntax. Exit 75 means a clean but unfinished turn.
+    const RUN: &str = r#"mkdir -p "$HOME" "$AGENTBOX_OUT"
+if [ -f "$AGENTBOX_OUT/DONE" ]; then exit 0; fi
+"$@" < /PROMPT.md || exit 1
+if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
+
+    // The shell takes the first argument after its script as $0. The placeholder
+    // keeps all supervisor settings and provider arguments available in "$@".
     if let Some(policy) = &config.recovery {
+        let mode = if policy.resume_session {
+            SessionMode::Resume
+        } else {
+            SessionMode::Fresh
+        };
         docker.args([
             "-ec",
             &format!("{PREPARE}\nexec /agentbox __run \"$@\""),
             "agentbox",
             &policy.attempts.to_string(),
             &policy.timeout_seconds.to_string(),
-            if policy.resume_session {
-                "resume"
-            } else {
-                "fresh"
-            },
+            mode.as_str(),
             "/PROMPT.md",
         ]);
     } else {
         docker.args(["-ec", &format!("{PREPARE}\n{RUN}"), "agentbox"]);
     }
-    if config.agent == "claude" {
-        docker.args([
-            "claude",
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-        ]);
-    } else {
-        docker.args(["codex", "exec", "--json", "-"]);
-    }
+    docker
+        .arg(config.agent.name())
+        .args(config.agent.start_args());
 }
 
 /// Publish the project only when the entire copy succeeds.
@@ -242,12 +240,6 @@ const PREPARE: &str = r#"if [ ! -d project ]; then
     mv -T "$staging" project
 fi
 cd project"#;
-
-/// Keep prompt text out of shell syntax. Exit 75 means a clean but unfinished turn.
-const RUN: &str = r#"mkdir -p "$HOME" "$AGENTBOX_OUT"
-if [ -f "$AGENTBOX_OUT/DONE" ]; then exit 0; fi
-"$@" < /PROMPT.md || exit 1
-if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
 
 /// Resolve a Docker input or report the path that failed.
 fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
@@ -338,7 +330,7 @@ pub fn manage(dir: &Path, action: Action) -> Result<Option<Command>, SandboxErro
     let name = run_name(dir)?;
     let info = Command::new("docker")
         .args(["container", "inspect", "--format",
-            r#"{{.Id}} {{index .Config.Labels "agentbox.job"}} {{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.StartedAt}} {{.State.FinishedAt}}"#, &name])
+            r#"{{.Id}} {{index .Config.Labels "agentbox.run"}} {{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.StartedAt}} {{.State.FinishedAt}}"#, &name])
         .output()?;
     if !info.status.success() {
         return Err(SandboxError::Docker(
