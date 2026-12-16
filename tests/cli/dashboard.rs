@@ -24,6 +24,7 @@ case "$1" in
         echo 'three agentbox-gone agentbox-gone'
         echo 'four wrong wrong'
         echo 'five agentbox-mismatch different'
+        echo 'six agentbox-extra agentbox-extra unexpected'
         ;;
     container)
         case "$5" in
@@ -34,8 +35,9 @@ case "$1" in
         esac ;;
     logs)
         [ "$2" = one ] || exit 1
+        echo '{"type":"result","usage":{"input_tokens":12}}'
         echo 'garbled'
-        echo '{"type":"result","usage":{"input_tokens":42}}' ;;
+        printf '%s' '{"type":"result","usage":{"input_tokens":30}}' ;;
 esac
 "#,
     )

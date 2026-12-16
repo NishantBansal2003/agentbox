@@ -116,6 +116,20 @@ fn manage_unknown_container() {
 }
 
 #[test]
+fn manage_rejects_extra_metadata() {
+    let home = setup();
+    let docker = home.path().join("docker");
+    fs::write(
+        &docker,
+        "#!/bin/sh\nprintf 'run-id %s running 0 false begin end unexpected\\n' \"$5\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = run(&home, &["stop", "run"]);
+    assert_eq!(failure(&output), "unexpected Docker run metadata\n");
+}
+
+#[test]
 fn start_completion_marker() {
     // Run the container's shell script locally with a harmless stand-in for the CLI.
     let home = setup();

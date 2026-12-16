@@ -142,10 +142,13 @@ fn summary(id: &str) -> io::Result<Summary> {
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("missing log stream"))?;
-    for line in BufReader::new(stdout).split(b'\n') {
-        if let Ok(event) = serde_json::from_slice(&line?) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        if let Ok(event) = serde_json::from_slice(&line) {
             summary.event(&event);
         }
+        line.clear();
     }
     if !child.wait()?.success() {
         return Err(io::Error::other("logs unavailable"));
@@ -327,8 +330,9 @@ fn page(name: Option<&str>, once: bool) -> Result<String, DashboardError> {
     let mut html = header(once);
     let mut empty = true;
     for row in String::from_utf8_lossy(&list.stdout).lines() {
-        let fields: Vec<_> = row.split_whitespace().collect();
-        let [id, container, label] = fields.as_slice() else {
+        let mut fields = row.split_whitespace();
+        let [Some(id), Some(container), Some(label), None] = std::array::from_fn(|_| fields.next())
+        else {
             continue;
         };
         if container != label || !container.starts_with("agentbox-") {

@@ -338,18 +338,28 @@ pub fn manage(dir: &Path, action: Action) -> Result<Option<Command>, SandboxErro
         ));
     }
     let text = String::from_utf8_lossy(&info.stdout);
-    let fields: Vec<_> = text.split_whitespace().collect();
-    let [id, owner, state, code, oom, started, finished] = fields.as_slice() else {
+    let mut fields = text.split_whitespace();
+    let [
+        Some(id),
+        Some(owner),
+        Some(state),
+        Some(code),
+        Some(oom),
+        Some(started),
+        Some(finished),
+        None,
+    ] = std::array::from_fn(|_| fields.next())
+    else {
         return Err(SandboxError::Metadata);
     };
-    if *owner != name {
+    if owner != name {
         return Err(SandboxError::Metadata);
     }
-    let status = phase(state, code.parse().ok(), *oom == "true");
+    let status = phase(state, code.parse().ok(), oom == "true");
     let mut docker = Command::new("docker");
     match action {
         Action::Status => {
-            if *state == "exited" {
+            if state == "exited" {
                 println!("{status} (exit {code})  started {started}  finished {finished}");
             } else {
                 println!("{status}  started {started}");
@@ -357,7 +367,7 @@ pub fn manage(dir: &Path, action: Action) -> Result<Option<Command>, SandboxErro
             println!("container {id}");
             return Ok(None);
         }
-        Action::Resume if *state != "exited" || status == "done" => {
+        Action::Resume if state != "exited" || status == "done" => {
             return Err(SandboxError::Resume(status.into()));
         }
         Action::Resume => docker.arg("start"),
