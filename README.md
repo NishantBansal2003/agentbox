@@ -13,4 +13,4 @@ the original untouched.
 - **Review** — Inspect the original, try changes in a temporary copy,
   or open the agent's saved workspace.
 
-[Usage guide](USAGE.md) · [Contributing](AGENTS.md)
+[Usage guide](USAGE.md) · [Contributing](AGENTS.md) · [MIT License](LICENSE)

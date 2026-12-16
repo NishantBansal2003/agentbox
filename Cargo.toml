@@ -2,6 +2,7 @@
 name = "agentbox"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 blake3 = "1" # Stable Docker volume names for job and source paths.
