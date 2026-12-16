@@ -1,7 +1,6 @@
 //! Local read-only dashboard built from retained Docker events.
 
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::fmt::Write;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
@@ -240,6 +239,33 @@ th,span,p{color:#536778;font-size:14px}
     )
 }
 
+/// Skip containers that disappeared or have malformed metadata.
+/// Returns an error if Docker cannot be invoked.
+fn job_card(id: &str, container: &str) -> io::Result<Option<String>> {
+    let template = r#"{{json .State}}|{{index .Config.Labels "agentbox.agent"}}|{{index .Config.Labels "agentbox.title"}}"#;
+    let info = Command::new("docker")
+        .args(["container", "inspect", "--format", template, id])
+        .output()?;
+    if !info.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&info.stdout);
+    let Some((state, agent, title)) = parse_inspect(text.trim()) else {
+        return Ok(None);
+    };
+    let title = if title.is_empty() { container } else { title };
+    let status = sandbox::phase(
+        state["Status"].as_str().unwrap_or("unknown"),
+        state["ExitCode"].as_u64(),
+        state["OOMKilled"].as_bool().unwrap_or(false),
+    );
+    let data = summary(id).unwrap_or_else(|_| Summary {
+        activity: "logs unavailable".into(),
+        ..Summary::default()
+    });
+    Ok(Some(card(title, agent, status, &data)))
+}
+
 /// Gather only containers owned by Agentbox.
 ///
 /// # Errors
@@ -274,28 +300,10 @@ fn page(name: Option<&str>, once: bool) -> io::Result<String> {
         if container != label || !container.starts_with("agentbox-") {
             continue;
         }
-        let template = r#"{{json .State}}|{{index .Config.Labels "agentbox.agent"}}|{{index .Config.Labels "agentbox.title"}}"#;
-        let info = Command::new("docker")
-            .args(["container", "inspect", "--format", template, id])
-            .output()?;
-        if !info.status.success() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&info.stdout);
-        let Some((state, agent, title)) = parse_inspect(text.trim()) else {
+        let Some(article) = job_card(id, container)? else {
             continue;
         };
-        let title = if title.is_empty() { container } else { title };
-        let status = sandbox::phase(
-            state["Status"].as_str().unwrap_or("unknown"),
-            state["ExitCode"].as_u64(),
-            state["OOMKilled"].as_bool().unwrap_or(false),
-        );
-        let data = summary(id).unwrap_or_else(|_| Summary {
-            activity: "logs unavailable".into(),
-            ..Summary::default()
-        });
-        html.push_str(&card(title, agent, status, &data));
+        html.push_str(&article);
         empty = false;
     }
     if empty {
@@ -340,13 +348,16 @@ fn response(
 /// # Errors
 ///
 /// Returns an error if the job path or local listener is unavailable.
-pub fn serve(dir: Option<&Path>, once: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let name = dir.map(sandbox::job_name).transpose()?;
+pub fn serve(dir: Option<&Path>, once: bool) -> io::Result<()> {
+    let name = dir
+        .map(sandbox::job_name)
+        .transpose()
+        .map_err(io::Error::other)?;
     if once {
         println!("{}", page(name.as_deref(), once)?);
         return Ok(());
     }
-    let server = Server::http(ADDRESS)?;
+    let server = Server::http(ADDRESS).map_err(io::Error::other)?;
     eprintln!("Agentbox dashboard at http://{ADDRESS}/");
     for request in server.incoming_requests() {
         let response = response(request.method(), request.url(), request.headers(), || {

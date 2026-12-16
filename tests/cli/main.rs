@@ -75,3 +75,20 @@ fn usage_invalid_arguments() {
         );
     }
 }
+
+#[test]
+fn help_public_commands() {
+    // Help must work without a job or Docker and omit the internal supervisor.
+    let home = tempfile::tempdir().unwrap();
+    for (args, expected) in [
+        (&["--help"][..], "agentbox <COMMAND>"),
+        (&["logs", "-h"], "-f, --follow"),
+        (&["shell", "--help"], "--persist"),
+    ] {
+        let output = run(&home, args);
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains(expected), "{help}");
+        assert!(!help.contains("__run"));
+    }
+}

@@ -1,0 +1,52 @@
+//! Internal entry point for container recovery.
+
+use std::ffi::OsString;
+use std::process::ExitCode;
+
+use clap::Args;
+
+use super::failure;
+use crate::runner;
+
+/// Forward provider flags verbatim to the recovery supervisor.
+#[derive(Debug, Args)]
+pub struct SuperviseArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<OsString>,
+}
+
+impl SuperviseArgs {
+    /// Preserve the supervisor's job status on exit.
+    pub fn execute(&self) -> ExitCode {
+        runner::supervise(&self.args).unwrap_or_else(failure)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::Cli;
+
+    #[test]
+    fn parse_provider_flags() {
+        // The provider owns all flags after the internal command.
+        let args = [
+            "1",
+            "5",
+            "fresh",
+            "/PROMPT.md",
+            "codex",
+            "exec",
+            "--json",
+            "-",
+        ];
+        let input = ["agentbox", "__run"].into_iter().chain(args);
+        let Cli::Supervise(SuperviseArgs { args: actual }) = Cli::try_parse_from(input).unwrap()
+        else {
+            panic!("__run must select the supervisor");
+        };
+        assert_eq!(actual, args.map(OsString::from));
+    }
+}

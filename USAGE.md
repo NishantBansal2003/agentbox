@@ -9,8 +9,10 @@ them out.** Jobs are offline by default.
 [Images](#choose-an-image) · [Commands](#run-and-monitor) · [Retrieve edits](#inspect-and-retrieve-edits) · [Settings](#optional-settings)
 
 Use Linux, Rust with edition 2024 support and a local Docker daemon.
-Run commands from this repository. Create `my-job/` beside your
-`myproject/` directory and add two files.
+Run commands from this repository. Use `cargo run -- --help` to list
+commands or `cargo run -- shell --help` for command options.
+
+Create `my-job/` beside `myproject/` and add two files.
 
 **`my-job/job.toml`**
 

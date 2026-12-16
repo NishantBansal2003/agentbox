@@ -109,16 +109,9 @@ pub fn invoke(
         let status = status?;
         match result? {
             Some(special @ (Outcome::Login | Outcome::Limited(_))) => Ok(special),
-            Some(Outcome::Failed) => Ok(events::classify(
-                &String::from_utf8_lossy(&tail),
-                None,
-                now(),
-            )),
-            _ if !status.success() => Ok(events::classify(
-                &String::from_utf8_lossy(&tail),
-                None,
-                now(),
-            )),
+            outcome if outcome == Some(Outcome::Failed) || !status.success() => Ok(
+                events::classify(&String::from_utf8_lossy(&tail), None, now()),
+            ),
             _ => Ok(Outcome::Success),
         }
     })

@@ -11,7 +11,6 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::json;
-use thiserror::Error;
 use uuid::Uuid;
 
 use self::checkpoint::Checkpoint;
@@ -22,8 +21,8 @@ mod events;
 mod process;
 
 /// An invalid container invocation or a supervisor failure.
-#[derive(Debug, Error)]
-pub enum Error {
+#[derive(Debug, thiserror::Error)]
+pub enum RunnerError {
     #[error("invalid recovery arguments")]
     Arguments,
     #[error("recovery failed: {0}")]
@@ -178,21 +177,21 @@ impl Runner {
 /// # Errors
 ///
 /// Returns an error for invalid arguments, missing paths or supervisor failures.
-pub fn supervise(args: &[OsString]) -> Result<ExitCode, Error> {
+pub fn supervise(args: &[OsString]) -> Result<ExitCode, RunnerError> {
     let args = args
         .iter()
-        .map(|arg| arg.to_str().ok_or(Error::Arguments))
+        .map(|arg| arg.to_str().ok_or(RunnerError::Arguments))
         .collect::<Result<Vec<_>, _>>()?;
     let [attempts, timeout, mode, prompt, agent, flags @ ..] = args.as_slice() else {
-        return Err(Error::Arguments);
+        return Err(RunnerError::Arguments);
     };
     if !matches!(*agent, "claude" | "codex") || !matches!(*mode, "resume" | "fresh") {
-        return Err(Error::Arguments);
+        return Err(RunnerError::Arguments);
     }
-    let attempts = attempts.parse().map_err(|_| Error::Arguments)?;
-    let seconds: NonZeroU32 = timeout.parse().map_err(|_| Error::Arguments)?;
-    let out = env::var_os("AGENTBOX_OUT").ok_or(Error::Arguments)?;
-    fs::create_dir_all(env::var_os("HOME").ok_or(Error::Arguments)?)?;
+    let attempts = attempts.parse().map_err(|_| RunnerError::Arguments)?;
+    let seconds: NonZeroU32 = timeout.parse().map_err(|_| RunnerError::Arguments)?;
+    let out = env::var_os("AGENTBOX_OUT").ok_or(RunnerError::Arguments)?;
+    fs::create_dir_all(env::var_os("HOME").ok_or(RunnerError::Arguments)?)?;
     let runner = Runner {
         agent: (*agent).into(),
         args: flags.iter().map(|s| String::from(*s)).collect(),

@@ -61,3 +61,15 @@ esac
     fs::write(docker, "#!/bin/sh\nexit 1\n").unwrap();
     assert!(failure(&run(&home, &["dash", "--once"])).contains("cannot list Docker jobs"));
 }
+
+#[test]
+fn dash_missing_job() {
+    // Resolve a job filter before invoking Docker, preserving the failed path.
+    let home = job();
+    let output = run(&home, &["dash", "--once", "missing"]);
+    let error = fs::canonicalize(home.path().join("missing")).unwrap_err();
+    assert_eq!(
+        failure(&output),
+        format!("error: cannot resolve missing: {error}\n")
+    );
+}

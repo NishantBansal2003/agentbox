@@ -8,7 +8,6 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use thiserror::Error;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,12 +57,16 @@ struct Workspace {
     references: BTreeMap<String, PathBuf>,
 }
 
-#[derive(Debug, Error)]
-pub enum Error {
-    #[error("cannot read {0}: {1}")]
-    Read(PathBuf, #[source] io::Error),
-    #[error("invalid {0}: {1}")]
-    Parse(PathBuf, #[source] toml::de::Error),
+/// Job manifest and workspace validation errors.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    Read { path: PathBuf, source: io::Error },
+    #[error("invalid {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
     #[error("expected agent to be 'claude' or 'codex', got {0:?}")]
     Agent(String),
     #[error("image must be a nonempty Docker image name without whitespace or a leading dash")]
@@ -110,16 +113,22 @@ pub struct CheckedJob {
 ///
 /// Returns an error for an unreadable or invalid manifest, an unresolved
 /// workspace directory or a missing prompt file.
-pub fn check(dir: &Path) -> Result<CheckedJob, Error> {
+pub fn check(dir: &Path) -> Result<CheckedJob, ConfigError> {
     let manifest = dir.join("job.toml");
-    let text = fs::read_to_string(&manifest).map_err(|e| Error::Read(manifest.clone(), e))?;
-    let job: Job = toml::from_str(&text).map_err(|e| Error::Parse(manifest, e))?;
+    let text = fs::read_to_string(&manifest).map_err(|source| ConfigError::Read {
+        path: manifest.clone(),
+        source,
+    })?;
+    let job: Job = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        path: manifest,
+        source,
+    })?;
     if !matches!(job.agent.as_str(), "claude" | "codex") {
-        return Err(Error::Agent(job.agent));
+        return Err(ConfigError::Agent(job.agent));
     }
 
     if job.limits.swap_gib.is_some() && job.limits.memory_gib.is_none() {
-        return Err(Error::SwapWithoutMemory);
+        return Err(ConfigError::SwapWithoutMemory);
     }
 
     let image = job.image.unwrap_or_else(|| "alpine:3.23".into());
@@ -128,38 +137,24 @@ pub fn check(dir: &Path) -> Result<CheckedJob, Error> {
         || image.contains(char::is_whitespace)
         || image.contains(char::is_control)
     {
-        return Err(Error::Image);
+        return Err(ConfigError::Image);
     }
 
     let mut references = job.workspace.references;
-    for (name, path) in &mut references {
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
-            return Err(Error::Name(name.clone()));
-        }
-        if !path.as_os_str().is_empty() {
-            *path = resolve(dir, path)?;
-        }
-        if !path.is_dir() {
-            return Err(Error::Reference(name.clone(), path.clone()));
-        }
-    }
+    resolve_references(dir, &mut references)?;
 
     let path = job.workspace.path;
     if path.as_os_str().is_empty() {
-        return Err(Error::EmptyPath);
+        return Err(ConfigError::EmptyPath);
     }
     let workspace = resolve(dir, &path)?;
     if !workspace.is_dir() {
-        return Err(Error::Workspace(workspace));
+        return Err(ConfigError::Workspace(workspace));
     }
 
     let prompt = dir.join("PROMPT.md");
     if !prompt.is_file() {
-        return Err(Error::Prompt(prompt));
+        return Err(ConfigError::Prompt(prompt));
     }
     Ok(CheckedJob {
         agent: job.agent,
@@ -173,14 +168,37 @@ pub fn check(dir: &Path) -> Result<CheckedJob, Error> {
     })
 }
 
+/// Resolve reference directories and reject invalid mount names or paths.
+fn resolve_references(
+    dir: &Path,
+    references: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), ConfigError> {
+    for (name, path) in references {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(ConfigError::Name(name.clone()));
+        }
+        if !path.as_os_str().is_empty() {
+            *path = resolve(dir, path)?;
+        }
+        if !path.is_dir() {
+            return Err(ConfigError::Reference(name.clone(), path.clone()));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve a manifest path against the job directory.
 ///
 /// # Errors
 ///
 /// Returns an error if the home directory cannot be found for a tilde path.
-fn resolve(dir: &Path, path: &Path) -> Result<PathBuf, Error> {
+fn resolve(dir: &Path, path: &Path) -> Result<PathBuf, ConfigError> {
     match path.strip_prefix("~") {
-        Ok(rest) => Ok(env::home_dir().ok_or(Error::NoHome)?.join(rest)),
+        Ok(rest) => Ok(env::home_dir().ok_or(ConfigError::NoHome)?.join(rest)),
         Err(_) => Ok(dir.join(path)),
     }
 }

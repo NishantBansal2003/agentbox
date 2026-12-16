@@ -17,6 +17,8 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Keep module-local items private. Use plain `pub` for items shared
   across modules. Avoid restricted visibility such as `pub(super)`
   and `pub(crate)`.
+- Use named error enums for runtime failures. Avoid boxed trait objects.
+  Keep command arguments and handlers together under `src/commands/`.
 - Deny warnings and Clippy pedantic lints. Scope any justified lint
   exception to the item that requires it and explain why.
 - Group imports by standard library, external crates and local modules.
@@ -46,10 +48,10 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Inline unit tests in a final `#[cfg(test)] mod tests` when the combined
   file stays around 500 lines or fewer. Name them
   `<function>_<situation>` and describe the scenario in a short comment.
-- For Rust changes, run `taplo format --check`, `cargo fmt --all --check`,
-  `cargo clippy --all-targets --all-features -- -D warnings`, `cargo build`
-  and `cargo test`. Report skipped or failed checks. Never weaken checks
-  to get a passing result.
+- Run `./check.sh` for the same checks as CI. It requires Taplo, rustfmt
+  and Clippy. It checks TOML and Rust formatting, runs strict Clippy,
+  builds the project and runs all tests. Report skipped or failed checks.
+  Never weaken checks to get a passing result.
 - Mutation-test changed logic with `cargo mutants --in-diff <diff-file>`.
   Manually mutate meaningful cases the tool misses.
 

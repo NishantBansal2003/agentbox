@@ -4,17 +4,15 @@ use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use thiserror::Error;
-
-use crate::config::CheckedJob;
+use crate::config::{CheckedJob, Limits};
 
 /// A job input or Docker operation failed.
-#[derive(Debug, Error)]
-pub enum Error {
+#[derive(Debug, thiserror::Error)]
+pub enum SandboxError {
     #[error("cannot locate agentbox executable: {0}")]
     Executable(#[source] io::Error),
-    #[error("cannot resolve {0}: {1}")]
-    Resolve(PathBuf, #[source] io::Error),
+    #[error("cannot resolve {path}: {source}")]
+    Resolve { path: PathBuf, source: io::Error },
     #[error("Docker mount requires a UTF-8 path without commas, quotes or line breaks: {0:?}")]
     Mount(PathBuf),
     #[error("cannot inspect job: {0}")]
@@ -49,10 +47,12 @@ pub enum Mode {
 /// # Errors
 ///
 /// Returns an error if either input cannot be resolved or encoded.
-fn container(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, Error> {
+fn container(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, SandboxError> {
     let mut docker = Command::new("docker");
     if let Mode::Start = mode {
-        let name = job_name(dir)?;
+        let path = canonical_path(dir)?;
+        let name = container_name(&path);
+        let title = path.file_name().unwrap_or_default().to_string_lossy();
         docker.args([
             "run",
             "--detach",
@@ -63,13 +63,7 @@ fn container(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, Error>
             "--label",
             &format!("agentbox.job={name}"),
             &format!("--label=agentbox.agent={}", job.agent),
-            &format!(
-                "--label=agentbox.title={}",
-                dir.canonicalize()?
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            ),
+            &format!("--label=agentbox.title={title}"),
             "--tmpfs=/tmp:nosuid,nodev",
             "--env=AGENTBOX_OUT=/workspace/out",
         ]);
@@ -79,20 +73,7 @@ fn container(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, Error>
             docker.arg("--tty");
         }
     }
-    if let Some(memory) = job.limits.memory_gib {
-        // Docker counts RAM and swap together for --memory-swap.
-        let total = u32::from(memory.get()) + u32::from(job.limits.swap_gib.unwrap_or(0));
-        docker
-            .arg(format!("--memory={memory}g"))
-            .arg(format!("--memory-swap={total}g"));
-    }
-    if let Some(cpus) = job.limits.cpus {
-        docker.arg(format!("--cpus={cpus}"));
-    }
-    if let Some(pids) = job.limits.pids {
-        docker.arg(format!("--pids-limit={pids}"));
-    }
-
+    apply_limits(&mut docker, &job.limits);
     match mode {
         Mode::Login | Mode::Start if job.hosted => {
             let volume = volume_name(dir, &job.workspace)?;
@@ -106,7 +87,7 @@ fn container(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, Error>
                 ),
             ]);
         }
-        Mode::Login => return Err(Error::Offline),
+        Mode::Login => return Err(SandboxError::Offline),
         Mode::Start => {
             docker.args(["--env=HOME=/workspace/home", "--network=none"]);
         }
@@ -122,29 +103,49 @@ fn container(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, Error>
     Ok(docker)
 }
 
+/// Translate the configured resource limits into Docker flags.
+fn apply_limits(docker: &mut Command, limits: &Limits) {
+    if let Some(memory) = limits.memory_gib {
+        // Docker counts RAM and swap together for --memory-swap.
+        let total = u32::from(memory.get()) + u32::from(limits.swap_gib.unwrap_or(0));
+        docker
+            .arg(format!("--memory={memory}g"))
+            .arg(format!("--memory-swap={total}g"));
+    }
+    if let Some(cpus) = limits.cpus {
+        docker.arg(format!("--cpus={cpus}"));
+    }
+    if let Some(pids) = limits.pids {
+        docker.arg(format!("--pids-limit={pids}"));
+    }
+}
+
+/// Login runs without mounting job files or retaining provider output.
+fn login_command(mut docker: Command, job: &CheckedJob) -> Command {
+    docker.args([
+        "--tmpfs=/tmp:nosuid,nodev",
+        "--log-driver=none",
+        "--workdir=/tmp",
+        &format!("--entrypoint={}", job.agent),
+        &job.image,
+    ]);
+    if job.agent == "claude" {
+        docker.args(["auth", "login"]);
+    } else {
+        docker.args(["login", "--device-auth"]);
+    }
+    docker
+}
+
 /// Mount the inputs needed by this command and select its entry point.
 ///
 /// # Errors
 ///
 /// Returns an error if Docker cannot represent a job path or login is offline.
-pub fn run(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, Error> {
+pub fn run(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, SandboxError> {
     let mut docker = container(dir, job, mode)?;
     let project = match mode {
-        Mode::Login => {
-            docker.args([
-                "--tmpfs=/tmp:nosuid,nodev",
-                "--log-driver=none",
-                "--workdir=/tmp",
-                &format!("--entrypoint={}", job.agent),
-                &job.image,
-            ]);
-            if job.agent == "claude" {
-                docker.args(["auth", "login"]);
-            } else {
-                docker.args(["login", "--device-auth"]);
-            }
-            return Ok(docker);
-        }
+        Mode::Login => return Ok(login_command(docker, job)),
         Mode::ReadOnly => "/workspace",
         Mode::Copy => {
             docker.arg("--tmpfs=/workspace:exec,nosuid,nodev");
@@ -160,7 +161,7 @@ pub fn run(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, Error> {
         }
     };
     if matches!(mode, Mode::Start) && job.recovery.is_some() {
-        let executable = std::env::current_exe().map_err(Error::Executable)?;
+        let executable = std::env::current_exe().map_err(SandboxError::Executable)?;
         docker.arg("--mount").arg(mount(&executable, "/agentbox")?);
     }
     for (name, path) in &job.references {
@@ -236,19 +237,29 @@ if [ -f "$AGENTBOX_OUT/DONE" ]; then exit 0; fi
 "$@" < /PROMPT.md || exit 1
 if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
 
+/// Resolve a Docker input or report the path that failed.
+fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
+    path.canonicalize().map_err(|source| SandboxError::Resolve {
+        path: path.into(),
+        source,
+    })
+}
+
 /// Identify the job independently of edits to its manifest.
 ///
 /// # Errors
 ///
 /// Returns an error if the job directory cannot be resolved.
-pub fn job_name(dir: &Path) -> Result<String, Error> {
-    let path = dir
-        .canonicalize()
-        .map_err(|e| Error::Resolve(dir.into(), e))?;
-    Ok(format!(
+pub fn job_name(dir: &Path) -> Result<String, SandboxError> {
+    Ok(container_name(&canonical_path(dir)?))
+}
+
+/// Derive the container name from the canonical job directory.
+fn container_name(path: &Path) -> String {
+    format!(
         "agentbox-{}",
         blake3::hash(path.as_os_str().as_encoded_bytes())
-    ))
+    )
 }
 
 /// Derive a stable volume name from the canonical job and source paths.
@@ -256,12 +267,10 @@ pub fn job_name(dir: &Path) -> Result<String, Error> {
 /// # Errors
 ///
 /// Returns an error if either path cannot be resolved.
-fn volume_name(job: &Path, source: &Path) -> Result<String, Error> {
+fn volume_name(job: &Path, source: &Path) -> Result<String, SandboxError> {
     let mut hash = blake3::Hasher::new();
     for path in [job, source] {
-        let absolute = path
-            .canonicalize()
-            .map_err(|e| Error::Resolve(path.into(), e))?;
+        let absolute = canonical_path(path)?;
         hash.update(absolute.as_os_str().as_encoded_bytes())
             .update(&[0]);
     }
@@ -273,16 +282,14 @@ fn volume_name(job: &Path, source: &Path) -> Result<String, Error> {
 /// # Errors
 ///
 /// Returns an error for inaccessible paths or unsupported CSV characters.
-fn mount(path: &Path, target: &str) -> Result<String, Error> {
-    let source = path
-        .canonicalize()
-        .map_err(|e| Error::Resolve(path.into(), e))?;
+fn mount(path: &Path, target: &str) -> Result<String, SandboxError> {
+    let source = canonical_path(path)?;
     // Docker parses --mount as CSV even when no shell is involved.
     let Some(value) = source
         .to_str()
         .filter(|s| !s.contains([',', '"', '\n', '\r']))
     else {
-        return Err(Error::Mount(source));
+        return Err(SandboxError::Mount(source));
     };
     Ok(format!(
         "type=bind,src={value},dst={target},readonly,bind-recursive=disabled"
@@ -310,24 +317,24 @@ pub enum Action {
 ///
 /// Returns an error if Docker cannot find the job, the ownership label
 /// does not match, or the current state does not permit resuming.
-pub fn manage(dir: &Path, action: Action) -> Result<Option<Command>, Error> {
+pub fn manage(dir: &Path, action: Action) -> Result<Option<Command>, SandboxError> {
     let name = job_name(dir)?;
     let info = Command::new("docker")
         .args(["container", "inspect", "--format",
             r#"{{.Id}} {{index .Config.Labels "agentbox.job"}} {{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.StartedAt}} {{.State.FinishedAt}}"#, &name])
         .output()?;
     if !info.status.success() {
-        return Err(Error::Docker(
+        return Err(SandboxError::Docker(
             String::from_utf8_lossy(&info.stderr).trim().into(),
         ));
     }
     let text = String::from_utf8_lossy(&info.stdout);
     let fields: Vec<_> = text.split_whitespace().collect();
     let [id, owner, state, code, oom, started, finished] = fields.as_slice() else {
-        return Err(Error::Metadata);
+        return Err(SandboxError::Metadata);
     };
     if *owner != name {
-        return Err(Error::Metadata);
+        return Err(SandboxError::Metadata);
     }
     let status = phase(state, code.parse().ok(), *oom == "true");
     let mut docker = Command::new("docker");
@@ -342,7 +349,7 @@ pub fn manage(dir: &Path, action: Action) -> Result<Option<Command>, Error> {
             return Ok(None);
         }
         Action::Resume if *state != "exited" || status == "done" => {
-            return Err(Error::Resume(status.into()));
+            return Err(SandboxError::Resume(status.into()));
         }
         Action::Resume => docker.arg("start"),
         Action::Stop => docker.arg("stop"),
@@ -354,6 +361,7 @@ pub fn manage(dir: &Path, action: Action) -> Result<Option<Command>, Error> {
 }
 
 /// Report the same job phase in the CLI and the dashboard.
+#[must_use]
 pub fn phase(state: &str, code: Option<u64>, oom: bool) -> &str {
     match (state, code) {
         ("exited", _) if oom => "out-of-memory",

@@ -1,94 +1,61 @@
 //! Command-line entry point for agentbox jobs.
 
-use std::env;
-use std::fmt::Display;
-use std::os::unix::process::CommandExt;
-use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
+use clap::Parser;
+
+use crate::commands::{DashArgs, JobArgs, LogsArgs, ShellArgs, SuperviseArgs};
 use crate::sandbox::{Action, Mode};
 
+mod commands;
 mod config;
 mod dashboard;
 mod runner;
 mod sandbox;
 
+/// Run coding agents in local Docker containers.
+#[derive(Debug, Parser)]
+#[command(disable_help_subcommand = true)]
+enum Cli {
+    /// Validate job settings and paths.
+    Check(JobArgs),
+    /// Sign in to the provider for a hosted job.
+    Login(JobArgs),
+    /// Start a background job.
+    Start(JobArgs),
+    /// Stop a running job.
+    Stop(JobArgs),
+    /// Resume an unfinished job.
+    Resume(JobArgs),
+    /// Show job state and container ID.
+    Status(JobArgs),
+    /// Print retained job logs.
+    Logs(LogsArgs),
+    /// Inspect the project in an offline shell.
+    Shell(ShellArgs),
+    /// Show the local dashboard for one job or all jobs.
+    Dash(DashArgs),
+    #[command(name = "__run", hide = true, disable_help_flag = true)]
+    Supervise(SuperviseArgs),
+}
+
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    if let [cmd, rest @ ..] = args.as_slice()
-        && cmd == "__run"
-    {
-        return runner::supervise(rest).unwrap_or_else(failure);
-    }
-    if let [cmd, rest @ ..] = args.as_slice()
-        && cmd == "dash"
-    {
-        let Some((once, dir)) = dashboard_args(rest) else {
-            return usage();
-        };
-        return match dashboard::serve(dir, once) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => failure(error),
-        };
-    }
-    let [command, options @ .., job] = args.as_slice() else {
-        return usage();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) if error.use_stderr() => return usage(),
+        Err(help) => help.exit(),
     };
-    if job.as_encoded_bytes().starts_with(b"--") {
-        return usage();
-    }
-    let dir = Path::new(job);
-    let manage = |action| execute(sandbox::manage(dir, action));
-    let mode = match (command.to_str(), options) {
-        (Some("stop"), []) => return manage(Action::Stop),
-        (Some("resume"), []) => return manage(Action::Resume),
-        (Some("status"), []) => return manage(Action::Status),
-        (Some("logs"), []) => return manage(Action::Logs),
-        (Some("logs"), [flag]) if flag == "-f" || flag == "--follow" => {
-            return manage(Action::Follow);
-        }
-        (Some("check"), []) => None,
-        (Some("login"), []) => Some(Mode::Login),
-        (Some("start"), []) => Some(Mode::Start),
-        (Some("shell"), []) => Some(Mode::ReadOnly),
-        (Some("shell"), [flag]) if flag == "--copy" => Some(Mode::Copy),
-        (Some("shell"), [flag]) if flag == "--persist" => Some(Mode::Persist),
-        _ => return usage(),
-    };
-    let job = match config::check(dir) {
-        Ok(job) => job,
-        Err(error) => return failure(error),
-    };
-    let Some(mode) = mode else {
-        println!("job configuration is valid");
-        return ExitCode::SUCCESS;
-    };
-    execute(sandbox::run(dir, &job, mode).map(Some))
-}
-
-fn execute(result: Result<Option<Command>, sandbox::Error>) -> ExitCode {
-    match result {
-        Ok(None) => ExitCode::SUCCESS,
-        // Replace this process so Docker receives terminal signals directly.
-        Ok(Some(mut docker)) => failure(format_args!("cannot start docker: {}", docker.exec())),
-        Err(error) => failure(error),
-    }
-}
-
-fn failure(error: impl Display) -> ExitCode {
-    eprintln!("error: {error}");
-    ExitCode::FAILURE
-}
-
-fn dashboard_args(args: &[std::ffi::OsString]) -> Option<(bool, Option<&Path>)> {
-    let (once, rest) = match args {
-        [flag, rest @ ..] if flag == "--once" => (true, rest),
-        _ => (false, args),
-    };
-    match rest {
-        [] => Some((once, None)),
-        [job] if !job.as_encoded_bytes().starts_with(b"--") => Some((once, Some(Path::new(job)))),
-        _ => None,
+    match cli {
+        Cli::Check(job) => job.check(),
+        Cli::Login(job) => job.run(Mode::Login),
+        Cli::Start(job) => job.run(Mode::Start),
+        Cli::Stop(job) => job.manage(Action::Stop),
+        Cli::Resume(job) => job.manage(Action::Resume),
+        Cli::Status(job) => job.manage(Action::Status),
+        Cli::Logs(args) => args.execute(),
+        Cli::Shell(args) => args.execute(),
+        Cli::Dash(args) => args.execute(),
+        Cli::Supervise(args) => args.execute(),
     }
 }
 
@@ -97,19 +64,4 @@ fn usage() -> ExitCode {
         "usage: agentbox <check|login|start|stop|resume|status> <job-directory>\n       agentbox dash [--once] [job-directory]\n       agentbox logs [-f|--follow] <job-directory>\n       agentbox shell [--copy|--persist] <job-directory>"
     );
     ExitCode::from(2)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dashboard_args_live_views() {
-        // Both live views must work without starting a server during argument parsing.
-        assert_eq!(dashboard_args(&[]), Some((false, None)));
-        assert_eq!(
-            dashboard_args(&["job".into()]),
-            Some((false, Some(Path::new("job"))))
-        );
-    }
 }

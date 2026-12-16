@@ -5,6 +5,12 @@ edition = "2024"
 
 [dependencies]
 blake3 = "1" # Stable Docker volume names for job and source paths.
+clap = { version = "4", default-features = false, features = [
+  "derive",
+  "help",
+  "std",
+  "usage",
+] }
 regex = "1"
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
