@@ -9,7 +9,6 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
-mod __run;
 mod check;
 mod dash;
 mod health;
@@ -18,7 +17,7 @@ mod logs;
 mod resume;
 mod start;
 mod stop;
-pub use __run::SuperviseArgs;
+mod supervise;
 pub use check::CheckArgs;
 pub use dash::DashArgs;
 pub use health::HealthArgs;
@@ -27,6 +26,7 @@ pub use logs::LogsArgs;
 pub use resume::ResumeArgs;
 pub use start::StartArgs;
 pub use stop::StopArgs;
+pub use supervise::SuperviseArgs;
 
 /// Runtime failures reported by the CLI.
 #[derive(Debug, thiserror::Error)]

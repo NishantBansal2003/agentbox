@@ -121,6 +121,10 @@ fn help_public_commands() {
         (&["help"], "agentbox <COMMAND>"),
         (&["check", "--help"], "<RUN_DIR>"),
         (&["dash", "--help"], "[RUN_DIR]"),
+        (
+            &["dash", "--help"],
+            "Omit it to show all existing Agentbox sandboxes",
+        ),
         (&["health", "--help"], "--json"),
         (
             &["--help"],
@@ -132,7 +136,7 @@ fn help_public_commands() {
         assert!(output.status.success(), "{output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
         assert!(help.contains(expected), "{help}");
-        assert!(!help.contains("__run"));
+        assert!(!help.contains("__supervise"));
     }
 }
 

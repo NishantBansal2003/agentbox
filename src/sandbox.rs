@@ -1,7 +1,7 @@
 //! Build Docker commands for provider login and background tasks.
 
 use crate::config::{Config, Limits, WorkspaceMode};
-use crate::runner::SessionMode;
+use crate::runner::{SUPERVISE_COMMAND, SessionMode};
 use serde::{Deserialize, Serialize};
 use std::io::{self, IsTerminal, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -228,7 +228,7 @@ if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
         };
         docker.args([
             "-ec",
-            &format!("{prepare}exec /agentbox __run \"$@\""),
+            &format!("{prepare}exec /agentbox {SUPERVISE_COMMAND} \"$@\""),
             "agentbox",
             &policy.attempts.to_string(),
             &policy.timeout_seconds.to_string(),

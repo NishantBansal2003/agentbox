@@ -42,9 +42,9 @@ enum Commands {
     Health(HealthArgs),
     /// Show captured output from the Agentbox sandbox.
     Logs(LogsArgs),
-    /// Show the local dashboard for one run or all runs.
+    /// Show the dashboard for a task directory or all existing Agentbox sandboxes.
     Dash(DashArgs),
-    #[command(name = "__run", hide = true, disable_help_flag = true)]
+    #[command(name = runner::SUPERVISE_COMMAND, hide = true, disable_help_flag = true)]
     Supervise(SuperviseArgs),
 }
 

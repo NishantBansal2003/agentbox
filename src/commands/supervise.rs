@@ -42,11 +42,11 @@ mod tests {
             "--help",
             "-",
         ];
-        let input = ["agentbox", "__run"].into_iter().chain(args);
+        let input = ["agentbox", "__supervise"].into_iter().chain(args);
         let Commands::Supervise(SuperviseArgs { args: actual }) =
             Cli::try_parse_from(input).unwrap().command
         else {
-            panic!("__run must select the supervisor");
+            panic!("__supervise must select the supervisor");
         };
         assert_eq!(actual, args.map(OsString::from));
     }

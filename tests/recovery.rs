@@ -31,7 +31,7 @@ fn supervise_recovers_session_from_checkpoint() {
             .env("PATH", dir)
             .env("AGENTBOX_OUT", dir.join("out"))
             .args([
-                "__run",
+                "__supervise",
                 "1",
                 "5",
                 "resume",
@@ -91,7 +91,7 @@ fn supervise_invalid_arguments() {
             .current_dir(root.path())
             .env("AGENTBOX_OUT", root.path().join("out"))
             .env("HOME", root.path().join("home"))
-            .arg("__run")
+            .arg("__supervise")
             .args(args)
             .output()
             .unwrap();
@@ -118,7 +118,16 @@ fn supervise_incomplete_run() {
         .env("HOME", dir)
         .env("PATH", dir)
         .env("AGENTBOX_OUT", dir.join("out"))
-        .args(["__run", "1", "5", "fresh", "prompt", "claude", "-c", ":"])
+        .args([
+            "__supervise",
+            "1",
+            "5",
+            "fresh",
+            "prompt",
+            "claude",
+            "-c",
+            ":",
+        ])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(75), "{output:?}");
@@ -137,7 +146,7 @@ fn supervise_reports_turn_timeout() {
         .env("PATH", dir)
         .env("AGENTBOX_OUT", dir.join("out"))
         .args([
-            "__run",
+            "__supervise",
             "1",
             "1",
             "fresh",

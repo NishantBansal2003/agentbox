@@ -8,7 +8,7 @@ use std::path::PathBuf;
 /// Live and snapshot run dashboards.
 #[derive(Debug, Args)]
 pub struct DashArgs {
-    /// Directory of the run to display.
+    /// Task directory to display. Omit it to show all existing Agentbox sandboxes.
     run_dir: Option<PathBuf>,
     /// Print an HTML snapshot and exit.
     #[arg(long)]

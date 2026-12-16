@@ -200,7 +200,7 @@ fn start_recovery() {
         let output = run(&home, &["start", "run"]);
         let args = String::from_utf8(output.stdout).unwrap();
         assert!(args.contains(",dst=/agentbox,readonly,bind-recursive=disabled"));
-        assert!(args.contains("exec /agentbox __run \"$@\""));
+        assert!(args.contains("exec /agentbox __supervise \"$@\""));
         assert!(args.contains(&format!("\n1\n5\n{mode}\n/PROMPT.md\nclaude\n")));
     }
 }

@@ -19,6 +19,9 @@ mod events;
 mod process;
 pub use events::{Outcome, decision};
 
+/// Internal command invoked by the sandbox when recovery is configured.
+pub const SUPERVISE_COMMAND: &str = "__supervise";
+
 /// An invalid container invocation or a supervisor failure.
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {

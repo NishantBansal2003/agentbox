@@ -129,8 +129,9 @@ original settings and saved files. To renew a login, use `stop`, then
 Run `cargo run -- dash` and open <http://127.0.0.1:8765/> for sandbox
 state, container IDs, start and finish times, exit codes, activity,
 retry times, and token usage. The page refreshes every 15 seconds.
-Counts cover completed turns in retained logs. Append a run directory
-to filter, or save a snapshot with
+Counts cover completed turns in retained logs. By default, `dash` shows
+all Agentbox sandboxes that still exist in Docker, including stopped
+ones. Pass a task directory to show only its sandbox, or save a snapshot with
 `cargo run -- dash --once ./my-run > my-run/dashboard.html`.
 
 ### Diagnose a sandbox
@@ -215,9 +216,11 @@ resume_session = true
   the agent runs once. Conversations start fresh unless `resume_session`
   is enabled and a session ID is available.
 
-Recovery uses a read-only mount of the Agentbox executable. Keep it at
-the same path for resumes. Use an image compatible with its architecture
-and runtime libraries, or build Agentbox for a static Linux musl target.
+Recovery uses a read-only mount of the Agentbox executable. A resume
+uses the command stored in the existing container, so keep a compatible
+Agentbox executable at the same path. Use an image compatible with its
+architecture and runtime libraries, or build Agentbox for a static
+Linux musl target.
 
 Recovery retries failures after one minute, doubling up to 30 minutes.
 Incomplete turns wait 10 seconds, rising to 30 minutes after three
