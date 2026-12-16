@@ -1,11 +1,10 @@
 //! Validate run settings and paths.
 
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 use clap::Args;
 
-use super::failure;
+use super::CommandError;
 use crate::config;
 
 /// Arguments for `agentbox check`.
@@ -17,11 +16,13 @@ pub struct CheckArgs {
 
 impl CheckArgs {
     /// Validate run settings and paths.
-    pub fn execute(&self) -> ExitCode {
-        if let Err(error) = config::check(&self.run_dir) {
-            return failure(error);
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the run settings or paths are invalid.
+    pub fn execute(&self) -> Result<(), CommandError> {
+        config::check(&self.run_dir)?;
         println!("run configuration is valid");
-        ExitCode::SUCCESS
+        Ok(())
     }
 }

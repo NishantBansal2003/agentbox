@@ -1,11 +1,10 @@
 //! Live and snapshot run dashboards.
 
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 use clap::Args;
 
-use super::failure;
+use super::CommandError;
 use crate::dashboard;
 
 /// Live and snapshot run dashboards.
@@ -20,9 +19,12 @@ pub struct DashArgs {
 
 impl DashArgs {
     /// Serve the dashboard or print a single snapshot.
-    pub fn execute(&self) -> ExitCode {
-        dashboard::serve(self.run_dir.as_deref(), self.once)
-            .map_or_else(failure, |()| ExitCode::SUCCESS)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dashboard cannot be served or printed.
+    pub fn execute(&self) -> Result<(), CommandError> {
+        dashboard::serve(self.run_dir.as_deref(), self.once).map_err(CommandError::Dashboard)
     }
 }
 

@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use crate::commands::{
-    CheckArgs, DashArgs, LoginArgs, LogsArgs, ResumeArgs, ShellArgs, StartArgs, StatusArgs,
-    StopArgs, SuperviseArgs,
+    CheckArgs, CommandError, DashArgs, LoginArgs, LogsArgs, ResumeArgs, ShellArgs, StartArgs,
+    StatusArgs, StopArgs, SuperviseArgs,
 };
 
 mod commands;
@@ -50,20 +50,37 @@ enum Commands {
     Supervise(SuperviseArgs),
 }
 
+impl Commands {
+    /// Dispatch the command and preserve the supervisor's run status.
+    ///
+    /// # Errors
+    ///
+    /// Propagates failures from the selected command.
+    fn execute(self) -> Result<ExitCode, CommandError> {
+        match self {
+            Self::Check(args) => args.execute()?,
+            Self::Login(args) => args.execute()?,
+            Self::Start(args) => args.execute()?,
+            Self::Stop(args) => args.execute()?,
+            Self::Resume(args) => args.execute()?,
+            Self::Status(args) => args.execute()?,
+            Self::Logs(args) => args.execute()?,
+            Self::Shell(args) => args.execute()?,
+            Self::Dash(args) => args.execute()?,
+            Self::Supervise(args) => return args.execute().map(ExitCode::from),
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 fn main() -> ExitCode {
     simple_logger::init_with_env().expect("Failed to initialize logger");
 
-    let cli = Cli::parse();
-    match cli.command {
-        Commands::Check(args) => args.execute(),
-        Commands::Login(args) => args.execute(),
-        Commands::Start(args) => args.execute(),
-        Commands::Stop(args) => args.execute(),
-        Commands::Resume(args) => args.execute(),
-        Commands::Status(args) => args.execute(),
-        Commands::Logs(args) => args.execute(),
-        Commands::Shell(args) => args.execute(),
-        Commands::Dash(args) => args.execute(),
-        Commands::Supervise(args) => args.execute(),
+    match Cli::parse().command.execute() {
+        Ok(status) => status,
+        Err(error) => {
+            log::error!(target: "agentbox::commands", "{error}");
+            ExitCode::FAILURE
+        }
     }
 }

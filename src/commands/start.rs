@@ -1,10 +1,10 @@
 //! Start the agent in the background.
 
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 use clap::Args;
 
+use super::CommandError;
 use crate::sandbox::Mode;
 
 /// Arguments for `agentbox start`.
@@ -16,7 +16,11 @@ pub struct StartArgs {
 
 impl StartArgs {
     /// Start the agent in the background.
-    pub fn execute(&self) -> ExitCode {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation, container setup or Docker startup fails.
+    pub fn execute(&self) -> Result<(), CommandError> {
         super::run(&self.run_dir, Mode::Start)
     }
 }

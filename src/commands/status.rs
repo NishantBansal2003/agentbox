@@ -1,10 +1,10 @@
 //! Show run state and container ID.
 
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 use clap::Args;
 
+use super::CommandError;
 use crate::sandbox::Action;
 
 /// Arguments for `agentbox status`.
@@ -16,7 +16,11 @@ pub struct StatusArgs {
 
 impl StatusArgs {
     /// Show run state and container ID.
-    pub fn execute(&self) -> ExitCode {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if container management or Docker startup fails.
+    pub fn execute(&self) -> Result<(), CommandError> {
         super::manage(&self.run_dir, Action::Status)
     }
 }

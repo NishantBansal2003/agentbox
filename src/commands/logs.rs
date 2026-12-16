@@ -1,10 +1,10 @@
 //! Retained and streaming run logs.
 
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 use clap::Args;
 
+use super::CommandError;
 use crate::sandbox::Action;
 
 /// Retained and streaming run logs.
@@ -19,7 +19,11 @@ pub struct LogsArgs {
 
 impl LogsArgs {
     /// Show retained output and optionally follow new entries.
-    pub fn execute(&self) -> ExitCode {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if container management or Docker startup fails.
+    pub fn execute(&self) -> Result<(), CommandError> {
         let action = if self.follow {
             Action::Follow
         } else {

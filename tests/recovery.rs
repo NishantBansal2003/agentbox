@@ -88,3 +88,23 @@ fn supervise_invalid_arguments() {
         );
     }
 }
+
+#[test]
+fn supervise_incomplete_run() {
+    // A successful final turn without DONE must reach the CLI as incomplete.
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    symlink("/bin/sh", dir.join("claude")).unwrap();
+    fs::write(dir.join("prompt"), "task").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
+        .env_remove("RUST_LOG")
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("PATH", dir)
+        .env("AGENTBOX_OUT", dir.join("out"))
+        .args(["__run", "1", "5", "fresh", "prompt", "claude", "-c", ":"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(75), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}

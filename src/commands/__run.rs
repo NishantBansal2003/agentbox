@@ -1,11 +1,10 @@
 //! Internal entry point for container recovery.
 
 use std::ffi::OsString;
-use std::process::ExitCode;
 
 use clap::Args;
 
-use super::failure;
+use super::CommandError;
 use crate::runner;
 
 /// Forward provider flags verbatim to the recovery supervisor.
@@ -17,8 +16,12 @@ pub struct SuperviseArgs {
 
 impl SuperviseArgs {
     /// Preserve the supervisor's run status on exit.
-    pub fn execute(&self) -> ExitCode {
-        runner::supervise(&self.args).unwrap_or_else(failure)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid arguments or supervisor failures.
+    pub fn execute(&self) -> Result<u8, CommandError> {
+        Ok(runner::supervise(&self.args)?)
     }
 }
 

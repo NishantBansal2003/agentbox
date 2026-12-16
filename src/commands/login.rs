@@ -1,10 +1,10 @@
 //! Sign in to the provider for a hosted run.
 
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 use clap::Args;
 
+use super::CommandError;
 use crate::sandbox::Mode;
 
 /// Arguments for `agentbox login`.
@@ -16,7 +16,11 @@ pub struct LoginArgs {
 
 impl LoginArgs {
     /// Sign in to the provider for a hosted run.
-    pub fn execute(&self) -> ExitCode {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation, container setup or Docker startup fails.
+    pub fn execute(&self) -> Result<(), CommandError> {
         super::run(&self.run_dir, Mode::Login)
     }
 }

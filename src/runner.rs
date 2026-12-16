@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -177,7 +177,7 @@ impl Runner {
 /// # Errors
 ///
 /// Returns an error for invalid arguments, missing paths or supervisor failures.
-pub fn supervise(args: &[OsString]) -> Result<ExitCode, RunnerError> {
+pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
     let args = args
         .iter()
         .map(|arg| arg.to_str().ok_or(RunnerError::Arguments))
@@ -202,14 +202,12 @@ pub fn supervise(args: &[OsString]) -> Result<ExitCode, RunnerError> {
         resume: *mode == "resume",
         now: || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
     };
-    Ok(runner
-        .run(
-            || Command::new(agent),
-            |delay| thread::sleep(Duration::from_secs(delay)),
-            io::stdout(),
-            io::stderr(),
-        )?
-        .into())
+    Ok(runner.run(
+        || Command::new(agent),
+        |delay| thread::sleep(Duration::from_secs(delay)),
+        io::stdout(),
+        io::stderr(),
+    )?)
 }
 
 #[cfg(test)]

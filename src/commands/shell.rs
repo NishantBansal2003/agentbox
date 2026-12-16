@@ -1,10 +1,10 @@
 //! Offline workspace inspection.
 
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 use clap::Args;
 
+use super::CommandError;
 use crate::sandbox::Mode;
 
 /// Offline workspace inspection.
@@ -22,7 +22,11 @@ pub struct ShellArgs {
 
 impl ShellArgs {
     /// Open the requested workspace in an offline shell.
-    pub fn execute(&self) -> ExitCode {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation, container setup or Docker startup fails.
+    pub fn execute(&self) -> Result<(), CommandError> {
         let mode = if self.copy {
             Mode::Copy
         } else if self.persist {
