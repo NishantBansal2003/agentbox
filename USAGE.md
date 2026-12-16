@@ -1,8 +1,8 @@
 # Using [Agentbox](README.md)
 
 Give each task a **run directory** beside your project. It holds the
-instructions and results. The agent works offline by default on a
-separate project copy in Docker.
+instructions and results. The agent works on a separate project copy in
+Docker and uses the network to reach its provider.
 
 ## Set up a run
 
@@ -33,6 +33,8 @@ In **`my-run/PROMPT.md`**, describe the task and when to mark it complete.
 ```text
 Fix the failing tests and run the suite.
 Record progress in $AGENTBOX_OUT/PROGRESS.md.
+Record active blockers and what would clear them in $AGENTBOX_OUT/BLOCKERS.md.
+Remove resolved blockers from that file.
 Create $AGENTBOX_OUT/DONE only when all tests pass.
 ```
 
@@ -72,16 +74,14 @@ tar --dereference --create --file=- -C images/workbench Dockerfile \
     -C "$HOME/.local/bin" claude codex | docker build -t agentbox-workbench:local -
 ```
 
-Add these settings **above `[workspace]`** in `run.toml`. Omit `hosted`
-and skip login for offline runs.
+Add the image setting **above `[workspace]`** in `run.toml`.
 
 ```toml
 image = "agentbox-workbench:local"
-hosted = true
 ```
 
-**Only enable hosted access for trusted runs.** Login and agent
-containers have network access beyond the provider. The agent and its
+**Only start agents on trusted projects.** Login and agent containers
+have network access beyond the provider. The agent and its
 tools can read the saved login. Login runs without your project,
 references, prompt or host credentials. Credentials persist in a separate
 Docker volume per run, source and provider.
@@ -89,30 +89,56 @@ Docker volume per run, source and provider.
 ## Run and monitor
 
 ```sh
-cargo run -- login ./my-run     # hosted runs only
+cargo run -- login ./my-run
 cargo run -- start ./my-run
-cargo run -- status ./my-run
+cargo run -- dash ./my-run
 cargo run -- logs -f ./my-run
 ```
 
-`start` prints the container ID. A successful run reports `done`
-with `DONE` and `incomplete` without it. Check the logs
-for `failed`, `interrupted` or `out-of-memory`. Omit `-f` for retained
-logs only. Ctrl-C stops following logs without stopping the agent.
+`start` launches the task in a background Docker sandbox and prints the
+container ID. A successful run reports `done` with `DONE` and `incomplete`
+without it. Check the logs for `failed`, `interrupted` or `out-of-memory`.
+Omit `-f` for retained logs only. Ctrl-C stops following logs while the
+sandbox keeps running.
 
 ```sh
 cargo run -- stop ./my-run
 cargo run -- resume ./my-run
 ```
 
-`resume` restarts an exited, unfinished run with its original settings
-and saved files. To renew a login, stop the agent, use `login`, then resume.
+`stop` stops the sandbox and keeps the saved workspace and output.
+`resume` restarts that sandbox to continue unfinished work with its
+original settings and saved files. To renew a login, use `stop`, then
+`login`, then `resume`.
 
-Run `cargo run -- dash` and open <http://127.0.0.1:8765/> for activity,
-retry times and token usage across runs. The page refreshes every 15
-seconds. Counts cover completed turns in retained logs. Append a run
-directory to filter, or save a snapshot with
+Run `cargo run -- dash` and open <http://127.0.0.1:8765/> for sandbox
+state, container IDs, start and finish times, exit codes, activity,
+retry times, and token usage. The page refreshes every 15 seconds.
+Counts cover completed turns in retained logs. Append a run directory
+to filter, or save a snapshot with
 `cargo run -- dash --once ./my-run > my-run/dashboard.html`.
+
+### Diagnose a sandbox
+
+```sh
+cargo run -- health ./my-run
+cargo run -- health ./my-run --json
+```
+
+`health` runs from the host and reports Docker exit and OOM evidence, a
+live resource sample while the sandbox is running, recent login and quota
+errors, turn timeouts, and the progress timestamp. It also reads active
+task blockers from `out/BLOCKERS.md`. It works for retained containers
+after they stop.
+The command exits successfully when it produces a report, including
+when the report contains findings. An unavailable probe is reported in
+the findings.
+
+Ten minutes without recent log output or progress can indicate a
+possible stall. A quiet tool may still be working. Live resource samples
+can miss short spikes, and Docker retains a limited event history.
+Use `logs` for detailed diagnostics and ask the task to record blockers
+that are only visible within its workflow.
 
 ## Inspect and retrieve edits
 
@@ -122,13 +148,14 @@ directory to filter, or save a snapshot with
 | `cargo run -- shell --copy ./my-run` | In-memory copy at `/workspace`, discarded on exit |
 | `cargo run -- shell --persist ./my-run` | Agent's saved copy at `/workspace/project` |
 
-Shells stay offline without the hosted login. Writable modes expose the
-original at `/source` read-only. The saved copy is initialized once per
-run and source path. Moving either directory selects another volume.
+Shells stay offline and have no access to the saved login. Writable modes
+expose the original at `/source` read-only. The saved copy is initialized
+once per run and source path. Moving either directory selects another volume.
 Later source edits don't sync into the copy.
 
 Review results in `my-run/out/`. To retrieve project edits after the
-agent exits, use the ID from `status` and a new destination.
+agent exits, use the container ID shown in the dashboard and a new
+destination.
 
 ```sh
 id=YOUR_CONTAINER_ID
@@ -144,7 +171,7 @@ cargo run -- logs ./my-run > my-run/session.log 2>&1
    Remove `my-run/out/DONE` first or the agent will skip the work.
 3. To discard the workspace instead, exit persistent shells and run
    `docker volume rm VOLUME_NAME` with the volume name printed by Agentbox.
-   You can now delete `my-run/`. The original project and hosted login remain.
+   You can now delete `my-run/`. The original project and saved login remain.
 
 ## Optional settings
 

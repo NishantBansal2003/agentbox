@@ -29,7 +29,7 @@ fn start_agent_invocation() {
         assert!(options.contains(&format!("--label=agentbox.agent={agent}\n")));
         assert!(!options.contains("dst=/agentbox,"));
         assert!(options.contains("dst=/workspace,volume-nocopy"));
-        assert!(options.contains("--network=none\n--read-only"));
+        assert!(options.contains("--read-only"));
         assert!(!options.contains("--rm"));
         assert!(script.ends_with(&format!("\nagentbox\n{command}")));
         assert!(script.contains("\"$@\" < /PROMPT.md"));
@@ -48,7 +48,7 @@ fn manage_run_states() {
         r#"#!/bin/sh
 if [ "$1" = container ]; then
     read -r state code oom < status
-    printf "run-id %s %s %s %s begin end\n" "$5" "$state" "$code" "${oom:-false}"
+    printf '{"id":"run-id","owner":"%s","agent":"claude","title":"run","state":{"Status":"%s","ExitCode":%s,"OOMKilled":%s}}\n' "$5" "$state" "$code" "${oom:-false}"
 else
     echo "$@"
 fi
@@ -68,18 +68,6 @@ fi
         ("exited 77", "login-required"),
     ] {
         fs::write(dir.join("status"), format!("{state}\n")).unwrap();
-        let output = run(&home, &["status", "run"]);
-        assert!(output.status.success(), "{output:?}");
-        let line = if status == "running" {
-            "running  started begin".to_string()
-        } else {
-            let code = state.split_whitespace().nth(1).unwrap();
-            format!("{status} (exit {code})  started begin  finished end")
-        };
-        assert_eq!(
-            output.stdout,
-            format!("{line}\ncontainer run-id\n").as_bytes()
-        );
         let resume = run(&home, &["resume", "run"]);
         if matches!(status, "running" | "done") {
             assert_eq!(
@@ -109,7 +97,10 @@ fn manage_unknown_container() {
     assert!(failure(&stop()).contains("cannot inspect run"));
     record_docker(home.path());
     assert!(failure(&stop()).contains("docker inspect failed"));
-    for response in ["invalid", "id other running 0 false begin end"] {
+    for response in [
+        "invalid",
+        r#"{"id":"run-id","owner":"other","agent":"claude","title":"","state":{"Status":"running"}}"#,
+    ] {
         fs::write(&docker, format!("#!/bin/sh\necho '{response}'\n")).unwrap();
         assert!(failure(&stop()).contains("unexpected Docker run metadata"));
     }
@@ -121,7 +112,9 @@ fn manage_rejects_extra_metadata() {
     let docker = home.path().join("docker");
     fs::write(
         &docker,
-        "#!/bin/sh\nprintf 'run-id %s running 0 false begin end unexpected\\n' \"$5\"\n",
+        r#"#!/bin/sh
+printf '{"id":"run-id","owner":"%s","agent":"claude","title":"","state":{"Status":"running"}} unexpected\n' "$5"
+"#,
     )
     .unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
@@ -162,7 +155,7 @@ fn start_completion_marker() {
 }
 
 #[test]
-fn login_hosted_run() {
+fn login_shares_provider_home_with_start() {
     // Login shares only the selected agent's home with its background container.
     let home = setup();
     record_docker(home.path());
@@ -171,17 +164,12 @@ fn login_hosted_run() {
         assert_eq!(output.status.code(), Some(17), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
-    assert!(check(&home, VALID).status.success());
-    assert_eq!(
-        failure(&run(&home, &["login", "run"])),
-        "login requires hosted = true\n"
-    );
     for (agent, command) in [("claude", "auth\nlogin"), ("codex", "login\n--device-auth")] {
         let manifest = format!(
-            "hosted = true\n{}\nreferences.docs = 'project'",
+            "{}\nreferences.docs = 'project'",
             VALID.replace("claude", agent)
         );
-        assert!(check(&home, &manifest).status.success());
+        fs::write(home.path().join("run/run.toml"), manifest).unwrap();
         let login = args("login");
         assert!(login.ends_with(&format!("--entrypoint={agent}\nalpine:3.23\n{command}\n")));
         assert!(login.contains("--log-driver=none"));

@@ -16,8 +16,6 @@ struct Manifest {
     // Keep the supplied name for the diagnostic when the provider is unknown.
     agent: String,
     image: Option<String>,
-    #[serde(default)]
-    hosted: bool,
     workspace: Workspace,
     recovery: Option<Recovery>,
     #[serde(default)]
@@ -103,8 +101,6 @@ pub struct Reference {
 pub struct Config {
     /// Agent CLI selected for this run.
     pub agent: Agent,
-    /// Allow the agent to use the network and its own provider login.
-    pub hosted: bool,
     /// Local image containing the run's tools.
     pub image: String,
     /// Named directories in mount name order.
@@ -173,7 +169,6 @@ pub fn check(dir: &Path) -> Result<Config, ConfigError> {
     Ok(Config {
         output,
         agent,
-        hosted: config.hosted,
         image,
         references,
         workspace,

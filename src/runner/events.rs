@@ -13,6 +13,8 @@ pub enum Outcome {
     Success,
     /// The provider or process failed.
     Failed,
+    /// The runner reached the wall-clock limit for this turn.
+    TimedOut,
     /// The user must sign in again.
     Login,
     /// Retry after this Unix timestamp.

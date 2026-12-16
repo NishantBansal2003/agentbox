@@ -1,4 +1,4 @@
-//! Resume an unfinished run.
+//! Restart the sandbox to continue unfinished work.
 
 use super::CommandError;
 use crate::sandbox::Action;
@@ -13,7 +13,7 @@ pub struct ResumeArgs {
 }
 
 impl ResumeArgs {
-    /// Resume an unfinished run.
+    /// Restart the sandbox to continue unfinished work.
     ///
     /// # Errors
     ///

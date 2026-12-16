@@ -28,8 +28,8 @@ case "$1" in
         ;;
     container)
         case "$5" in
-            one) echo '{"Status":"exited","ExitCode":0,"Error":"a|b"}|claude|<project>|Refreshes every 15 seconds' ;;
-            two) echo '{"Status":"running"}|codex|' ;;
+            one) echo '{"id":"one","owner":"agentbox-run","agent":"claude","title":"<project>|Refreshes every 15 seconds","state":{"Status":"exited","ExitCode":0,"StartedAt":"begin","FinishedAt":"end","Error":"a|b"}}' ;;
+            two) echo '{"id":"two","owner":"agentbox-old","agent":"codex","title":"","state":{"Status":"running"}}' ;;
             three) echo '{"Status":"running"}|agent|gone'; exit 1 ;;
             *) echo '{"Status":"running"}|agent|unexpected' ;;
         esac ;;
@@ -37,7 +37,8 @@ case "$1" in
         [ "$2" = one ] || exit 1
         echo '{"type":"result","usage":{"input_tokens":12}}'
         echo 'garbled'
-        printf '%s' '{"type":"result","usage":{"input_tokens":30}}' ;;
+        echo '{"type":"result","usage":{"input_tokens":30}}'
+        printf '%s' '{"agentbox":"turn_timeout"}' ;;
 esac
 "#,
     )
@@ -51,6 +52,12 @@ esac
     assert!(!html.contains("http-equiv"));
     assert_eq!(html.matches("<article>").count(), 2);
     assert!(html.contains("&lt;project&gt;|Refreshes every 15 seconds</h2><b>done</b>"));
+    assert!(html.contains("Container <code>one</code>"));
+    assert!(html.contains("Started begin"));
+    assert!(html.contains("Finished end"));
+    assert!(html.contains("Exit code 0"));
+    assert!(html.contains("Docker error a|b"));
+    assert!(html.contains("Last reported issue: The agent turn exceeded its wall-clock limit"));
     assert!(html.contains("<td>42</td>"));
     assert!(html.contains("agentbox-old"));
     assert!(html.contains("logs unavailable"));

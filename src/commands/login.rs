@@ -1,4 +1,4 @@
-//! Sign in to the provider for a hosted run.
+//! Sign in to the agent provider.
 
 use super::CommandError;
 use crate::sandbox::Mode;
@@ -13,7 +13,7 @@ pub struct LoginArgs {
 }
 
 impl LoginArgs {
-    /// Sign in to the provider for a hosted run.
+    /// Sign in to the agent provider.
     ///
     /// # Errors
     ///

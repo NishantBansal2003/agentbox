@@ -1,4 +1,4 @@
-//! Start the agent in the background.
+//! Start work in a background sandbox.
 
 use super::CommandError;
 use crate::sandbox::Mode;
@@ -13,7 +13,7 @@ pub struct StartArgs {
 }
 
 impl StartArgs {
-    /// Start the agent in the background.
+    /// Start work in a background sandbox.
     ///
     /// # Errors
     ///

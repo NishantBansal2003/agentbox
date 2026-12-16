@@ -1,8 +1,8 @@
 //! Command-line entry point for agentbox runs.
 
 use crate::commands::{
-    CheckArgs, CommandError, DashArgs, LoginArgs, LogsArgs, ResumeArgs, ShellArgs, StartArgs,
-    StatusArgs, StopArgs, SuperviseArgs,
+    CheckArgs, CommandError, DashArgs, HealthArgs, LoginArgs, LogsArgs, ResumeArgs, ShellArgs,
+    StartArgs, StopArgs, SuperviseArgs,
 };
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -11,6 +11,7 @@ mod agent;
 mod commands;
 mod config;
 mod dashboard;
+mod diagnostics;
 mod runner;
 mod sandbox;
 
@@ -29,16 +30,16 @@ struct Cli {
 enum Commands {
     /// Validate run settings and paths.
     Check(CheckArgs),
-    /// Sign in to the provider for a hosted run.
+    /// Sign in to the agent provider.
     Login(LoginArgs),
-    /// Start the agent in the background.
+    /// Start work in a background sandbox.
     Start(StartArgs),
-    /// Stop an active run.
+    /// Stop the background sandbox for this task.
     Stop(StopArgs),
-    /// Resume an unfinished run.
+    /// Restart the sandbox to continue unfinished work.
     Resume(ResumeArgs),
-    /// Show run state and container ID.
-    Status(StatusArgs),
+    /// Diagnose the sandbox and report blockers for a task.
+    Health(HealthArgs),
     /// Print retained run logs.
     Logs(LogsArgs),
     /// Inspect the project in an offline shell.
@@ -62,7 +63,7 @@ impl Commands {
             Self::Start(args) => args.execute()?,
             Self::Stop(args) => args.execute()?,
             Self::Resume(args) => args.execute()?,
-            Self::Status(args) => args.execute()?,
+            Self::Health(args) => args.execute()?,
             Self::Logs(args) => args.execute()?,
             Self::Shell(args) => args.execute()?,
             Self::Dash(args) => args.execute()?,

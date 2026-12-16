@@ -1,4 +1,4 @@
-//! Stop an active run.
+//! Stop the background sandbox for a task.
 
 use super::CommandError;
 use crate::sandbox::Action;
@@ -13,7 +13,7 @@ pub struct StopArgs {
 }
 
 impl StopArgs {
-    /// Stop an active run.
+    /// Stop the background sandbox for this task.
     ///
     /// # Errors
     ///

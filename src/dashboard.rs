@@ -1,7 +1,8 @@
 //! Local read-only dashboard built from retained Docker events.
 
-use crate::sandbox;
-use serde_json::{Deserializer, Value};
+use crate::diagnostics::Evidence;
+use crate::sandbox::{self, ContainerInfo, SandboxError};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::io::{self, BufRead, BufReader};
@@ -24,14 +25,6 @@ pub enum DashboardError {
     /// Docker returned a failure while listing runs.
     #[error("cannot list Docker runs")]
     ListFailed,
-    /// Docker could not inspect a run after listing it.
-    #[error("cannot inspect Docker run {id}: {source}")]
-    Inspect {
-        /// Container ID passed to Docker.
-        id: String,
-        /// Failure to start Docker or read its output.
-        source: io::Error,
-    },
     /// The dashboard listener could not start.
     #[error("cannot serve dashboard at {ADDRESS}: {0}")]
     Listen(String),
@@ -46,6 +39,7 @@ struct Tokens {
 
 #[derive(Default)]
 struct Summary {
+    evidence: Evidence,
     models: BTreeMap<String, Tokens>,
     model: String,
     activity: String,
@@ -55,6 +49,7 @@ struct Summary {
 
 impl Summary {
     fn event(&mut self, e: &Value) {
+        self.evidence.observe(e);
         if let Some(phase) = e["agentbox"].as_str() {
             phase.clone_into(&mut self.activity);
             self.until = e["until"].as_u64();
@@ -173,7 +168,13 @@ fn timestamp(epoch: u64) -> String {
     format!("{epoch} ({}m {}s left)", remaining / 60, remaining % 60)
 }
 
-fn card(title: &str, agent: &str, status: &str, data: &Summary) -> String {
+fn card(
+    title: &str,
+    agent: &str,
+    status: &str,
+    data: &Summary,
+    info: Option<&ContainerInfo>,
+) -> String {
     let mut html = format!(
         "<article><small>{}</small><h2>{}</h2><b>{}</b> · {}",
         escape(agent),
@@ -184,6 +185,31 @@ fn card(title: &str, agent: &str, status: &str, data: &Summary) -> String {
     if let Some(until) = data.until {
         html.push_str(" · retry at ");
         html.push_str(&timestamp(until));
+    }
+    if let Some(info) = info {
+        let _ = write!(html, "<p>Container <code>{}</code></p>", escape(&info.id));
+        if let Some(start) = &info.state.started_at {
+            let _ = write!(html, "<p>Started {}</p>", escape(start));
+        }
+        if info.state.status == "exited" {
+            if let Some(finish) = &info.state.finished_at {
+                let _ = write!(html, "<p>Finished {}</p>", escape(finish));
+            }
+            if let Some(code) = info.state.exit_code {
+                let _ = write!(html, "<p>Exit code {code}</p>");
+            }
+        }
+        if let Some(error) = info
+            .state
+            .error
+            .as_deref()
+            .filter(|error| !error.is_empty())
+        {
+            let _ = write!(html, "<p>Docker error {}</p>", escape(error));
+        }
+    }
+    if let Some(problem) = data.evidence.last_problem() {
+        let _ = write!(html, "<p>Last reported issue: {}</p>", escape(&problem));
     }
     for (window, reset) in &data.windows {
         let _ = write!(
@@ -218,16 +244,6 @@ fn card(title: &str, agent: &str, status: &str, data: &Summary) -> String {
     }
     html.push_str("</article>");
     html
-}
-
-/// Read the JSON state before splitting labels. Both state and title can contain pipes.
-/// Return None for malformed JSON or missing fields.
-fn parse_inspect(text: &str) -> Option<(Value, &str, &str)> {
-    let mut states = Deserializer::from_str(text).into_iter::<Value>();
-    let state = states.next()?.ok()?;
-    let labels = text.get(states.byte_offset()..)?.strip_prefix('|')?;
-    let (agent, title) = labels.split_once('|')?;
-    Some((state, agent, title))
 }
 
 /// Build the page header without rewriting any run content.
@@ -271,27 +287,16 @@ th,span,p{color:#536778;font-size:14px}
 ///
 /// Returns an error if Docker cannot be invoked.
 fn run_card(id: &str, container: &str) -> Result<Option<String>, DashboardError> {
-    let template = r#"{{json .State}}|{{index .Config.Labels "agentbox.agent"}}|{{index .Config.Labels "agentbox.title"}}"#;
-    let info = Command::new("docker")
-        .args(["container", "inspect", "--format", template, id])
-        .output()
-        .map_err(|source| DashboardError::Inspect {
-            id: id.into(),
-            source,
-        })?;
-    if !info.status.success() {
-        return Ok(None);
-    }
-    let text = String::from_utf8_lossy(&info.stdout);
-    let Some((state, agent, title)) = parse_inspect(text.trim()) else {
-        return Ok(None);
+    let info = match sandbox::inspect(id, container) {
+        Ok(info) => info,
+        Err(SandboxError::Docker(_) | SandboxError::Metadata) => return Ok(None),
+        Err(error) => return Err(error.into()),
     };
-    let title = if title.is_empty() { container } else { title };
-    let status = sandbox::phase(
-        state["Status"].as_str().unwrap_or("unknown"),
-        state["ExitCode"].as_u64(),
-        state["OOMKilled"].as_bool().unwrap_or(false),
-    );
+    let title = if info.title.is_empty() {
+        container
+    } else {
+        &info.title
+    };
     let data = summary(id).unwrap_or_else(|error| {
         log::debug!("cannot read logs for container {id}: {error}");
         Summary {
@@ -299,7 +304,13 @@ fn run_card(id: &str, container: &str) -> Result<Option<String>, DashboardError>
             ..Summary::default()
         }
     });
-    Ok(Some(card(title, agent, status, &data)))
+    Ok(Some(card(
+        title,
+        &info.agent,
+        info.state.phase(),
+        &data,
+        Some(&info),
+    )))
 }
 
 /// Gather only containers owned by Agentbox.
@@ -423,13 +434,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_inspect_invalid_fields() {
-        for text in ["", "{", "{bad}|claude|run", "{}claude|run", "{}|claude"] {
-            assert_eq!(parse_inspect(text), None, "{text}");
-        }
-    }
-
-    #[test]
     fn response_dashboard_requests() {
         fn allowed(method: &Method, path: &str, headers: &[Header]) -> bool {
             response(method, path, headers, String::new).status_code().0 == 200
@@ -476,7 +480,7 @@ mod tests {
                 cached: 6
             }
         );
-        let html = card("run", "codex", "done", &data);
+        let html = card("run", "codex", "done", &data, None);
         assert!(html.contains("<td>Unspecified</td><td>8</td><td>4</td><td>6</td>"));
     }
 
@@ -486,14 +490,14 @@ mod tests {
         data.event(&json!({"type":"rate_limit_event","rate_limit_info":{
             "rateLimitType":"weekly","resetsAt":42}}));
         data.event(&json!({"agentbox":"waiting_for_limit","until":162}));
-        let html = card("<run>", "A&B", "running", &data);
+        let html = card("<run>", "A&B", "running", &data, None);
         assert!(html.contains("&lt;run&gt;"));
         assert!(html.contains("A&amp;B"));
         assert!(html.contains("weekly reset 42"));
         assert!(html.contains("retry at 162"));
         data.event(&json!({"agentbox":"running"}));
         data.event(&json!({"type":"item.started","item":{"type":"<script>"}}));
-        let html = card("run", "codex", "running", &data);
+        let html = card("run", "codex", "running", &data, None);
         assert!(!html.contains("retry at"));
         assert!(html.contains("&lt;script&gt;"));
         data.event(&json!({"type":"assistant","message":{"content":[{"name":"Read"}]}}));

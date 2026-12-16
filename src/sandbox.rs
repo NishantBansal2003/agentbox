@@ -2,9 +2,12 @@
 
 use crate::config::{Config, Limits};
 use crate::runner::SessionMode;
-use std::io::{self, IsTerminal};
+use serde::{Deserialize, Serialize};
+use std::io::{self, IsTerminal, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// A run input or Docker operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -25,8 +28,6 @@ pub enum SandboxError {
     Metadata,
     #[error("cannot resume a run in state {0}")]
     Resume(String),
-    #[error("login requires hosted = true")]
-    Offline,
 }
 
 /// Where the shell works on the project.
@@ -77,7 +78,7 @@ fn container(dir: &Path, config: &Config, mode: Mode) -> Result<Command, Sandbox
     }
     apply_limits(&mut docker, &config.limits);
     match mode {
-        Mode::Login | Mode::Start if config.hosted => {
+        Mode::Login | Mode::Start => {
             let volume = volume_name(dir, &config.workspace)?;
             docker.args([
                 "--network=bridge",
@@ -88,10 +89,6 @@ fn container(dir: &Path, config: &Config, mode: Mode) -> Result<Command, Sandbox
                     config.agent
                 ),
             ]);
-        }
-        Mode::Login => return Err(SandboxError::Offline),
-        Mode::Start => {
-            docker.args(["--env=HOME=/workspace/home", "--network=none"]);
         }
         Mode::ReadOnly | Mode::Copy | Mode::Persist => {
             docker.arg("--network=none");
@@ -139,7 +136,7 @@ fn login_command(mut docker: Command, config: &Config) -> Command {
 ///
 /// # Errors
 ///
-/// Returns an error for invalid mounts, inaccessible output or offline login.
+/// Returns an error for invalid mounts or inaccessible output.
 pub fn run(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxError> {
     let mut docker = container(dir, config, mode)?;
     let project = match mode {
@@ -308,16 +305,126 @@ fn mount_source(path: &Path) -> Result<&str, SandboxError> {
 /// Operations on an existing run container.
 #[derive(Clone, Copy)]
 pub enum Action {
-    /// Print the current phase and container ID.
-    Status,
-    /// Restart an unfinished run.
+    /// Restart a stopped container whose task is unfinished.
     Resume,
-    /// Stop the active run.
+    /// Stop the task's container.
     Stop,
     /// Print retained logs.
     Logs,
     /// Print retained logs and stream new output.
     Follow,
+}
+
+/// Docker's recorded lifecycle details for a sandbox.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "PascalCase"))]
+pub struct ContainerState {
+    /// Docker lifecycle state.
+    pub status: String,
+    /// Exit code recorded by Docker.
+    pub exit_code: Option<u64>,
+    /// Whether Docker recorded an OOM kill.
+    #[serde(rename(deserialize = "OOMKilled"), default)]
+    pub oom_killed: bool,
+    /// Time the container last started.
+    pub started_at: Option<String>,
+    /// Time the container last exited.
+    pub finished_at: Option<String>,
+    /// Error text Docker attached to the container state.
+    pub error: Option<String>,
+}
+
+impl ContainerState {
+    /// Translate the container state into the Agentbox task state.
+    pub fn phase(&self) -> &str {
+        phase(&self.status, self.exit_code, self.oom_killed)
+    }
+}
+
+/// A container whose ownership label matches the run.
+#[derive(Deserialize)]
+pub struct ContainerInfo {
+    /// Immutable Docker container ID.
+    pub id: String,
+    owner: String,
+    /// Provider name recorded when the run started.
+    pub agent: String,
+    /// Display title recorded when the run started.
+    pub title: String,
+    /// Docker's lifecycle details.
+    pub state: ContainerState,
+}
+
+/// Run a one-shot Docker inspection or diagnostic with a wall-clock limit.
+///
+/// # Errors
+///
+/// Returns an error if Docker cannot run, exceeds the time or output limit, or cannot be read.
+pub fn probe(args: &[&str]) -> io::Result<Output> {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const POLL: Duration = Duration::from_millis(25);
+    const MAX_OUTPUT: u64 = 1024 * 1024;
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < TIMEOUT => thread::sleep(POLL),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(result.err().unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "Docker probe timed out")
+                }));
+            }
+        }
+    };
+    let read = |file: &mut std::fs::File| -> io::Result<Vec<u8>> {
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_OUTPUT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_OUTPUT {
+            return Err(io::Error::other("Docker probe output exceeded the limit"));
+        }
+        Ok(bytes)
+    };
+    Ok(Output {
+        status,
+        stdout: read(&mut stdout)?,
+        stderr: read(&mut stderr)?,
+    })
+}
+
+/// Inspect one sandbox and verify its ownership before reading or operating on it.
+///
+/// # Errors
+///
+/// Returns an error if the probe fails or the response does not identify the expected run.
+pub fn inspect(target: &str, owner: &str) -> Result<ContainerInfo, SandboxError> {
+    const TEMPLATE: &str = concat!(
+        r#"{"id":{{json .Id}},"owner":{{json (index .Config.Labels "agentbox.run")}},"#,
+        r#""agent":{{json (index .Config.Labels "agentbox.agent")}},"#,
+        r#""title":{{json (index .Config.Labels "agentbox.title")}},"state":{{json .State}}}"#,
+    );
+    let output = probe(&["container", "inspect", "--format", TEMPLATE, target])?;
+    if !output.status.success() {
+        return Err(SandboxError::Docker(
+            String::from_utf8_lossy(&output.stderr).trim().into(),
+        ));
+    }
+    let info: ContainerInfo =
+        serde_json::from_slice(&output.stdout).map_err(|_| SandboxError::Metadata)?;
+    if info.id.is_empty() || info.owner != owner {
+        return Err(SandboxError::Metadata);
+    }
+    Ok(info)
 }
 
 /// Inspect the retained container and operate on its immutable ID.
@@ -326,62 +433,25 @@ pub enum Action {
 ///
 /// Returns an error if Docker cannot find the run, the ownership label
 /// does not match, or the current state does not permit resuming.
-pub fn manage(dir: &Path, action: Action) -> Result<Option<Command>, SandboxError> {
+pub fn manage(dir: &Path, action: Action) -> Result<Command, SandboxError> {
     let name = run_name(dir)?;
-    let info = Command::new("docker")
-        .args(["container", "inspect", "--format",
-            r#"{{.Id}} {{index .Config.Labels "agentbox.run"}} {{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.StartedAt}} {{.State.FinishedAt}}"#, &name])
-        .output()?;
-    if !info.status.success() {
-        return Err(SandboxError::Docker(
-            String::from_utf8_lossy(&info.stderr).trim().into(),
-        ));
-    }
-    let text = String::from_utf8_lossy(&info.stdout);
-    let mut fields = text.split_whitespace();
-    let [
-        Some(id),
-        Some(owner),
-        Some(state),
-        Some(code),
-        Some(oom),
-        Some(started),
-        Some(finished),
-        None,
-    ] = std::array::from_fn(|_| fields.next())
-    else {
-        return Err(SandboxError::Metadata);
-    };
-    if owner != name {
-        return Err(SandboxError::Metadata);
-    }
-    let status = phase(state, code.parse().ok(), oom == "true");
+    let info = inspect(&name, &name)?;
     let mut docker = Command::new("docker");
     match action {
-        Action::Status => {
-            if state == "exited" {
-                println!("{status} (exit {code})  started {started}  finished {finished}");
-            } else {
-                println!("{status}  started {started}");
-            }
-            println!("container {id}");
-            return Ok(None);
-        }
-        Action::Resume if state != "exited" || status == "done" => {
-            return Err(SandboxError::Resume(status.into()));
+        Action::Resume if info.state.status != "exited" || info.state.phase() == "done" => {
+            return Err(SandboxError::Resume(info.state.phase().into()));
         }
         Action::Resume => docker.arg("start"),
         Action::Stop => docker.arg("stop"),
         Action::Logs => docker.arg("logs"),
         Action::Follow => docker.args(["logs", "--follow"]),
     };
-    docker.arg(id);
-    Ok(Some(docker))
+    docker.arg(info.id);
+    Ok(docker)
 }
 
 /// Report the same run phase in the CLI and the dashboard.
-#[must_use]
-pub fn phase(state: &str, code: Option<u64>, oom: bool) -> &str {
+fn phase(state: &str, code: Option<u64>, oom: bool) -> &str {
     match (state, code) {
         ("exited", _) if oom => "out-of-memory",
         ("exited", Some(0)) => "done",

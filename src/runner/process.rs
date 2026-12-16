@@ -91,10 +91,12 @@ pub fn invoke(
     thread::scope(|scope| {
         let tail = scope.spawn(move || diagnostics(stderr, errors));
         let (cancel, timer) = mpsc::channel::<()>();
-        scope.spawn(move || {
-            if timer.recv_timeout(timeout).is_err() {
+        let watchdog = scope.spawn(move || {
+            let timed_out = timer.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout);
+            if timed_out {
                 let _ = kill_process_group(group, Signal::KILL);
             }
+            timed_out
         });
         let result = stream(stdout, output, now, observe);
         if result.is_err() {
@@ -105,8 +107,10 @@ pub fn invoke(
         let _ = kill_process_group(group, Signal::KILL);
         let tail = tail.join().expect("diagnostic reader must not panic")?;
         let status = status?;
+        let timed_out = watchdog.join().expect("watchdog must not panic");
         match result? {
             Some(special @ (Outcome::Login | Outcome::Limited(_))) => Ok(special),
+            _ if timed_out => Ok(Outcome::TimedOut),
             outcome if outcome == Some(Outcome::Failed) || !status.success() => Ok(
                 events::classify(&String::from_utf8_lossy(&tail), None, now()),
             ),

@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 mod dashboard;
+mod health;
 mod runs;
 mod shell;
 
@@ -81,7 +82,7 @@ fn usage_invalid_arguments() {
             &["logs", "--folow", "run"],
             "a similar argument exists: '--follow'",
         ),
-        (&["status", "-f", "run"], "unexpected argument '-f'"),
+        (&["status", "run"], "unrecognized subcommand 'status'"),
         (&["check", "--copy", "run"], "unexpected argument '--copy'"),
         (&["shell", "--copy"], "required arguments were not provided"),
         (
@@ -107,7 +108,7 @@ fn usage_invalid_arguments() {
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.starts_with("error: "), "{error}");
         assert!(error.contains(reason), "{error}");
-        let command = if args[0] == "other" {
+        let command = if matches!(args[0], "other" | "status") {
             "<COMMAND>"
         } else {
             args[0]
@@ -126,10 +127,18 @@ fn help_public_commands() {
     let home = tempfile::tempdir().unwrap();
     for (args, expected) in [
         (&["--help"][..], "agentbox <COMMAND>"),
+        (&["--help"], "Sign in to the agent provider"),
+        (&["--help"], "Start work in a background sandbox"),
+        (&["--help"], "Stop the background sandbox for this task"),
+        (
+            &["--help"],
+            "Restart the sandbox to continue unfinished work",
+        ),
         (&["help"], "agentbox <COMMAND>"),
         (&["help", "shell"], "--persist"),
         (&["check", "--help"], "<RUN_DIR>"),
         (&["dash", "--help"], "[RUN_DIR]"),
+        (&["health", "--help"], "--json"),
         (&["logs", "-h"], "-f, --follow"),
         (&["shell", "--help"], "--persist"),
     ] {

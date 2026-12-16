@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[test]
 fn supervise_recovers_session_from_checkpoint() {
@@ -122,4 +123,34 @@ fn supervise_incomplete_run() {
         .unwrap();
     assert_eq!(output.status.code(), Some(75), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+}
+#[test]
+fn supervise_reports_turn_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    symlink("/bin/sh", dir.join("claude")).unwrap();
+    fs::write(dir.join("prompt"), "task").unwrap();
+    let started = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("PATH", dir)
+        .env("AGENTBOX_OUT", dir.join("out"))
+        .args([
+            "__run",
+            "1",
+            "1",
+            "fresh",
+            "prompt",
+            "claude",
+            "-c",
+            "exec /bin/sleep 10",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let event: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(event, json!({"agentbox": "turn_timeout", "turn": 1}));
+    assert!(started.elapsed() < Duration::from_secs(8));
 }

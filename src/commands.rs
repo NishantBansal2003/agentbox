@@ -12,22 +12,22 @@ use std::process::Command;
 mod __run;
 mod check;
 mod dash;
+mod health;
 mod login;
 mod logs;
 mod resume;
 mod shell;
 mod start;
-mod status;
 mod stop;
 pub use __run::SuperviseArgs;
 pub use check::CheckArgs;
 pub use dash::DashArgs;
+pub use health::HealthArgs;
 pub use login::LoginArgs;
 pub use logs::LogsArgs;
 pub use resume::ResumeArgs;
 pub use shell::ShellArgs;
 pub use start::StartArgs;
-pub use status::StatusArgs;
 pub use stop::StopArgs;
 
 /// Runtime failures reported by the CLI.
@@ -45,6 +45,9 @@ pub enum CommandError {
     /// The dashboard could not be displayed.
     #[error(transparent)]
     Dashboard(#[from] DashboardError),
+    /// Sandbox diagnostics could not be collected.
+    #[error(transparent)]
+    Health(#[from] crate::diagnostics::HealthError),
     /// Docker could not replace the current process.
     #[error("cannot start docker: {0}")]
     Docker(#[source] io::Error),
@@ -66,10 +69,7 @@ fn run(dir: &Path, mode: Mode) -> Result<(), CommandError> {
 ///
 /// Returns an error if container management or Docker startup fails.
 fn manage(dir: &Path, action: Action) -> Result<(), CommandError> {
-    if let Some(docker) = sandbox::manage(dir, action)? {
-        return exec_docker(docker);
-    }
-    Ok(())
+    exec_docker(sandbox::manage(dir, action)?)
 }
 
 /// Replace this process so Docker receives terminal signals directly.

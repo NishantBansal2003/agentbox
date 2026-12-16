@@ -1,7 +1,6 @@
 //! Supervise recovery turns inside a run container.
 
 use self::checkpoint::Checkpoint;
-use self::events::Outcome;
 use crate::agent::Agent;
 use serde_json::json;
 use std::env;
@@ -18,6 +17,7 @@ use uuid::Uuid;
 mod checkpoint;
 mod events;
 mod process;
+pub use events::{Outcome, decision};
 
 /// An invalid container invocation or a supervisor failure.
 #[derive(Debug, thiserror::Error)]
@@ -158,6 +158,15 @@ impl Runner {
                 |event| state.record_session(events::session(event)),
             )?;
             let last = turn == self.attempts.get();
+            let failed = matches!(outcome, Outcome::Failed | Outcome::TimedOut);
+            if failed {
+                let reason = if outcome == Outcome::TimedOut {
+                    "turn_timeout"
+                } else {
+                    "turn_failed"
+                };
+                writeln!(output, "{}", json!({"agentbox":reason,"turn":turn}))?;
+            }
             match outcome {
                 Outcome::Login => {
                     writeln!(output, "{}", json!({"agentbox":"login_required"}))?;
@@ -176,14 +185,10 @@ impl Runner {
                     return Ok(0);
                 }
                 Outcome::Success if last => return Ok(75),
-                Outcome::Failed if last => return Ok(1),
-                Outcome::Success | Outcome::Failed => {}
+                Outcome::Failed | Outcome::TimedOut if last => return Ok(1),
+                Outcome::Success | Outcome::Failed | Outcome::TimedOut => {}
             }
-            let (phase, delay) = backoff.next(
-                outcome == Outcome::Failed,
-                start.elapsed(),
-                before == modified(),
-            );
+            let (phase, delay) = backoff.next(failed, start.elapsed(), before == modified());
             writeln!(
                 output,
                 "{}",
