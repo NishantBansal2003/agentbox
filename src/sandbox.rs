@@ -1,9 +1,11 @@
-//! Build Docker commands for provider login and background tasks.
+//! Launch and manage Docker sandboxes for provider login and background tasks.
 
 use crate::config::{Config, WorkspaceMode};
 use crate::runner::{SUPERVISE_COMMAND, SessionMode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::{self, IsTerminal, Read, Seek};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -24,22 +26,15 @@ pub enum SandboxError {
     Inspect(#[from] io::Error),
     #[error("docker inspect failed: {0}")]
     Docker(String),
+    #[error("cannot start docker: {0}")]
+    Exec(#[source] io::Error),
     #[error("unexpected Docker run metadata")]
     Metadata,
     #[error("cannot resume a run in state {0}")]
     Resume(String),
 }
 
-/// Container operations that start a new sandbox.
-#[derive(Clone, Copy)]
-pub enum Mode {
-    /// Authenticate the selected CLI without mounting any run files.
-    Login,
-    /// Run one agent in the background with a persistent project.
-    Start,
-}
-
-/// A sandbox ready to build a Docker command from validated task settings.
+/// A sandbox configured to launch with validated task settings.
 pub struct Sandbox {
     config: Config,
     volume: String,
@@ -53,43 +48,18 @@ impl Sandbox {
     /// Returns an error if the workspace directory cannot be resolved.
     pub fn new(config: Config) -> Result<Self, SandboxError> {
         let workspace_dir = canonical_path(&config.workspace.directory)?;
-        let mut hash = blake3::Hasher::new();
+        let mut hash = Sha256::new();
         for path in [config.task_dir(), workspace_dir.as_path()] {
-            hash.update(path.as_os_str().as_encoded_bytes())
-                .update(&[0]);
+            hash.update(path.as_os_str().as_encoded_bytes());
+            hash.update([0]);
         }
-        let volume = format!("agentbox-{}", hash.finalize().to_hex());
+        let volume = format!("agentbox-{:x}", hash.finalize());
         Ok(Self { config, volume })
     }
 
     /// Configure Docker isolation, resource limits and the agent home.
-    fn container(&self, mode: Mode) -> Command {
-        let mut docker = Command::new("docker");
-        if let Mode::Start = mode {
-            let task_dir = self.config.task_dir();
-            let name = container_name(task_dir);
-            let title = task_dir.file_name().unwrap_or_default().to_string_lossy();
-            docker.args([
-                "run",
-                "--detach",
-                "--init",
-                "--pull=never",
-                "--name",
-                &name,
-                "--label",
-                &format!("agentbox.run={name}"),
-                &format!("--label=agentbox.agent={}", self.config.agent),
-                &format!("--label=agentbox.title={title}"),
-                "--tmpfs=/tmp:nosuid,nodev",
-                "--env=AGENTBOX_OUT=/workspace/out",
-            ]);
-        } else {
-            docker.args(["run", "--rm", "--pull=never", "--interactive"]);
-            if io::stdin().is_terminal() {
-                docker.arg("--tty");
-            }
-        }
-        self.apply_limits(&mut docker);
+    fn apply_common_options(&self, docker: &mut Command) {
+        self.apply_limits(docker);
         let volume = &self.volume;
         docker.args([
             "--network=bridge",
@@ -105,7 +75,6 @@ impl Sandbox {
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
         ]);
-        docker
     }
 
     /// Translate the configured resource limits into Docker flags.
@@ -126,8 +95,19 @@ impl Sandbox {
         }
     }
 
-    /// Login runs without mounting run files or retaining provider output.
-    fn login_command(&self, mut docker: Command) -> Command {
+    /// Sign in to the provider without mounting task files or retaining login
+    /// output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Docker cannot start.
+    pub fn login(&self) -> Result<(), SandboxError> {
+        let mut docker = Command::new("docker");
+        docker.args(["run", "--rm", "--pull=never", "--interactive"]);
+        if io::stdin().is_terminal() {
+            docker.arg("--tty");
+        }
+        self.apply_common_options(&mut docker);
         docker.args([
             "--tmpfs=/tmp:nosuid,nodev",
             "--log-driver=none",
@@ -136,20 +116,35 @@ impl Sandbox {
             &self.config.image,
         ]);
         docker.args(self.config.agent.login_args());
-        docker
+        exec_docker(docker)
     }
 
-    /// Mount the inputs needed by this command and select its entry point.
+    /// Start the agent in a background sandbox with the configured workspace.
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid mounts or inaccessible output.
-    pub fn command(&self, mode: Mode) -> Result<Command, SandboxError> {
-        let mut docker = self.container(mode);
-        if matches!(mode, Mode::Login) {
-            return Ok(self.login_command(docker));
-        }
-        let name = &self.volume;
+    /// Returns an error if sandbox setup or Docker startup fails.
+    pub fn start(&self) -> Result<(), SandboxError> {
+        let task_dir = self.config.task_dir();
+        let name = container_name(task_dir);
+        let title = task_dir.file_name().unwrap_or_default().to_string_lossy();
+        let mut docker = Command::new("docker");
+        docker.args([
+            "run",
+            "--detach",
+            "--init",
+            "--pull=never",
+            "--name",
+            &name,
+            "--label",
+            &format!("agentbox.run={name}"),
+            &format!("--label=agentbox.agent={}", self.config.agent),
+            &format!("--label=agentbox.title={title}"),
+            "--tmpfs=/tmp:nosuid,nodev",
+            "--env=AGENTBOX_OUT=/workspace/out",
+        ]);
+        self.apply_common_options(&mut docker);
+        let volume = &self.volume;
         let output_dir = &self.config.output_dir;
         let source = mount_source(output_dir)?;
         std::fs::create_dir_all(output_dir).map_err(|source| SandboxError::Output {
@@ -160,7 +155,7 @@ impl Sandbox {
             "--mount",
             &format!("type=bind,src={source},dst=/workspace/out,bind-recursive=disabled"),
             "--mount",
-            &format!("type=volume,src={name},dst=/workspace,volume-nocopy"),
+            &format!("type=volume,src={volume},dst=/workspace,volume-nocopy"),
         ]);
         let prepare = match self.config.workspace.mode {
             WorkspaceMode::Copy => {
@@ -177,7 +172,8 @@ impl Sandbox {
             }
         };
         if self.config.recovery.is_some() {
-            // The host executable supplies the supervisor to images that only contain the agent CLI.
+            // The host executable supplies the supervisor to images that only
+            // contain the agent CLI.
             let executable = std::env::current_exe().map_err(SandboxError::Executable)?;
             docker.arg("--mount").arg(mount(&executable, "/agentbox")?);
         }
@@ -193,21 +189,23 @@ impl Sandbox {
             "--entrypoint=/bin/sh",
             &self.config.image,
         ]);
-        log::info!("workspace volume: {name}");
-        self.start_command(&mut docker, prepare);
-        Ok(docker)
+        log::info!("workspace volume: {volume}");
+        self.append_start_args(&mut docker, prepare);
+        exec_docker(docker)
     }
 
     /// Select the provider command and optionally supervise it.
-    fn start_command(&self, docker: &mut Command, prepare: &str) {
-        // Keep prompt text out of shell syntax. Exit 75 means a clean but unfinished turn.
+    fn append_start_args(&self, docker: &mut Command, prepare: &str) {
+        // Keep prompt text out of shell syntax. Exit 75 means a clean but
+        // unfinished turn.
         const RUN: &str = r#"mkdir -p "$HOME" "$AGENTBOX_OUT"
 if [ -f "$AGENTBOX_OUT/DONE" ]; then exit 0; fi
 "$@" < /PROMPT.md || exit 1
 if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
 
-        // The shell takes the first argument after its script as $0. The placeholder
-        // keeps all supervisor settings and provider arguments available in "$@".
+        // The shell takes the first argument after its script as $0. The
+        // placeholder keeps all supervisor settings and provider arguments
+        // available in "$@".
         if let Some(policy) = &self.config.recovery {
             let mode = if policy.resume_session {
                 SessionMode::Resume
@@ -231,11 +229,13 @@ if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
             .args(self.config.agent.start_args());
     }
 
-    /// Attach the checkout and its Git database while protecting hooks and config.
+    /// Attach the checkout and its Git database while protecting hooks and
+    /// config.
     ///
     /// # Errors
     ///
-    /// Returns an error for inaccessible paths or paths that cannot be encoded for Docker.
+    /// Returns an error for inaccessible paths or paths that cannot be encoded
+    /// for Docker.
     fn mount_checkout(&self, docker: &mut Command) -> Result<(), SandboxError> {
         let workspace_dir = canonical_path(&self.config.workspace.directory)?;
         let root = mount_source(&workspace_dir)?;
@@ -257,7 +257,8 @@ if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
                 &workspace_dir.join(".git/hooks"),
                 "/workspace/project/.git/hooks",
             )?,
-            // Rootful Docker can run as a different UID from the checkout's owner.
+            // Rootful Docker can run as a different UID from the checkout's
+            // owner.
             "--env=GIT_CONFIG_COUNT=1",
             "--env=GIT_CONFIG_KEY_0=safe.directory",
             "--env=GIT_CONFIG_VALUE_0=/workspace/project",
@@ -295,8 +296,8 @@ pub fn run_name(task_dir: &Path) -> Result<String, SandboxError> {
 /// Derive the container name from the canonical task directory.
 fn container_name(task_dir: &Path) -> String {
     format!(
-        "agentbox-{}",
-        blake3::hash(task_dir.as_os_str().as_encoded_bytes())
+        "agentbox-{:x}",
+        Sha256::digest(task_dir.as_os_str().as_encoded_bytes())
     )
 }
 
@@ -322,19 +323,6 @@ fn mount_source(path: &Path) -> Result<&str, SandboxError> {
     path.to_str()
         .filter(|s| !s.contains([',', '"', '\n', '\r']))
         .ok_or_else(|| SandboxError::Mount(path.into()))
-}
-
-/// Operations on an existing run container.
-#[derive(Clone, Copy)]
-pub enum Action {
-    /// Restart a stopped container whose task is unfinished.
-    Resume,
-    /// Stop the task's container.
-    Stop,
-    /// Print captured sandbox output.
-    Logs,
-    /// Print captured sandbox output and stream new messages.
-    Follow,
 }
 
 /// Docker's recorded lifecycle details for a sandbox.
@@ -399,7 +387,8 @@ pub struct ContainerInfo {
 ///
 /// # Errors
 ///
-/// Returns an error if Docker cannot run, exceeds the time or output limit, or cannot be read.
+/// Returns an error if Docker cannot run, exceeds the time or output limit, or
+/// cannot be read.
 pub fn probe(args: &[&str]) -> io::Result<Output> {
     const TIMEOUT: Duration = Duration::from_secs(5);
     const POLL: Duration = Duration::from_millis(25);
@@ -443,11 +432,13 @@ pub fn probe(args: &[&str]) -> io::Result<Output> {
 }
 
 impl ContainerInfo {
-    /// Inspect one sandbox and verify its ownership before reading or operating on it.
+    /// Inspect one sandbox and verify its ownership before reading or operating
+    /// on it.
     ///
     /// # Errors
     ///
-    /// Returns an error if the probe fails or the response does not identify the expected run.
+    /// Returns an error if the probe fails or the response does not identify
+    /// the expected run.
     pub fn inspect(target: &str, owner: &str) -> Result<Self, SandboxError> {
         const TEMPLATE: &str = concat!(
             r#"{"id":{{json .Id}},"owner":{{json (index .Config.Labels "agentbox.run")}},"#,
@@ -472,30 +463,80 @@ impl ContainerInfo {
     ///
     /// # Errors
     ///
-    /// Returns an error if Docker cannot find the run, the ownership label
+    /// Returns an error if Docker cannot find the run or the ownership label
     /// does not match.
     pub fn for_task(task_dir: &Path) -> Result<Self, SandboxError> {
         let name = run_name(task_dir)?;
         Self::inspect(&name, &name)
     }
 
-    /// Build a management command using the immutable container ID.
+    /// Restart this container to continue unfinished work.
     ///
     /// # Errors
     ///
-    /// Returns an error if the current state does not permit resuming.
-    pub fn manage(self, action: Action) -> Result<Command, SandboxError> {
+    /// Returns an error if the container cannot be resumed or Docker cannot
+    /// start.
+    pub fn resume(self) -> Result<(), SandboxError> {
+        if !self.state.is_exited() || self.state.phase() == "done" {
+            return Err(SandboxError::Resume(self.state.phase().into()));
+        }
+        self.exec(&["start"])
+    }
+
+    /// Stop this container.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Docker cannot start.
+    pub fn stop(self) -> Result<(), SandboxError> {
+        self.exec(&["stop"])
+    }
+
+    /// Print captured output and optionally stream new messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Docker cannot start.
+    pub fn logs(self, follow: bool) -> Result<(), SandboxError> {
+        if follow {
+            self.exec(&["logs", "--follow"])
+        } else {
+            self.exec(&["logs"])
+        }
+    }
+
+    /// Replace the CLI process with Docker to operate on this container.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Docker cannot start.
+    fn exec(self, args: &[&str]) -> Result<(), SandboxError> {
         let mut docker = Command::new("docker");
-        match action {
-            Action::Resume if !self.state.is_exited() || self.state.phase() == "done" => {
-                return Err(SandboxError::Resume(self.state.phase().into()));
-            }
-            Action::Resume => docker.arg("start"),
-            Action::Stop => docker.arg("stop"),
-            Action::Logs => docker.arg("logs"),
-            Action::Follow => docker.args(["logs", "--follow"]),
-        };
-        docker.arg(self.id);
-        Ok(docker)
+        // The ID still identifies the inspected container if its name is
+        // reused.
+        docker.args(args).arg(self.id);
+        exec_docker(docker)
+    }
+}
+
+/// Replace this process so Docker receives terminal signals directly.
+///
+/// # Errors
+///
+/// Returns only if Docker cannot start.
+fn exec_docker(mut docker: Command) -> Result<(), SandboxError> {
+    Err(SandboxError::Exec(docker.exec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_name_uses_sha256_of_task_path() {
+        assert_eq!(
+            container_name(Path::new("/task")),
+            "agentbox-4eca21b357cf3f8ebc5de67275da3f45437a154e90ca86e3b7b89e427ba5ce92"
+        );
     }
 }

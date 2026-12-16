@@ -146,7 +146,8 @@ pub struct Config {
 }
 
 impl WorkspaceManifest {
-    /// Resolve the project directory and read-only references named in the manifest.
+    /// Resolve the project directory and read-only references named in the
+    /// manifest.
     ///
     /// # Errors
     ///
@@ -169,11 +170,13 @@ impl WorkspaceManifest {
 }
 
 impl Workspace {
-    /// Keep Git metadata and read-only references inside their intended mount boundaries.
+    /// Keep Git metadata and read-only references inside their intended mount
+    /// boundaries.
     ///
     /// # Errors
     ///
-    /// Returns an error for a linked or incomplete checkout, unresolved paths or overlapping references.
+    /// Returns an error for a linked or incomplete checkout, unresolved paths
+    /// or overlapping references.
     fn validate_host_checkout(&self) -> Result<(), ConfigError> {
         let git = self.directory.join(".git");
         if !fs::symlink_metadata(&git).is_ok_and(|meta| meta.is_dir())
@@ -194,13 +197,15 @@ impl Workspace {
         Ok(())
     }
 
-    /// Reject redirected output and overlap with read-only inputs before writing.
+    /// Reject redirected output and overlap with read-only inputs before
+    /// writing.
     ///
     /// # Errors
     ///
     /// Returns an error if paths cannot be resolved or the output is unsafe.
     fn output_directory(&self, task_dir: &Path, prompt: &Path) -> Result<PathBuf, ConfigError> {
-        // The task directory is canonical even when the output directory has yet to be created.
+        // The task directory is canonical even when the output directory has
+        // yet to be created.
         let output_dir = task_dir.join("out");
         if output_dir.is_symlink() || (output_dir.exists() && !output_dir.is_dir()) {
             return Err(ConfigError::Output);
@@ -211,7 +216,8 @@ impl Workspace {
                 .map(|reference| reference.directory.as_path()),
         ) {
             let input = canonical_path(path)?;
-            // Either nesting direction exposes part of a read-only input through the writable mount.
+            // Either nesting direction exposes part of a read-only input
+            // through the writable mount.
             if output_dir.starts_with(&input) || input.starts_with(&output_dir) {
                 return Err(ConfigError::Output);
             }
@@ -239,13 +245,15 @@ impl Config {
         })?;
         let agent = Agent::parse(&config.agent).ok_or(ConfigError::Agent(config.agent))?;
 
-        // Docker's swap limit is a total for RAM plus swap, so we need the RAM limit too.
+        // Docker's swap limit is a total for RAM plus swap, so we need the RAM
+        // limit too.
         if config.limits.swap_gib.is_some() && config.limits.memory_gib.is_none() {
             return Err(ConfigError::SwapWithoutMemory);
         }
 
         let image = config.image.unwrap_or_else(|| "alpine:3.23".into());
-        // A leading dash can make Docker interpret the image argument as an option.
+        // A leading dash can make Docker interpret the image argument as an
+        // option.
         if image.is_empty()
             || image.starts_with('-')
             || image.contains(char::is_whitespace)
@@ -304,7 +312,8 @@ fn resolve_references(
     task_dir: &Path,
     references: BTreeMap<String, PathBuf>,
 ) -> Result<Vec<Reference>, ConfigError> {
-    // Walk the map in sorted name order so diagnostics and Docker mount arguments stay deterministic.
+    // Walk the map in sorted name order so diagnostics and Docker mount
+    // arguments stay deterministic.
     let mut resolved = Vec::with_capacity(references.len());
     for (name, path) in references {
         if name.is_empty()

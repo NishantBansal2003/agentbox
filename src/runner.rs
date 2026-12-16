@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use uuid::Uuid;
 
 mod checkpoint;
 mod events;
@@ -82,7 +81,8 @@ impl Backoff {
         // Crashes start at one minute and double up to half an hour.
         const FIRST: u64 = 60;
         const MAX: u64 = 1800;
-        // Keep quick successes from spinning. Pause after three without progress.
+        // Keep quick successes from spinning. Pause after three without
+        // progress.
         const PAUSE: u64 = 10;
         const FAST_LIMIT: u16 = 3;
         if failed {
@@ -105,7 +105,8 @@ impl Backoff {
 }
 
 impl Runner {
-    /// Read the supervisor settings from the internal command and container environment.
+    /// Read the supervisor settings from the internal command and container
+    /// environment.
     ///
     /// # Errors
     ///
@@ -115,7 +116,8 @@ impl Runner {
             .iter()
             .map(|arg| arg.to_str().ok_or(RunnerError::Arguments))
             .collect::<Result<Vec<_>, _>>()?;
-        // The sandbox prepends supervisor settings and leaves the remaining arguments to the provider.
+        // The sandbox prepends supervisor settings and leaves the remaining
+        // arguments to the provider.
         let [attempts, timeout, mode, prompt, agent, flags @ ..] = args.as_slice() else {
             return Err(RunnerError::Arguments);
         };
@@ -137,19 +139,8 @@ impl Runner {
         })
     }
 
-    /// Resume only when the run opted in and a validated session ID is available.
-    fn command(&self, mut command: Command, session: Option<Uuid>) -> Command {
-        command.env("AGENTBOX_OUT", &self.output_dir);
-        match (self.mode, session) {
-            (SessionMode::Resume, Some(id)) => self.agent.resume(&mut command, &self.args, id),
-            _ => {
-                command.args(&self.args);
-            }
-        }
-        command
-    }
-
-    /// Run the invocation budget, keeping the last session and pending quota reset.
+    /// Run the invocation budget, keeping the last session and pending quota
+    /// reset.
     ///
     /// # Errors
     ///
@@ -166,8 +157,9 @@ impl Runner {
         let progress = self.output_dir.join("PROGRESS.md");
         let modified = || progress.metadata().and_then(|m| m.modified()).ok();
         fs::create_dir_all(&self.output_dir)?;
-        // Keep supervisor state in the workspace volume, beside the host-mounted out directory.
-        // Even fresh turns must honor a quota reset saved by an earlier invocation.
+        // Keep supervisor state in the workspace volume, beside the
+        // host-mounted out directory. Even fresh turns must honor a quota reset
+        // saved by an earlier invocation.
         let mut state = Checkpoint::load(
             self.output_dir
                 .with_file_name(format!(".{agent}-state.json")),
@@ -185,7 +177,14 @@ impl Runner {
                 "{}",
                 json!({"agentbox":"running","turn":turn,"agent":agent})
             )?;
-            let mut command = self.command(launch(), state.session());
+            let mut command = launch();
+            command.env("AGENTBOX_OUT", &self.output_dir);
+            match (self.mode, state.session()) {
+                (SessionMode::Resume, Some(id)) => self.agent.resume(&mut command, &self.args, id),
+                _ => {
+                    command.args(&self.args);
+                }
+            }
             command.stdin(File::open(&self.prompt)?);
             let outcome = process::invoke(
                 &mut command,
@@ -242,7 +241,8 @@ impl Runner {
 ///
 /// # Errors
 ///
-/// Returns an error for invalid arguments, missing paths or supervisor failures.
+/// Returns an error for invalid arguments, missing paths or supervisor
+/// failures.
 pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
     let runner = Runner::from_environment(args)?;
     Ok(runner.run(

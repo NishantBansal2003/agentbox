@@ -1,13 +1,15 @@
 //! Workspace mounts, resource limits and isolated project copies.
 
 use super::{VALID, check, failure, record_docker, run, setup};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::process::Command;
 
 #[test]
 fn start_missing_docker() {
-    // At warn level the missing Docker error is visible but the volume message is hidden.
+    // At warn level the missing Docker error is visible but the volume message
+    // is hidden.
     let home = setup();
     assert!(check(&home, VALID).status.success());
     let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
@@ -93,6 +95,16 @@ fn start_persistent_volume_identity() {
     fs::create_dir(dir.join("other")).unwrap();
     fs::write(dir.join("other/PROMPT.md"), "Other run").unwrap();
     let first = volume("run", "project");
+    let task_dir = dir.join("run");
+    let workspace_dir = task_dir.join("project");
+    let volume_key = [
+        task_dir.as_os_str().as_encoded_bytes(),
+        b"\0",
+        workspace_dir.as_os_str().as_encoded_bytes(),
+        b"\0",
+    ]
+    .concat();
+    assert_eq!(first, format!("{:x}", Sha256::digest(volume_key)));
     assert_eq!(first, volume("run/../run", "./project"));
     assert_ne!(first, volume("other", "../run/project"));
     assert_ne!(first, volume("run", "../other"));

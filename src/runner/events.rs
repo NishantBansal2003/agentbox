@@ -36,7 +36,8 @@ fn seconds(value: &Value) -> Option<u64> {
     Some(Duration::try_from_secs_f64(value.as_f64()?).ok()?.as_secs())
 }
 
-/// Accept reset times in Unix seconds. Ignore expired or millisecond timestamps.
+/// Accept reset times in Unix seconds. Ignore expired or millisecond
+/// timestamps.
 fn deadline(reset: Option<u64>, now: u64) -> u64 {
     // Allow for clock skew. Without a deadline, wait half an hour.
     const MARGIN: u64 = 120;

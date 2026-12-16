@@ -1,7 +1,7 @@
 //! Show captured output from the Agentbox sandbox.
 
 use super::CommandError;
-use crate::sandbox::Action;
+use crate::sandbox::ContainerInfo;
 use clap::Args;
 use std::path::PathBuf;
 
@@ -22,11 +22,6 @@ impl LogsArgs {
     ///
     /// Returns an error if container management or Docker startup fails.
     pub fn execute(&self) -> Result<(), CommandError> {
-        let action = if self.follow {
-            Action::Follow
-        } else {
-            Action::Logs
-        };
-        super::manage(&self.task_dir, action)
+        Ok(ContainerInfo::for_task(&self.task_dir)?.logs(self.follow)?)
     }
 }

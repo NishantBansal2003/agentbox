@@ -49,21 +49,25 @@ fn stream(
     while reader.read_until(b'\n', &mut line)? != 0 {
         writer.write_all(&line)?;
         writer.flush()?;
-        if let Ok(event) = serde_json::from_slice(&line) {
-            observe(&event)?;
-            // A generic final failure must not erase a more specific provider error.
-            if let Some(next) = events::decision(&event, now())
-                && (next != Outcome::Failed || outcome.is_none())
-            {
-                outcome = Some(next);
-            }
-        }
+        let event = serde_json::from_slice(&line);
         line.clear();
+        let Ok(event) = event else {
+            continue;
+        };
+        observe(&event)?;
+        // A generic final failure must not erase a more specific provider
+        // error.
+        if let Some(next) = events::decision(&event, now())
+            && (next != Outcome::Failed || outcome.is_none())
+        {
+            outcome = Some(next);
+        }
     }
     Ok(outcome)
 }
 
-/// Run one process group. Drain both pipes concurrently and stop leftover children.
+/// Run one process group. Drain both pipes concurrently and stop leftover
+/// children.
 ///
 /// # Errors
 ///
@@ -131,5 +135,12 @@ mod tests {
         let tail = diagnostics(input.as_slice(), &mut output).unwrap();
         assert_eq!(output, input);
         assert_eq!(tail, input[3..]);
+    }
+
+    #[test]
+    fn stream_recognizes_event_after_malformed_line() {
+        let input = b"not JSON\n{\"type\":\"turn.completed\"}\n";
+        let outcome = stream(input.as_slice(), &mut io::sink(), || 0, |_| Ok(())).unwrap();
+        assert_eq!(outcome, Some(Outcome::Success));
     }
 }

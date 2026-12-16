@@ -106,6 +106,9 @@ tools can read the saved login. Login runs without your project,
 references, prompt or host credentials. Credentials persist in a separate
 Docker volume per run, source and provider.
 
+Agentbox derives Docker container and volume names from task and workspace
+paths using SHA-256.
+
 ## Run and monitor
 
 ```sh

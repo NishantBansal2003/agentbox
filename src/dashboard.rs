@@ -97,7 +97,8 @@ impl Summary {
                 }
             }
             Some("result" | "turn.completed") => {
-                // Claude's per-model totals and aggregate usage cover the same turn.
+                // Claude's per-model totals and aggregate usage cover the same
+                // turn.
                 if let Some(models) = e["modelUsage"].as_object().filter(|m| !m.is_empty()) {
                     for (model, usage) in models {
                         self.add(model.clone(), usage);
@@ -334,7 +335,6 @@ fn response(
 /// A local view of all sandboxes or the sandbox for one task.
 pub struct Dashboard {
     filter: String,
-    once: bool,
 }
 
 impl Dashboard {
@@ -343,21 +343,22 @@ impl Dashboard {
     /// # Errors
     ///
     /// Returns an error if the task directory cannot be resolved.
-    pub fn new(task_dir: Option<&Path>, once: bool) -> Result<Self, DashboardError> {
+    pub fn new(task_dir: Option<&Path>) -> Result<Self, DashboardError> {
         let name = task_dir.map(sandbox::run_name).transpose()?;
         let filter = name.map_or_else(
             || "label=agentbox.run".into(),
             |name| format!("label=agentbox.run={name}"),
         );
-        Ok(Self { filter, once })
+        Ok(Self { filter })
     }
 
     /// Gather only containers owned by Agentbox.
     ///
     /// # Errors
     ///
-    /// Returns an error when Docker cannot list runs or cannot start an inspection.
-    fn page(&self) -> Result<String, DashboardError> {
+    /// Returns an error when Docker cannot list runs or cannot start an
+    /// inspection.
+    fn page(&self, once: bool) -> Result<String, DashboardError> {
         let list = Command::new("docker")
             .args([
                 "ps",
@@ -373,7 +374,7 @@ impl Dashboard {
         if !list.status.success() {
             return Err(DashboardError::ListFailed);
         }
-        let mut html = header(self.once);
+        let mut html = header(once);
         let mut empty = true;
         for row in String::from_utf8_lossy(&list.stdout).lines() {
             let mut fields = row.split_whitespace();
@@ -398,23 +399,28 @@ impl Dashboard {
         Ok(html)
     }
 
-    /// Serve a fixed, read-only dashboard on loopback or print a single snapshot.
+    /// Print one HTML snapshot of the selected sandboxes.
     ///
     /// # Errors
     ///
-    /// Returns an error if the local listener is unavailable or
-    /// Docker cannot render a snapshot.
-    pub fn display(&self) -> Result<(), DashboardError> {
-        if self.once {
-            println!("{}", self.page()?);
-            return Ok(());
-        }
+    /// Returns an error if Docker cannot render a snapshot.
+    pub fn print_snapshot(&self) -> Result<(), DashboardError> {
+        println!("{}", self.page(true)?);
+        Ok(())
+    }
+
+    /// Serve a read-only dashboard on loopback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the local listener is unavailable.
+    pub fn serve(&self) -> Result<(), DashboardError> {
         let server =
             Server::http(ADDRESS).map_err(|error| DashboardError::Listen(error.to_string()))?;
         log::info!("Agentbox dashboard at http://{ADDRESS}/");
         for request in server.incoming_requests() {
             let response = response(request.method(), request.url(), request.headers(), || {
-                self.page().unwrap_or_else(|e| escape(&e.to_string()))
+                self.page(false).unwrap_or_else(|e| escape(&e.to_string()))
             });
             if let Err(error) = request.respond(response) {
                 log::debug!("could not send dashboard response: {error}");

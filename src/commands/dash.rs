@@ -8,7 +8,8 @@ use std::path::PathBuf;
 /// Live and snapshot run dashboards.
 #[derive(Debug, Args)]
 pub struct DashArgs {
-    /// Task directory to display. Omit it to show all existing Agentbox sandboxes.
+    /// Task directory to display. Omit it to show all existing Agentbox
+    /// sandboxes.
     task_dir: Option<PathBuf>,
     /// Print an HTML snapshot and exit.
     #[arg(long)]
@@ -22,7 +23,13 @@ impl DashArgs {
     ///
     /// Returns an error if the dashboard cannot be served or printed.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Ok(Dashboard::new(self.task_dir.as_deref(), self.once)?.display()?)
+        let dashboard = Dashboard::new(self.task_dir.as_deref())?;
+        if self.once {
+            dashboard.print_snapshot()?;
+        } else {
+            dashboard.serve()?;
+        }
+        Ok(())
     }
 }
 

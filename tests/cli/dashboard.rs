@@ -6,7 +6,8 @@ use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn dash_retained_runs() {
-    // Only owned runs belong in the snapshot. State and title can both contain pipes.
+    // Only owned runs belong in the snapshot. State and title can both contain
+    // pipes.
     let home = setup();
     let docker = home.path().join("docker");
     fs::write(
@@ -88,7 +89,8 @@ fn dash_missing_run() {
 
 #[test]
 fn dash_docker_missing() {
-    // A snapshot reports which Docker operation failed when Docker is unavailable.
+    // A snapshot reports which Docker operation failed when Docker is
+    // unavailable.
     let home = setup();
     let output = run(&home, &["dash", "--once"]);
     let error = std::process::Command::new(home.path().join("docker"))

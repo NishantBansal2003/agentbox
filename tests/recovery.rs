@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn supervise_recovers_session_from_checkpoint() {
-    // Reuse a saved session, but start fresh after interrupted checkpoint writes.
+    // Reuse a saved session, but start fresh after interrupted checkpoint
+    // writes.
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     symlink("/bin/sh", dir.join("claude")).unwrap();

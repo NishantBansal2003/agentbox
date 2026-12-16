@@ -21,7 +21,8 @@ impl HealthArgs {
     ///
     /// # Errors
     ///
-    /// Returns an error if the sandbox cannot be inspected or the report cannot be written.
+    /// Returns an error if the sandbox cannot be inspected or the report cannot
+    /// be written.
     pub fn execute(&self) -> Result<(), CommandError> {
         Ok(diagnostics::health(
             &self.task_dir,

@@ -48,6 +48,7 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Document error and panic conditions, including on private functions.
   Explain non-obvious decisions in short, complete sentences. Omit
   comments that repeat the code.
+- Wrap source comments at 80 columns, including indentation and comment markers.
 - Update documentation alongside code. Describe only what exists.
   Keep design proposals out of usage instructions.
 

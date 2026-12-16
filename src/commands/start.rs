@@ -1,7 +1,8 @@
 //! Start work in a background sandbox.
 
 use super::CommandError;
-use crate::sandbox::Mode;
+use crate::config::Config;
+use crate::sandbox::Sandbox;
 use clap::Args;
 use std::path::PathBuf;
 
@@ -19,6 +20,7 @@ impl StartArgs {
     ///
     /// Returns an error if validation, container setup or Docker startup fails.
     pub fn execute(&self) -> Result<(), CommandError> {
-        super::run_in_sandbox(&self.task_dir, Mode::Start)
+        let config = Config::load(&self.task_dir)?;
+        Ok(Sandbox::new(config)?.start()?)
     }
 }

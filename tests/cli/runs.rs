@@ -124,7 +124,8 @@ printf '{"id":"run-id","owner":"%s","agent":"claude","title":"","state":{"Status
 
 #[test]
 fn start_completion_marker() {
-    // Run the container's shell script locally with a harmless stand-in for the CLI.
+    // Run the container's shell script locally with a harmless stand-in for the
+    // CLI.
     let home = setup();
     let dir = home.path();
     record_docker(dir);
@@ -156,7 +157,8 @@ fn start_completion_marker() {
 
 #[test]
 fn login_shares_provider_home_with_start() {
-    // Login shares only the selected agent's home with its background container.
+    // Login shares only the selected agent's home with its background
+    // container.
     let home = setup();
     record_docker(home.path());
     let args = |action| {

@@ -74,24 +74,18 @@ impl Evidence {
         if let Some(phase) = event["agentbox"].as_str() {
             self.phase = Some(phase.into());
             self.until = event["until"].as_u64();
-            let problem = match phase {
+            self.last_problem = match phase {
                 "login_required" => Some(Problem::Login),
                 "limited" | "waiting_for_limit" => Some(Problem::Quota),
                 "turn_timeout" => Some(Problem::Timeout),
                 "turn_failed" => Some(Problem::Failed),
                 "stalled" => Some(Problem::Stalled),
-                "done" => {
-                    self.last_problem = None;
-                    return;
-                }
-                _ => None,
+                "done" => None,
+                _ => self.last_problem,
             };
-            if problem.is_some() {
-                self.last_problem = problem;
-            }
             return;
         }
-        let problem = match runner::decision(event, now()) {
+        self.last_problem = match runner::decision(event, now()) {
             Some(Outcome::Login) => Some(Problem::Login),
             Some(Outcome::Limited(until)) => {
                 self.until = Some(until);
@@ -102,15 +96,9 @@ impl Evidence {
             {
                 Some(Problem::Failed)
             }
-            Some(Outcome::Success) => {
-                self.last_problem = None;
-                return;
-            }
-            _ => None,
+            Some(Outcome::Success) => None,
+            _ => self.last_problem,
         };
-        if problem.is_some() {
-            self.last_problem = problem;
-        }
     }
 
     /// Describe the latest known problem for display on the dashboard.
@@ -222,12 +210,13 @@ impl Recent {
                 continue;
             };
             recent.has_output = true;
-            if let Ok(event) = serde_json::from_str::<Value>(text) {
-                if event["agentbox"].is_null() && event["type"].is_string() {
-                    recent.last_agent_output_at = Some(timestamp.into());
-                }
-                recent.evidence.observe(&event);
+            let Ok(event) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            if event["agentbox"].is_null() && event["type"].is_string() {
+                recent.last_agent_output_at = Some(timestamp.into());
             }
+            recent.evidence.observe(&event);
         }
         Ok(recent)
     }
@@ -325,16 +314,7 @@ impl Report {
         let current_time = now();
         if report.state.is_running() {
             report.sample_resources();
-            let expected_wait = log
-                .as_ref()
-                .is_some_and(|log| log.evidence.waiting(current_time));
-            if !expected_wait
-                && report
-                    .progress_modified_unix_seconds
-                    .is_none_or(|at| current_time.saturating_sub(at) >= QUIET_SECONDS)
-            {
-                report.check_silence(current_time, log.as_ref());
-            }
+            report.check_silence(current_time, log.as_ref());
         }
         if report.state.oom_killed || report.saw_oom(current_time) {
             report.findings.push(Finding {
@@ -435,6 +415,13 @@ impl Report {
         let Some(log) = log else {
             return;
         };
+        if log.evidence.waiting(current_time)
+            || self
+                .progress_modified_unix_seconds
+                .is_some_and(|at| current_time.saturating_sub(at) < QUIET_SECONDS)
+        {
+            return;
+        }
         if !log.has_output {
             self.findings.push(Finding {
                 kind: "activity-unavailable",
@@ -446,21 +433,20 @@ impl Report {
         }
         let since = current_time.saturating_sub(QUIET_SECONDS).to_string();
         match sandbox::probe(&["logs", "--since", &since, "--tail", "1", &self.container_id]) {
-            Ok(result) if result.status.success() => {
-                if result.stdout.is_empty() && result.stderr.is_empty() {
-                    self.findings.push(Finding {
-                        kind: "possible-stall",
-                        detail: format!(
-                            "No container output or progress updates for {QUIET_SECONDS} seconds"
-                        ),
-                        next: "Check whether a long-running tool is still making progress.",
-                    });
-                }
-            }
-            Ok(_) => self.unavailable(
+            Ok(result) if !result.status.success() => self.unavailable(
                 "Recent activity check",
                 &io::Error::other("Docker logs unavailable"),
             ),
+            Ok(result) if result.stdout.is_empty() && result.stderr.is_empty() => {
+                self.findings.push(Finding {
+                    kind: "possible-stall",
+                    detail: format!(
+                        "No container output or progress updates for {QUIET_SECONDS} seconds"
+                    ),
+                    next: "Check whether a long-running tool is still making progress.",
+                });
+            }
+            Ok(_) => {}
             Err(error) => self.unavailable("Recent activity check", &error),
         }
     }
@@ -558,7 +544,8 @@ impl Report {
 ///
 /// # Errors
 ///
-/// Returns an error if the sandbox cannot be identified or the report cannot be written.
+/// Returns an error if the sandbox cannot be identified or the report cannot be
+/// written.
 pub fn health(task_dir: &Path, json: bool, writer: impl Write) -> Result<(), HealthError> {
     let report = Report::collect(task_dir, ContainerInfo::for_task(task_dir)?);
     Ok(report.write(json, writer)?)
@@ -568,6 +555,27 @@ pub fn health(task_dir: &Path, json: bool, writer: impl Write) -> Result<(), Hea
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn check_silence_checks_progress_at_quiet_cutoff() {
+        let current_time = QUIET_SECONDS * 2;
+        let mut report = Report {
+            container_id: "run-id".into(),
+            phase: "running".into(),
+            state: serde_json::from_value(json!({"Status": "running"})).unwrap(),
+            resources: None,
+            last_agent_output_at: None,
+            progress_modified_unix_seconds: Some(current_time - QUIET_SECONDS),
+            retry_at_unix_seconds: None,
+            blockers: None,
+            findings: Vec::new(),
+        };
+
+        report.check_silence(current_time, Some(&Recent::default()));
+
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, "activity-unavailable");
+    }
 
     #[test]
     fn waiting_ends_at_deadline() {
