@@ -23,6 +23,7 @@ fn supervise_checkpoint_compatibility() {
     ] {
         fs::write(dir.join(".claude-state.json"), state).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
+            .env_remove("RUST_LOG")
             .current_dir(dir)
             .env("HOME", dir.join("home"))
             .env("PATH", dir)
@@ -72,6 +73,7 @@ fn supervise_invalid_arguments() {
         &["1", "5", "fresh", "prompt", "other"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
+            .env_remove("RUST_LOG")
             .current_dir(root.path())
             .env("AGENTBOX_OUT", root.path().join("out"))
             .env("HOME", root.path().join("home"))
@@ -80,6 +82,9 @@ fn supervise_invalid_arguments() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
-        assert_eq!(output.stderr, b"error: invalid recovery arguments\n");
+        assert_eq!(
+            output.stderr,
+            b"ERROR [agentbox::commands] invalid recovery arguments\n"
+        );
     }
 }

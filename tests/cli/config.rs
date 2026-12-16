@@ -55,12 +55,12 @@ fn check_missing_or_wrong_file_type() {
         let output = check(&home, &VALID.replace("project", path));
         assert_eq!(
             failure(&output),
-            format!("error: workspace is not an accessible directory: job/{path}\n")
+            format!("workspace is not an accessible directory: job/{path}\n")
         );
     }
     let prompt = dir.join("PROMPT.md");
     fs::remove_file(&prompt).unwrap();
-    let expected = "error: prompt is not an accessible file: job/PROMPT.md\n";
+    let expected = "prompt is not an accessible file: job/PROMPT.md\n";
     assert_eq!(failure(&check(&home, VALID)), expected);
     fs::create_dir(prompt).unwrap();
     assert_eq!(failure(&check(&home, VALID)), expected);
@@ -87,7 +87,7 @@ fn check_invalid_limits() {
     let output = check(&home, &format!("{VALID}\n[limits]\nswap_gib = 0"));
     assert_eq!(
         failure(&output),
-        "error: limits.swap_gib requires limits.memory_gib\n"
+        "limits.swap_gib requires limits.memory_gib\n"
     );
 }
 

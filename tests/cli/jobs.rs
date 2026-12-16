@@ -84,7 +84,7 @@ fi
         if matches!(status, "running" | "done") {
             assert_eq!(
                 failure(&resume),
-                format!("error: cannot resume a job in state {status}\n")
+                format!("cannot resume a job in state {status}\n")
             );
         } else {
             assert_eq!(resume.stdout, b"start job-id\n");
@@ -160,7 +160,7 @@ fn login_hosted_job() {
     assert!(check(&home, VALID).status.success());
     assert_eq!(
         failure(&run(&home, &["login", "job"])),
-        "error: login requires hosted = true in job.toml\n"
+        "login requires hosted = true in job.toml\n"
     );
     for (agent, command) in [("claude", "auth\nlogin"), ("codex", "login\n--device-auth")] {
         let manifest = format!(

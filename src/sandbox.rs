@@ -153,7 +153,7 @@ pub fn run(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, SandboxE
         }
         Mode::Persist | Mode::Start => {
             let name = volume_name(dir, &job.workspace)?;
-            eprintln!("workspace volume: {name}");
+            log::info!("workspace volume: {name}");
             docker.arg("--mount").arg(format!(
                 "type=volume,src={name},dst=/workspace,volume-nocopy"
             ));

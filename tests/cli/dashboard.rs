@@ -70,6 +70,6 @@ fn dash_missing_job() {
     let error = fs::canonicalize(home.path().join("missing")).unwrap_err();
     assert_eq!(
         failure(&output),
-        format!("error: cannot resolve missing: {error}\n")
+        format!("cannot resolve missing: {error}\n")
     );
 }

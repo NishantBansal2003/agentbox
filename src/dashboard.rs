@@ -358,7 +358,7 @@ pub fn serve(dir: Option<&Path>, once: bool) -> io::Result<()> {
         return Ok(());
     }
     let server = Server::http(ADDRESS).map_err(io::Error::other)?;
-    eprintln!("Agentbox dashboard at http://{ADDRESS}/");
+    log::info!("Agentbox dashboard at http://{ADDRESS}/");
     for request in server.incoming_requests() {
         let response = response(request.method(), request.url(), request.headers(), || {
             page(name.as_deref(), once).unwrap_or_else(|e| escape(&e.to_string()))

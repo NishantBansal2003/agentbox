@@ -27,7 +27,7 @@ mod tests {
     use clap::Parser;
 
     use super::*;
-    use crate::Cli;
+    use crate::{Cli, Commands};
 
     #[test]
     fn parse_provider_flags() {
@@ -40,10 +40,12 @@ mod tests {
             "codex",
             "exec",
             "--json",
+            "--help",
             "-",
         ];
         let input = ["agentbox", "__run"].into_iter().chain(args);
-        let Cli::Supervise(SuperviseArgs { args: actual }) = Cli::try_parse_from(input).unwrap()
+        let Commands::Supervise(SuperviseArgs { args: actual }) =
+            Cli::try_parse_from(input).unwrap().command
         else {
             panic!("__run must select the supervisor");
         };

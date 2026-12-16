@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
 use crate::commands::{DashArgs, JobArgs, LogsArgs, ShellArgs, SuperviseArgs};
 use crate::sandbox::{Action, Mode};
@@ -13,10 +13,19 @@ mod dashboard;
 mod runner;
 mod sandbox;
 
-/// Run coding agents in local Docker containers.
 #[derive(Debug, Parser)]
-#[command(disable_help_subcommand = true)]
-enum Cli {
+#[command(
+    name = "agentbox",
+    version,
+    about = "Run coding agents in local Docker containers"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
     /// Validate job settings and paths.
     Check(JobArgs),
     /// Sign in to the provider for a hosted job.
@@ -40,28 +49,19 @@ enum Cli {
 }
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
-        Ok(cli) => cli,
-        Err(error) if error.use_stderr() => return usage(),
-        Err(help) => help.exit(),
-    };
-    match cli {
-        Cli::Check(job) => job.check(),
-        Cli::Login(job) => job.run(Mode::Login),
-        Cli::Start(job) => job.run(Mode::Start),
-        Cli::Stop(job) => job.manage(Action::Stop),
-        Cli::Resume(job) => job.manage(Action::Resume),
-        Cli::Status(job) => job.manage(Action::Status),
-        Cli::Logs(args) => args.execute(),
-        Cli::Shell(args) => args.execute(),
-        Cli::Dash(args) => args.execute(),
-        Cli::Supervise(args) => args.execute(),
-    }
-}
+    simple_logger::init_with_env().expect("Failed to initialize logger");
 
-fn usage() -> ExitCode {
-    eprintln!(
-        "usage: agentbox <check|login|start|stop|resume|status> <job-directory>\n       agentbox dash [--once] [job-directory]\n       agentbox logs [-f|--follow] <job-directory>\n       agentbox shell [--copy|--persist] <job-directory>"
-    );
-    ExitCode::from(2)
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Check(job) => job.check(),
+        Commands::Login(job) => job.run(Mode::Login),
+        Commands::Start(job) => job.run(Mode::Start),
+        Commands::Stop(job) => job.manage(Action::Stop),
+        Commands::Resume(job) => job.manage(Action::Resume),
+        Commands::Status(job) => job.manage(Action::Status),
+        Commands::Logs(args) => args.execute(),
+        Commands::Shell(args) => args.execute(),
+        Commands::Dash(args) => args.execute(),
+        Commands::Supervise(args) => args.execute(),
+    }
 }

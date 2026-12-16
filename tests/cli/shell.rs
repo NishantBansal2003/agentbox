@@ -7,11 +7,17 @@ use super::{VALID, check, failure, job, record_docker, run};
 
 #[test]
 fn shell_missing_docker() {
-    // The test PATH contains no Docker executable.
+    // At warn level the missing Docker error is visible but the volume message is hidden.
     let home = job();
     assert!(check(&home, VALID).status.success());
-    let output = run(&home, &["shell", "job"]);
-    assert!(failure(&output).starts_with("error: cannot start docker: "));
+    let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
+        .current_dir(home.path())
+        .env("PATH", home.path())
+        .env("RUST_LOG", "warn")
+        .args(["shell", "--persist", "job"])
+        .output()
+        .unwrap();
+    assert!(failure(&output).starts_with("cannot start docker: "));
 }
 
 #[test]
@@ -101,7 +107,7 @@ fn shell_persistent_volume_identity() {
         let stderr = String::from_utf8(output.stderr).unwrap();
         let name = stderr
             .trim()
-            .strip_prefix("workspace volume: agentbox-")
+            .strip_prefix("INFO  [agentbox::sandbox] workspace volume: agentbox-")
             .unwrap();
         let args = String::from_utf8(output.stdout).unwrap();
         assert!(args.contains(&format!(

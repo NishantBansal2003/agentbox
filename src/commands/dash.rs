@@ -32,14 +32,15 @@ mod tests {
     use clap::Parser;
 
     use super::*;
-    use crate::Cli;
+    use crate::{Cli, Commands};
 
     #[test]
     fn parse_live_dashboard() {
         // Check both live views without opening a listener.
         for expected in [None, Some("job")] {
             let args = ["agentbox", "dash"].into_iter().chain(expected);
-            let Cli::Dash(DashArgs { dir, once }) = Cli::try_parse_from(args).unwrap() else {
+            let Commands::Dash(DashArgs { dir, once }) = Cli::try_parse_from(args).unwrap().command
+            else {
                 panic!("dash must select the dashboard");
             };
             assert!(!once);

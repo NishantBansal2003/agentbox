@@ -15,8 +15,8 @@ pub use logs::LogsArgs;
 pub use shell::ShellArgs;
 pub use supervise::SuperviseArgs;
 
-/// Report a command failure once using the CLI's stable error format.
+/// Log a command failure and return its exit status.
 fn failure(error: impl Display) -> ExitCode {
-    eprintln!("error: {error}");
+    log::error!("{error}");
     ExitCode::FAILURE
 }
