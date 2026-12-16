@@ -26,7 +26,7 @@ struct Job {
 /// Bounded retries for a background job.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Recovery {
+pub struct Recovery {
     /// Maximum invocations per start or manual resume.
     pub attempts: NonZeroU16,
     /// Wall-clock budget for each individual invocation.
@@ -39,7 +39,7 @@ pub(super) struct Recovery {
 /// Optional Docker resource limits for a job.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Limits {
+pub struct Limits {
     /// Physical memory allowance in GiB.
     pub memory_gib: Option<NonZeroU16>,
     /// Additional swap space in GiB.
@@ -59,7 +59,7 @@ struct Workspace {
 }
 
 #[derive(Debug, Error)]
-pub(super) enum Error {
+pub enum Error {
     #[error("cannot read {0}: {1}")]
     Read(PathBuf, #[source] io::Error),
     #[error("invalid {0}: {1}")]
@@ -85,7 +85,7 @@ pub(super) enum Error {
 }
 
 /// Validated inputs for a sandbox.
-pub(super) struct CheckedJob {
+pub struct CheckedJob {
     /// Agent CLI selected for this job.
     pub agent: String,
     /// Allow the agent to use the network and its own provider login.
@@ -110,7 +110,7 @@ pub(super) struct CheckedJob {
 ///
 /// Returns an error for an unreadable or invalid manifest, an unresolved
 /// workspace directory or a missing prompt file.
-pub(super) fn check(dir: &Path) -> Result<CheckedJob, Error> {
+pub fn check(dir: &Path) -> Result<CheckedJob, Error> {
     let manifest = dir.join("job.toml");
     let text = fs::read_to_string(&manifest).map_err(|e| Error::Read(manifest.clone(), e))?;
     let job: Job = toml::from_str(&text).map_err(|e| Error::Parse(manifest, e))?;

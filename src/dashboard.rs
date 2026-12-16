@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use serde_json::Value;
+use serde_json::{Deserializer, Value};
 use tiny_http::{Header, Method, Response, Server};
 
 use crate::sandbox;
@@ -195,12 +195,57 @@ fn card(title: &str, agent: &str, status: &str, data: &Summary) -> String {
     html
 }
 
+/// Read the JSON state before splitting labels. Both state and title can contain pipes.
+/// Return None for malformed JSON or missing fields.
+fn parse_inspect(text: &str) -> Option<(Value, &str, &str)> {
+    let mut states = Deserializer::from_str(text).into_iter::<Value>();
+    let state = states.next()?.ok()?;
+    let labels = text.get(states.byte_offset()..)?.strip_prefix('|')?;
+    let (agent, title) = labels.split_once('|')?;
+    Some((state, agent, title))
+}
+
+/// Build the page header without rewriting any job content.
+fn header(once: bool) -> String {
+    // Refresh live views every 15 seconds. Saved snapshots stay static.
+    const REFRESH_SECONDS: u64 = 15;
+    const STYLE: &str = r"
+body{font:16px/1.6 system-ui,sans-serif;background:#f4f6f8;color:#172534;margin:0}
+main{max-width:960px;margin:auto;padding:4vw}
+header{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap}
+h1,h2{letter-spacing:-.035em;margin:.4rem 0}
+article{background:white;border:1px solid #dae2e7;margin:20px 0;padding:24px;border-radius:14px;overflow:auto}
+small,b{color:#05675e}small{font-weight:700;text-transform:uppercase;letter-spacing:.1em}
+table{width:100%;text-align:right;font-variant-numeric:tabular-nums;border-collapse:collapse;margin-top:16px}
+td,th{border-top:1px solid #dbe5eb;padding:10px 4px}td:first-child,th:first-child{text-align:left}
+th,span,p{color:#536778;font-size:14px}
+";
+    let (refresh, label) = if once {
+        (String::new(), "Snapshot".to_owned())
+    } else {
+        (
+            format!(r#"<meta http-equiv="refresh" content="{REFRESH_SECONDS}">"#),
+            format!("Refreshes every {REFRESH_SECONDS} seconds"),
+        )
+    };
+    format!(
+        r#"<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{refresh}
+<title>Agentbox · Jobs</title>
+<style>{STYLE}</style>
+<main><header><h1>Agentbox jobs</h1><span>Retained logs · {label}</span></header>
+"#
+    )
+}
+
 /// Gather only containers owned by Agentbox.
 ///
 /// # Errors
 ///
 /// Returns an error when the Docker daemon cannot list jobs.
-fn page(name: Option<&str>) -> io::Result<String> {
+fn page(name: Option<&str>, once: bool) -> io::Result<String> {
     let filter = name.map_or_else(
         || "label=agentbox.job".into(),
         |n| format!("label=agentbox.job={n}"),
@@ -219,7 +264,7 @@ fn page(name: Option<&str>) -> io::Result<String> {
     if !list.status.success() {
         return Err(io::Error::other("cannot list Docker jobs"));
     }
-    let mut html = include_str!("dashboard.html").to_owned();
+    let mut html = header(once);
     let mut empty = true;
     for row in String::from_utf8_lossy(&list.stdout).lines() {
         let fields: Vec<_> = row.split_whitespace().collect();
@@ -237,29 +282,20 @@ fn page(name: Option<&str>) -> io::Result<String> {
             continue;
         }
         let text = String::from_utf8_lossy(&info.stdout);
-        let mut parts = text.trim().splitn(3, '|');
-        let Ok(state) = serde_json::from_str::<Value>(parts.next().unwrap_or_default()) else {
+        let Some((state, agent, title)) = parse_inspect(text.trim()) else {
             continue;
         };
-        let agent = parts.next().unwrap_or_default();
-        let title = parts.next().filter(|s| !s.is_empty()).unwrap_or(container);
+        let title = if title.is_empty() { container } else { title };
         let status = sandbox::phase(
             state["Status"].as_str().unwrap_or("unknown"),
-            &state["ExitCode"].to_string(),
+            state["ExitCode"].as_u64(),
             state["OOMKilled"].as_bool().unwrap_or(false),
         );
-        match summary(id) {
-            Ok(data) => html.push_str(&card(title, agent, status, &data)),
-            Err(_) => html.push_str(&card(
-                title,
-                agent,
-                status,
-                &Summary {
-                    activity: "logs unavailable".into(),
-                    ..Summary::default()
-                },
-            )),
-        }
+        let data = summary(id).unwrap_or_else(|_| Summary {
+            activity: "logs unavailable".into(),
+            ..Summary::default()
+        });
+        html.push_str(&card(title, agent, status, &data));
         empty = false;
     }
     if empty {
@@ -304,20 +340,17 @@ fn response(
 /// # Errors
 ///
 /// Returns an error if the job path or local listener is unavailable.
-pub(super) fn serve(dir: Option<&Path>, once: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
+pub fn serve(dir: Option<&Path>, once: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
     let name = dir.map(sandbox::job_name).transpose()?;
     if once {
-        let snapshot = page(name.as_deref())?
-            .replace(r#"<meta http-equiv="refresh" content="15">"#, "")
-            .replace("Refreshes every 15 seconds", "Snapshot");
-        println!("{snapshot}");
+        println!("{}", page(name.as_deref(), once)?);
         return Ok(());
     }
     let server = Server::http(ADDRESS)?;
     eprintln!("Agentbox dashboard at http://{ADDRESS}/");
     for request in server.incoming_requests() {
         let response = response(request.method(), request.url(), request.headers(), || {
-            page(name.as_deref()).unwrap_or_else(|e| escape(&e.to_string()))
+            page(name.as_deref(), once).unwrap_or_else(|e| escape(&e.to_string()))
         });
         let _ = request.respond(response);
     }
@@ -329,6 +362,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn header_refresh_policy() {
+        // Only a live dashboard should reload itself.
+        let live = header(false);
+        assert!(live.contains(r#"<meta http-equiv="refresh" content="15">"#));
+        assert!(live.contains("Retained logs · Refreshes every 15 seconds"));
+        let snapshot = header(true);
+        assert!(!snapshot.contains("http-equiv"));
+        assert!(snapshot.contains("Retained logs · Snapshot"));
+    }
+
+    #[test]
+    fn parse_inspect_invalid_fields() {
+        // A partial state or missing delimiter cannot identify a job.
+        for text in ["", "{", "{bad}|claude|job", "{}claude|job", "{}|claude"] {
+            assert_eq!(parse_inspect(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn response_dashboard_requests() {

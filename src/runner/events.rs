@@ -1,0 +1,116 @@
+//! Interpret provider control events without classifying transcript text.
+
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use regex::Regex;
+use serde_json::Value;
+use uuid::Uuid;
+
+/// Result of one agent invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The provider completed a turn.
+    Success,
+    /// The provider or process failed.
+    Failed,
+    /// The user must sign in again.
+    Login,
+    /// Retry after this Unix timestamp.
+    Limited(u64),
+}
+
+/// Only session initialization events can supply a resume argument.
+pub fn session(event: &Value) -> Option<Uuid> {
+    let id = match event["type"].as_str()? {
+        "thread.started" => &event["thread_id"],
+        "system" if event["subtype"] == "init" => &event["session_id"],
+        _ => return None,
+    };
+    id.as_str()?.parse().ok()
+}
+
+/// Providers may report fractional Unix seconds.
+fn seconds(value: &Value) -> Option<u64> {
+    Some(Duration::try_from_secs_f64(value.as_f64()?).ok()?.as_secs())
+}
+
+/// Accept reset times in Unix seconds. Ignore expired or millisecond timestamps.
+fn deadline(reset: Option<u64>, now: u64) -> u64 {
+    // Allow for clock skew. Without a deadline, wait half an hour.
+    const MARGIN: u64 = 120;
+    const FALLBACK: u64 = 1800;
+    match reset {
+        Some(time) if time > now && u32::try_from(time).is_ok() => time + MARGIN,
+        _ => now + FALLBACK,
+    }
+}
+
+/// Classify a failed provider result or the end of a failed process's stderr.
+///
+/// # Panics
+///
+/// Panics if the built-in reset timestamp expression is invalid.
+pub fn classify(message: &str, reset: Option<&Value>, now: u64) -> Outcome {
+    static RESET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:limit reached\||resets_at[=: ]+)([0-9]{10})\b")
+            .expect("the provider reset expression must compile")
+    });
+    let text = message.to_ascii_lowercase().replace('_', " ");
+    let contains = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
+    if contains(&[
+        "authentication failed",
+        "not logged in",
+        "invalid api key",
+        "please run /login",
+        "token expired",
+        "unauthorized",
+        "login required",
+    ]) {
+        return Outcome::Login;
+    }
+    if contains(&[
+        "usage limit",
+        "rate limit",
+        "quota exceeded",
+        "hit your limit",
+        "limit reached|",
+        "too many requests",
+        "out of extra usage",
+    ]) {
+        let time = match reset {
+            None | Some(Value::Null) => RESET.captures(message).and_then(|m| m[1].parse().ok()),
+            Some(value) => seconds(value),
+        };
+        return Outcome::Limited(deadline(time, now));
+    }
+    Outcome::Failed
+}
+
+/// Extract a provider decision from a structured control event.
+pub fn decision(event: &Value, now: u64) -> Option<Outcome> {
+    match event["type"].as_str()? {
+        "rate_limit_event" => {
+            let info = &event["rate_limit_info"];
+            (info["status"] == "rejected")
+                .then(|| Outcome::Limited(deadline(seconds(&info["resetsAt"]), now)))
+        }
+        "turn.completed" => Some(Outcome::Success),
+        "result" if event["is_error"] != true => Some(Outcome::Success),
+        "error" | "turn.failed" | "result" => {
+            let error = event.get("error").filter(|v| !v.is_null()).unwrap_or(event);
+            let message = format!(
+                "{} {} {}",
+                error["code"].as_str().unwrap_or_default(),
+                error
+                    .as_str()
+                    .or_else(|| error["message"].as_str())
+                    .unwrap_or_default(),
+                event["result"].as_str().unwrap_or_default()
+            );
+            let reset = error.get("resets_at").or_else(|| event.get("resets_at"));
+            Some(classify(&message, reset, now))
+        }
+        _ => None,
+    }
+}

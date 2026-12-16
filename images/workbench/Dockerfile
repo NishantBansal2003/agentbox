@@ -1,7 +1,7 @@
-FROM python:3.13-slim-bookworm
+FROM debian:trixie-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates \
+    && apt-get install -y --no-install-recommends git ca-certificates libgcc-s1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --chmod=0755 claude codex /usr/local/bin/

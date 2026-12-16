@@ -1,0 +1,85 @@
+//! Exercise the container entry point without Docker or provider credentials.
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+#[test]
+fn supervise_checkpoint_compatibility() {
+    // Reuse a saved session, but start fresh after interrupted checkpoint writes.
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    symlink("/bin/sh", dir.join("claude")).unwrap();
+    fs::write(dir.join("prompt"), "literal $HOME\n").unwrap();
+    let session = "b0043530-ee60-4cd2-9d06-871d2be1b637";
+    let saved = json!({"session": session, "reset": 1}).to_string();
+    for (state, args) in [
+        (saved.as_str(), format!("--resume {session}")),
+        ("[]", String::new()),
+        ("{\"session\":", String::new()),
+        (r#"{"session":"--help"}"#, String::new()),
+    ] {
+        fs::write(dir.join(".claude-state.json"), state).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
+            .current_dir(dir)
+            .env("HOME", dir.join("home"))
+            .env("PATH", dir)
+            .env("AGENTBOX_OUT", dir.join("out"))
+            .args([
+                "__run",
+                "1",
+                "5",
+                "resume",
+                "prompt",
+                "claude",
+                "-ec",
+                r#"read -r task
+test "$task" = 'literal $HOME'
+echo "$*" >&2
+echo '{broken'
+: > "$AGENTBOX_OUT/DONE""#,
+                "claude",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stderr, format!("{args}\n").as_bytes());
+        assert!(dir.join("home").is_dir());
+        fs::remove_file(dir.join("out/DONE")).unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            serde_json::from_str::<Value>(lines[0]).unwrap(),
+            json!({"agentbox":"running","turn":1,"agent":"claude"})
+        );
+        assert_eq!(lines[1], "{broken");
+        assert_eq!(lines[2], r#"{"agentbox":"done"}"#);
+    }
+}
+
+#[test]
+fn supervise_invalid_arguments() {
+    // Reject malformed settings before opening files or launching an agent.
+    let root = tempfile::tempdir().unwrap();
+    for args in [
+        &[][..],
+        &["0", "5", "fresh", "prompt", "claude"],
+        &["1", "0", "fresh", "prompt", "claude"],
+        &["1", "5", "bad", "prompt", "claude"],
+        &["1", "5", "fresh", "prompt", "other"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
+            .current_dir(root.path())
+            .env("AGENTBOX_OUT", root.path().join("out"))
+            .env("HOME", root.path().join("home"))
+            .arg("__run")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"error: invalid recovery arguments\n");
+    }
+}

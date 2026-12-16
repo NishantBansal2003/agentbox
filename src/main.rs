@@ -1,18 +1,25 @@
 //! Command-line entry point for agentbox jobs.
 
 use std::env;
+use std::fmt::Display;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-use crate::sandbox::Mode;
+use crate::sandbox::{Action, Mode};
 
 mod config;
 mod dashboard;
+mod runner;
 mod sandbox;
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [cmd, rest @ ..] = args.as_slice()
+        && cmd == "__run"
+    {
+        return runner::supervise(rest).unwrap_or_else(failure);
+    }
     if let [cmd, rest @ ..] = args.as_slice()
         && cmd == "dash"
     {
@@ -21,10 +28,7 @@ fn main() -> ExitCode {
         };
         return match dashboard::serve(dir, once) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("error: {error}");
-                ExitCode::FAILURE
-            }
+            Err(error) => failure(error),
         };
     }
     let [command, options @ .., job] = args.as_slice() else {
@@ -34,44 +38,45 @@ fn main() -> ExitCode {
         return usage();
     }
     let dir = Path::new(job);
+    let manage = |action| execute(sandbox::manage(dir, action));
     let mode = match (command.to_str(), options) {
-        (Some(action @ ("stop" | "resume" | "status" | "logs")), []) => {
-            return execute(sandbox::manage(dir, action));
-        }
+        (Some("stop"), []) => return manage(Action::Stop),
+        (Some("resume"), []) => return manage(Action::Resume),
+        (Some("status"), []) => return manage(Action::Status),
+        (Some("logs"), []) => return manage(Action::Logs),
         (Some("logs"), [flag]) if flag == "-f" || flag == "--follow" => {
-            return execute(sandbox::manage(dir, "follow"));
+            return manage(Action::Follow);
         }
         (Some("check"), []) => None,
-        (Some("login"), []) => Some(Mode::Login(dir)),
-        (Some("start"), []) => Some(Mode::Start(dir)),
+        (Some("login"), []) => Some(Mode::Login),
+        (Some("start"), []) => Some(Mode::Start),
         (Some("shell"), []) => Some(Mode::ReadOnly),
         (Some("shell"), [flag]) if flag == "--copy" => Some(Mode::Copy),
-        (Some("shell"), [flag]) if flag == "--persist" => Some(Mode::Persist(dir)),
+        (Some("shell"), [flag]) if flag == "--persist" => Some(Mode::Persist),
         _ => return usage(),
     };
-    match config::check(dir) {
-        Ok(job) => {
-            if let Some(mode) = mode {
-                execute(sandbox::run(&job, mode).map(Some))
-            } else {
-                println!("job configuration is valid");
-                ExitCode::SUCCESS
-            }
-        }
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    let job = match config::check(dir) {
+        Ok(job) => job,
+        Err(error) => return failure(error),
+    };
+    let Some(mode) = mode else {
+        println!("job configuration is valid");
+        return ExitCode::SUCCESS;
+    };
+    execute(sandbox::run(dir, &job, mode).map(Some))
 }
 
 fn execute(result: Result<Option<Command>, sandbox::Error>) -> ExitCode {
-    // Replace this process so Docker receives terminal signals directly.
     match result {
-        Ok(None) => return ExitCode::SUCCESS,
-        Ok(Some(mut docker)) => eprintln!("error: cannot start docker: {}", docker.exec()),
-        Err(error) => eprintln!("error: {error}"),
+        Ok(None) => ExitCode::SUCCESS,
+        // Replace this process so Docker receives terminal signals directly.
+        Ok(Some(mut docker)) => failure(format_args!("cannot start docker: {}", docker.exec())),
+        Err(error) => failure(error),
     }
+}
+
+fn failure(error: impl Display) -> ExitCode {
+    eprintln!("error: {error}");
     ExitCode::FAILURE
 }
 

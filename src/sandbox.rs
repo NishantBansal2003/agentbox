@@ -10,7 +10,9 @@ use crate::config::CheckedJob;
 
 /// A job input or Docker operation failed.
 #[derive(Debug, Error)]
-pub(super) enum Error {
+pub enum Error {
+    #[error("cannot locate agentbox executable: {0}")]
+    Executable(#[source] io::Error),
     #[error("cannot resolve {0}: {1}")]
     Resolve(PathBuf, #[source] io::Error),
     #[error("Docker mount requires a UTF-8 path without commas, quotes or line breaks: {0:?}")]
@@ -29,17 +31,17 @@ pub(super) enum Error {
 
 /// Where the shell works on the project.
 #[derive(Clone, Copy)]
-pub(super) enum Mode<'a> {
+pub enum Mode {
     /// Inspect the original read-only bind mount.
     ReadOnly,
     /// Copy the project into temporary memory.
     Copy,
     /// Store a copy in a volume specific to this job directory.
-    Persist(&'a Path),
+    Persist,
     /// Authenticate the selected CLI without mounting any job files.
-    Login(&'a Path),
+    Login,
     /// Run one agent in the background with a persistent project.
-    Start(&'a Path),
+    Start,
 }
 
 /// Configure Docker isolation, resource limits and the agent home.
@@ -47,9 +49,9 @@ pub(super) enum Mode<'a> {
 /// # Errors
 ///
 /// Returns an error if either input cannot be resolved or encoded.
-fn container(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
+fn container(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, Error> {
     let mut docker = Command::new("docker");
-    if let Mode::Start(dir) = mode {
+    if let Mode::Start = mode {
         let name = job_name(dir)?;
         docker.args([
             "run",
@@ -91,8 +93,8 @@ fn container(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
         docker.arg(format!("--pids-limit={pids}"));
     }
 
-    if let Mode::Login(dir) | Mode::Start(dir) = mode {
-        if job.hosted {
+    match mode {
+        Mode::Login | Mode::Start if job.hosted => {
             let volume = volume_name(dir, &job.workspace)?;
             docker.args([
                 "--network=bridge",
@@ -103,13 +105,14 @@ fn container(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
                     job.agent
                 ),
             ]);
-        } else if matches!(mode, Mode::Login(_)) {
-            return Err(Error::Offline);
-        } else {
+        }
+        Mode::Login => return Err(Error::Offline),
+        Mode::Start => {
             docker.args(["--env=HOME=/workspace/home", "--network=none"]);
         }
-    } else {
-        docker.arg("--network=none");
+        Mode::ReadOnly | Mode::Copy | Mode::Persist => {
+            docker.arg("--network=none");
+        }
     }
     docker.args([
         "--read-only",
@@ -124,10 +127,10 @@ fn container(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
 /// # Errors
 ///
 /// Returns an error if Docker cannot represent a job path or login is offline.
-pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
-    let mut docker = container(job, mode)?;
+pub fn run(dir: &Path, job: &CheckedJob, mode: Mode) -> Result<Command, Error> {
+    let mut docker = container(dir, job, mode)?;
     let project = match mode {
-        Mode::Login(_) => {
+        Mode::Login => {
             docker.args([
                 "--tmpfs=/tmp:nosuid,nodev",
                 "--log-driver=none",
@@ -147,7 +150,7 @@ pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
             docker.arg("--tmpfs=/workspace:exec,nosuid,nodev");
             "/source"
         }
-        Mode::Persist(dir) | Mode::Start(dir) => {
+        Mode::Persist | Mode::Start => {
             let name = volume_name(dir, &job.workspace)?;
             eprintln!("workspace volume: {name}");
             docker.arg("--mount").arg(format!(
@@ -156,6 +159,10 @@ pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
             "/source"
         }
     };
+    if matches!(mode, Mode::Start) && job.recovery.is_some() {
+        let executable = std::env::current_exe().map_err(Error::Executable)?;
+        docker.arg("--mount").arg(mount(&executable, "/agentbox")?);
+    }
     for (name, path) in &job.references {
         docker
             .arg("--mount")
@@ -171,45 +178,48 @@ pub(super) fn run(job: &CheckedJob, mode: Mode<'_>) -> Result<Command, Error> {
         &job.image,
     ]);
     match mode {
-        Mode::ReadOnly | Mode::Login(_) => {}
+        Mode::ReadOnly | Mode::Login => {}
         Mode::Copy => {
             docker.args(["-c", "cp -RP /source/. /workspace/ && exec /bin/sh"]);
         }
-        Mode::Persist(_) => {
+        Mode::Persist => {
             docker.args(["-ec", &format!("{PREPARE}\nexec /bin/sh")]);
         }
-        Mode::Start(_) => {
-            if let Some(policy) = &job.recovery {
-                docker.args([
-                    "-ec",
-                    &format!("{PREPARE}\nexec python3 -I -u -c \"$@\""),
-                    "agentbox",
-                    include_str!("runner.py"),
-                    &policy.attempts.to_string(),
-                    &policy.timeout_seconds.to_string(),
-                    if policy.resume_session {
-                        "resume"
-                    } else {
-                        "fresh"
-                    },
-                ]);
-            } else {
-                docker.args(["-ec", &format!("{PREPARE}\n{RUN}"), "agentbox"]);
-            }
-            if job.agent == "claude" {
-                docker.args([
-                    "claude",
-                    "-p",
-                    "--output-format",
-                    "stream-json",
-                    "--verbose",
-                ]);
-            } else {
-                docker.args(["codex", "exec", "--json", "-"]);
-            }
-        }
+        Mode::Start => start_command(&mut docker, job),
     }
     Ok(docker)
+}
+
+/// Select the provider command and optionally supervise it.
+fn start_command(docker: &mut Command, job: &CheckedJob) {
+    if let Some(policy) = &job.recovery {
+        docker.args([
+            "-ec",
+            &format!("{PREPARE}\nexec /agentbox __run \"$@\""),
+            "agentbox",
+            &policy.attempts.to_string(),
+            &policy.timeout_seconds.to_string(),
+            if policy.resume_session {
+                "resume"
+            } else {
+                "fresh"
+            },
+            "/PROMPT.md",
+        ]);
+    } else {
+        docker.args(["-ec", &format!("{PREPARE}\n{RUN}"), "agentbox"]);
+    }
+    if job.agent == "claude" {
+        docker.args([
+            "claude",
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ]);
+    } else {
+        docker.args(["codex", "exec", "--json", "-"]);
+    }
 }
 
 /// Publish the project only when the entire copy succeeds.
@@ -231,7 +241,7 @@ if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
 /// # Errors
 ///
 /// Returns an error if the job directory cannot be resolved.
-pub(super) fn job_name(dir: &Path) -> Result<String, Error> {
+pub fn job_name(dir: &Path) -> Result<String, Error> {
     let path = dir
         .canonicalize()
         .map_err(|e| Error::Resolve(dir.into(), e))?;
@@ -279,13 +289,28 @@ fn mount(path: &Path, target: &str) -> Result<String, Error> {
     ))
 }
 
+/// Operations on an existing job container.
+#[derive(Clone, Copy)]
+pub enum Action {
+    /// Print the current phase and container ID.
+    Status,
+    /// Restart an unfinished job.
+    Resume,
+    /// Stop the running job.
+    Stop,
+    /// Print retained logs.
+    Logs,
+    /// Print retained logs and stream new output.
+    Follow,
+}
+
 /// Inspect the retained container and operate on its immutable ID.
 ///
 /// # Errors
 ///
 /// Returns an error if Docker cannot find the job, the ownership label
 /// does not match, or the current state does not permit resuming.
-pub(super) fn manage(dir: &Path, action: &str) -> Result<Option<Command>, Error> {
+pub fn manage(dir: &Path, action: Action) -> Result<Option<Command>, Error> {
     let name = job_name(dir)?;
     let info = Command::new("docker")
         .args(["container", "inspect", "--format",
@@ -304,10 +329,10 @@ pub(super) fn manage(dir: &Path, action: &str) -> Result<Option<Command>, Error>
     if *owner != name {
         return Err(Error::Metadata);
     }
-    let status = phase(state, code, *oom == "true");
+    let status = phase(state, code.parse().ok(), *oom == "true");
     let mut docker = Command::new("docker");
     match action {
-        "status" => {
+        Action::Status => {
             if *state == "exited" {
                 println!("{status} (exit {code})  started {started}  finished {finished}");
             } else {
@@ -316,28 +341,27 @@ pub(super) fn manage(dir: &Path, action: &str) -> Result<Option<Command>, Error>
             println!("container {id}");
             return Ok(None);
         }
-        "resume" if *state != "exited" || status == "done" => {
+        Action::Resume if *state != "exited" || status == "done" => {
             return Err(Error::Resume(status.into()));
         }
-        "resume" => docker.arg("start"),
-        "stop" => docker.arg("stop"),
-        "logs" => docker.arg("logs"),
-        "follow" => docker.args(["logs", "--follow"]),
-        _ => unreachable!("the CLI should validate management commands"),
+        Action::Resume => docker.arg("start"),
+        Action::Stop => docker.arg("stop"),
+        Action::Logs => docker.arg("logs"),
+        Action::Follow => docker.args(["logs", "--follow"]),
     };
     docker.arg(id);
     Ok(Some(docker))
 }
 
 /// Report the same job phase in the CLI and the dashboard.
-pub(super) fn phase<'a>(state: &'a str, code: &str, oom: bool) -> &'a str {
+pub fn phase(state: &str, code: Option<u64>, oom: bool) -> &str {
     match (state, code) {
         ("exited", _) if oom => "out-of-memory",
-        ("exited", "0") => "done",
-        ("exited", "75") => "incomplete",
-        ("exited", "76") => "limited",
-        ("exited", "77") => "login-required",
-        ("exited", "143" | "137") => "interrupted",
+        ("exited", Some(0)) => "done",
+        ("exited", Some(75)) => "incomplete",
+        ("exited", Some(76)) => "limited",
+        ("exited", Some(77)) => "login-required",
+        ("exited", Some(143 | 137)) => "interrupted",
         ("exited", _) => "failed",
         _ => state,
     }

@@ -12,6 +12,11 @@ commit split before editing. Keep unrelated changes out of the diff.
 ## Rust
 
 - Use Rust 2024.
+- Avoid explicit lifetime annotations. Prefer simple control flow and
+  early returns over nested branches.
+- Keep module-local items private. Use plain `pub` for items shared
+  across modules. Avoid restricted visibility such as `pub(super)`
+  and `pub(crate)`.
 - Deny warnings and Clippy pedantic lints. Scope any justified lint
   exception to the item that requires it and explain why.
 - Group imports by standard library, external crates and local modules.
@@ -38,7 +43,8 @@ commit split before editing. Keep unrelated changes out of the diff.
   assert exact validation errors. Test malformed and truncated inputs.
 - Keep tests deterministic and offline. Prefer local files and sockets.
   Use recorded fixtures or fake agents for repeatable session tests.
-- Put unit tests in a final `#[cfg(test)] mod tests`. Name them
+- Inline unit tests in a final `#[cfg(test)] mod tests` when the combined
+  file stays around 500 lines or fewer. Name them
   `<function>_<situation>` and describe the scenario in a short comment.
 - For Rust changes, run `taplo format --check`, `cargo fmt --all --check`,
   `cargo clippy --all-targets --all-features -- -D warnings`, `cargo build`
