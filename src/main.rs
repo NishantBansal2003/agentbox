@@ -79,7 +79,7 @@ fn main() -> ExitCode {
     match Cli::parse().command.execute() {
         Ok(status) => status,
         Err(error) => {
-            log::error!(target: "agentbox::commands", "{error}");
+            log::error!("{error}");
             ExitCode::FAILURE
         }
     }

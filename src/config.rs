@@ -57,7 +57,7 @@ struct Workspace {
     references: BTreeMap<String, PathBuf>,
 }
 
-/// Manifest manifest and workspace validation errors.
+/// Run manifest and workspace validation errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cannot read {path}: {source}")]
@@ -118,14 +118,11 @@ pub struct Config {
 /// Returns an error for an unreadable or invalid manifest, an unresolved
 /// workspace directory or a missing prompt file.
 pub fn check(dir: &Path) -> Result<Config, ConfigError> {
-    let manifest = dir.join("run.toml");
-    // Keep existing run directories usable without renaming their manifest.
-    let legacy = !manifest.exists() && dir.join("job.toml").exists();
-    let manifest = if legacy {
-        dir.join("job.toml")
-    } else {
-        manifest
-    };
+    let current = dir.join("run.toml");
+    let previous = dir.join("job.toml");
+    // A new manifest takes precedence so an invalid edit cannot activate an old run.
+    let legacy = !current.exists() && previous.exists();
+    let manifest = if legacy { previous } else { current };
     let text = fs::read_to_string(&manifest).map_err(|source| ConfigError::Read {
         path: manifest.clone(),
         source,
@@ -218,7 +215,11 @@ fn output_directory(
     Ok(out)
 }
 
-/// Resolve reference directories and reject invalid mount names or paths.
+/// Resolve reference directories relative to the run directory.
+///
+/// # Errors
+///
+/// Returns an error for an invalid mount name or an inaccessible directory.
 fn resolve_references(
     dir: &Path,
     references: &mut BTreeMap<String, PathBuf>,
@@ -231,12 +232,14 @@ fn resolve_references(
         {
             return Err(ConfigError::Name(name.clone()));
         }
-        if !path.as_os_str().is_empty() {
-            *path = resolve(dir, path)?;
+        if path.as_os_str().is_empty() {
+            return Err(ConfigError::Reference(name.clone(), PathBuf::new()));
         }
-        if !path.is_dir() {
-            return Err(ConfigError::Reference(name.clone(), path.clone()));
+        let resolved = resolve(dir, path)?;
+        if !resolved.is_dir() {
+            return Err(ConfigError::Reference(name.clone(), resolved));
         }
+        *path = resolved;
     }
     Ok(())
 }

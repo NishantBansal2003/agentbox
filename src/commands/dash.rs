@@ -24,7 +24,7 @@ impl DashArgs {
     ///
     /// Returns an error if the dashboard cannot be served or printed.
     pub fn execute(&self) -> Result<(), CommandError> {
-        dashboard::serve(self.run_dir.as_deref(), self.once).map_err(CommandError::Dashboard)
+        Ok(dashboard::serve(self.run_dir.as_deref(), self.once)?)
     }
 }
 

@@ -14,6 +14,31 @@ use crate::sandbox;
 /// Only serve local requests addressed to the dashboard itself.
 const ADDRESS: &str = "127.0.0.1:8765";
 
+/// The dashboard could not be opened or rendered.
+#[derive(Debug, thiserror::Error)]
+pub enum DashboardError {
+    /// The requested run could not be resolved.
+    #[error(transparent)]
+    Run(#[from] sandbox::SandboxError),
+    /// Docker could not start or the run list could not be read.
+    #[error("cannot list Docker runs: {0}")]
+    ListIo(#[source] io::Error),
+    /// Docker returned a failure while listing runs.
+    #[error("cannot list Docker runs")]
+    ListFailed,
+    /// Docker could not inspect a run after listing it.
+    #[error("cannot inspect Docker run {id}: {source}")]
+    Inspect {
+        /// Container ID passed to Docker.
+        id: String,
+        /// Failure to start Docker or read its output.
+        source: io::Error,
+    },
+    /// The dashboard listener could not start.
+    #[error("cannot serve dashboard at {ADDRESS}: {0}")]
+    Listen(String),
+}
+
 #[derive(Default, Debug, PartialEq)]
 struct Tokens {
     input: u64,
@@ -240,12 +265,19 @@ th,span,p{color:#536778;font-size:14px}
 }
 
 /// Skip containers that disappeared or have malformed metadata.
+///
+/// # Errors
+///
 /// Returns an error if Docker cannot be invoked.
-fn run_card(id: &str, container: &str) -> io::Result<Option<String>> {
+fn run_card(id: &str, container: &str) -> Result<Option<String>, DashboardError> {
     let template = r#"{{json .State}}|{{index .Config.Labels "agentbox.agent"}}|{{index .Config.Labels "agentbox.title"}}"#;
     let info = Command::new("docker")
         .args(["container", "inspect", "--format", template, id])
-        .output()?;
+        .output()
+        .map_err(|source| DashboardError::Inspect {
+            id: id.into(),
+            source,
+        })?;
     if !info.status.success() {
         return Ok(None);
     }
@@ -259,9 +291,12 @@ fn run_card(id: &str, container: &str) -> io::Result<Option<String>> {
         state["ExitCode"].as_u64(),
         state["OOMKilled"].as_bool().unwrap_or(false),
     );
-    let data = summary(id).unwrap_or_else(|_| Summary {
-        activity: "logs unavailable".into(),
-        ..Summary::default()
+    let data = summary(id).unwrap_or_else(|error| {
+        log::debug!("cannot read logs for container {id}: {error}");
+        Summary {
+            activity: "logs unavailable".into(),
+            ..Summary::default()
+        }
     });
     Ok(Some(card(title, agent, status, &data)))
 }
@@ -270,8 +305,8 @@ fn run_card(id: &str, container: &str) -> io::Result<Option<String>> {
 ///
 /// # Errors
 ///
-/// Returns an error when the Docker daemon cannot list runs.
-fn page(name: Option<&str>, once: bool) -> io::Result<String> {
+/// Returns an error when Docker cannot list runs or cannot start an inspection.
+fn page(name: Option<&str>, once: bool) -> Result<String, DashboardError> {
     let filter = name.map_or_else(
         || "label=agentbox.job".into(),
         |n| format!("label=agentbox.job={n}"),
@@ -286,9 +321,10 @@ fn page(name: Option<&str>, once: bool) -> io::Result<String> {
             "--format",
             r#"{{.ID}} {{.Names}} {{.Label "agentbox.job"}}"#,
         ])
-        .output()?;
+        .output()
+        .map_err(DashboardError::ListIo)?;
     if !list.status.success() {
-        return Err(io::Error::other("cannot list Docker runs"));
+        return Err(DashboardError::ListFailed);
     }
     let mut html = header(once);
     let mut empty = true;
@@ -347,23 +383,24 @@ fn response(
 ///
 /// # Errors
 ///
-/// Returns an error if the run path or local listener is unavailable.
-pub fn serve(dir: Option<&Path>, once: bool) -> io::Result<()> {
-    let name = dir
-        .map(sandbox::run_name)
-        .transpose()
-        .map_err(io::Error::other)?;
+/// Returns an error if the run path or local listener is unavailable or
+/// Docker cannot render a snapshot.
+pub fn serve(dir: Option<&Path>, once: bool) -> Result<(), DashboardError> {
+    let name = dir.map(sandbox::run_name).transpose()?;
     if once {
         println!("{}", page(name.as_deref(), once)?);
         return Ok(());
     }
-    let server = Server::http(ADDRESS).map_err(io::Error::other)?;
+    let server =
+        Server::http(ADDRESS).map_err(|error| DashboardError::Listen(error.to_string()))?;
     log::info!("Agentbox dashboard at http://{ADDRESS}/");
     for request in server.incoming_requests() {
         let response = response(request.method(), request.url(), request.headers(), || {
             page(name.as_deref(), once).unwrap_or_else(|e| escape(&e.to_string()))
         });
-        let _ = request.respond(response);
+        if let Err(error) = request.respond(response) {
+            log::debug!("could not send dashboard response: {error}");
+        }
     }
     Ok(())
 }

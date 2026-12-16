@@ -44,6 +44,7 @@ esac
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
     let output = run(&home, &["dash", "--once"]);
     assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
     let html = String::from_utf8(output.stdout).unwrap();
     assert!(html.contains("Retained logs · Snapshot"));
     assert!(!html.contains("http-equiv"));
@@ -59,7 +60,10 @@ esac
             .contains("No retained runs")
     );
     fs::write(docker, "#!/bin/sh\nexit 1\n").unwrap();
-    assert!(failure(&run(&home, &["dash", "--once"])).contains("cannot list Docker runs"));
+    assert_eq!(
+        failure(&run(&home, &["dash", "--once"])),
+        "cannot list Docker runs\n"
+    );
 }
 
 #[test]
@@ -71,5 +75,19 @@ fn dash_missing_run() {
     assert_eq!(
         failure(&output),
         format!("cannot resolve missing: {error}\n")
+    );
+}
+
+#[test]
+fn dash_docker_missing() {
+    // A snapshot reports which Docker operation failed when Docker is unavailable.
+    let home = setup();
+    let output = run(&home, &["dash", "--once"]);
+    let error = std::process::Command::new(home.path().join("docker"))
+        .output()
+        .expect_err("the test directory must not contain Docker");
+    assert_eq!(
+        failure(&output),
+        format!("cannot list Docker runs: {error}\n")
     );
 }

@@ -84,7 +84,7 @@ fn supervise_invalid_arguments() {
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(
             output.stderr,
-            b"ERROR [agentbox::commands] invalid recovery arguments\n"
+            b"ERROR [agentbox] invalid recovery arguments\n"
         );
     }
 }

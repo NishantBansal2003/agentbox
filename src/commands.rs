@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::config;
+use crate::dashboard::DashboardError;
 use crate::runner::RunnerError;
 use crate::sandbox::{self, Action, Mode};
 
@@ -45,7 +46,7 @@ pub enum CommandError {
     Runner(#[from] RunnerError),
     /// The dashboard could not be displayed.
     #[error(transparent)]
-    Dashboard(io::Error),
+    Dashboard(#[from] DashboardError),
     /// Docker could not replace the current process.
     #[error("cannot start docker: {0}")]
     Docker(#[source] io::Error),

@@ -101,11 +101,23 @@ fn check_invalid_sandbox_inputs() {
     }
     for name in ["", "../project", "a,b", "docs/x"] {
         let output = check(&home, &format!("{VALID}\nreferences.'{name}' = '.'"));
-        assert!(failure(&output).contains("invalid reference name"));
+        assert_eq!(
+            failure(&output),
+            format!(
+                "invalid reference name {name:?}, use letters, digits, hyphens or underscores\n"
+            )
+        );
     }
-    for path in ["", "missing", "PROMPT.md"] {
+    for (path, resolved) in [
+        ("", ""),
+        ("missing", "run/missing"),
+        ("PROMPT.md", "run/PROMPT.md"),
+    ] {
         let output = check(&home, &format!("{VALID}\nreferences.docs = '{path}'"));
-        assert!(failure(&output).contains("not an accessible directory"));
+        assert_eq!(
+            failure(&output),
+            format!("reference \"docs\" is not an accessible directory: {resolved}\n")
+        );
     }
 }
 

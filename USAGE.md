@@ -13,8 +13,9 @@ Run commands from this repository. Use `cargo run -- help` to list
 commands and `cargo run -- help shell` or `cargo run -- shell --help`
 for shell options. Use
 `cargo run -- --version` to check the package version.
-Diagnostics go to stderr. Set `RUST_LOG=warn` to hide informational
-messages such as the workspace volume name and dashboard address.
+Diagnostics go to stderr at `info` level by default. Set `RUST_LOG=warn`
+to hide informational messages such as the workspace volume name and
+dashboard address. Set `RUST_LOG=debug` for additional diagnostics.
 
 Create `my-run/` beside `myproject/` and add these two files.
 

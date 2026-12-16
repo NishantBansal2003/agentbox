@@ -42,7 +42,7 @@ fn failure(output: &Output) -> &str {
     assert_eq!(output.stdout, b"");
     std::str::from_utf8(&output.stderr)
         .unwrap()
-        .strip_prefix("ERROR [agentbox::commands] ")
+        .strip_prefix("ERROR [agentbox] ")
         .expect("runtime errors must be logged to stderr")
 }
 

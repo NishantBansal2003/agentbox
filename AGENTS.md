@@ -17,14 +17,20 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Keep module-local items private. Use plain `pub` for items shared
   across modules. Avoid restricted visibility such as `pub(super)`
   and `pub(crate)`.
-- Use named error enums for runtime failures. Avoid boxed trait objects.
+- Use named error enums for runtime failures. Avoid `Box` and
+  ownership workarounds that add complexity without a demonstrated need.
   Keep each command’s arguments and handler in `src/commands/<command>.rs`.
 - Deny warnings and Clippy pedantic lints. Scope any justified lint
   exception to the item that requires it and explain why.
 - Group imports by standard library, external crates and local modules.
-- Use `thiserror` for runtime errors and `log` for logging. Never log
-  credentials. Use descriptive assertions and `expect` messages for
-  broken invariants. Reserve bare `unwrap()` for tests.
+- Use `thiserror` for runtime errors and include the operation that
+  failed. Use descriptive assertions and `expect` messages for broken
+  invariants. Reserve bare `unwrap()` for tests.
+- Use `log` for diagnostics on stderr. Report fatal command errors once
+  in `main`. Use `info` for milestones, `warn` for degraded operation
+  that needs attention and `debug` for routine diagnostic details.
+  Keep command results on stdout. Never log credentials, prompts or
+  raw agent output as diagnostics.
 - Name and document timeouts, retry counts and limits. Keep constants
   local to the function when only one function uses them.
 
@@ -33,7 +39,8 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Start each module with a short `//!` summary. List modules in the
   crate root once it has them. Document public items and fields.
 - Document error and panic conditions, including on private functions.
-  Explain non-obvious decisions in short, complete sentences.
+  Explain non-obvious decisions in short, complete sentences. Omit
+  comments that repeat the code.
 - Update documentation alongside code. Describe only what exists.
   Keep design proposals out of usage instructions.
 
