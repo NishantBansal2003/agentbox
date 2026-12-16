@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[derive(Debug, Args)]
 pub struct StartArgs {
     /// Directory containing run.toml and PROMPT.md.
-    run_dir: PathBuf,
+    task_dir: PathBuf,
 }
 
 impl StartArgs {
@@ -19,6 +19,6 @@ impl StartArgs {
     ///
     /// Returns an error if validation, container setup or Docker startup fails.
     pub fn execute(&self) -> Result<(), CommandError> {
-        super::run(&self.run_dir, Mode::Start)
+        super::run_in_sandbox(&self.task_dir, Mode::Start)
     }
 }

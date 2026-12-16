@@ -39,8 +39,8 @@ impl Checkpoint {
     ///
     /// Returns an error if the volume cannot store the new state.
     fn save(&self) -> io::Result<()> {
-        let dir = self.path.parent().unwrap_or(Path::new("."));
-        let mut temp = NamedTempFile::new_in(dir)?;
+        let checkpoint_dir = self.path.parent().unwrap_or(Path::new("."));
+        let mut temp = NamedTempFile::new_in(checkpoint_dir)?;
         serde_json::to_writer(&mut temp, &self.fields)?;
         temp.persist(&self.path)?;
         Ok(())

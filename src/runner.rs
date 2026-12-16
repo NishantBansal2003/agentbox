@@ -60,7 +60,7 @@ struct Runner {
     agent: Agent,
     args: Vec<String>,
     prompt: PathBuf,
-    out: PathBuf,
+    output_dir: PathBuf,
     attempts: NonZeroU16,
     timeout: Duration,
     mode: SessionMode,
@@ -107,7 +107,7 @@ impl Backoff {
 impl Runner {
     /// Resume only when the run opted in and a validated session ID is available.
     fn command(&self, mut command: Command, session: Option<Uuid>) -> Command {
-        command.env("AGENTBOX_OUT", &self.out);
+        command.env("AGENTBOX_OUT", &self.output_dir);
         match (self.mode, session) {
             (SessionMode::Resume, Some(id)) => self.agent.resume(&mut command, &self.args, id),
             _ => {
@@ -130,13 +130,16 @@ impl Runner {
         mut errors: impl Write + Send,
     ) -> io::Result<u8> {
         let agent = self.agent.name();
-        let done = self.out.join("DONE");
-        let progress = self.out.join("PROGRESS.md");
+        let done = self.output_dir.join("DONE");
+        let progress = self.output_dir.join("PROGRESS.md");
         let modified = || progress.metadata().and_then(|m| m.modified()).ok();
-        fs::create_dir_all(&self.out)?;
+        fs::create_dir_all(&self.output_dir)?;
         // Keep supervisor state in the workspace volume, beside the host-mounted out directory.
         // Even fresh turns must honor a quota reset saved by an earlier invocation.
-        let mut state = Checkpoint::load(self.out.with_file_name(format!(".{agent}-state.json")))?;
+        let mut state = Checkpoint::load(
+            self.output_dir
+                .with_file_name(format!(".{agent}-state.json")),
+        )?;
         let mut backoff = Backoff::default();
         for turn in 1..=self.attempts.get() {
             if done.is_file() {
@@ -221,13 +224,13 @@ pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
     let mode = SessionMode::parse(mode).ok_or(RunnerError::Arguments)?;
     let attempts = attempts.parse().map_err(|_| RunnerError::Arguments)?;
     let seconds: NonZeroU32 = timeout.parse().map_err(|_| RunnerError::Arguments)?;
-    let out = env::var_os("AGENTBOX_OUT").ok_or(RunnerError::Arguments)?;
+    let output_dir = env::var_os("AGENTBOX_OUT").ok_or(RunnerError::Arguments)?;
     fs::create_dir_all(env::var_os("HOME").ok_or(RunnerError::Arguments)?)?;
     let runner = Runner {
         agent,
         args: flags.iter().map(|s| String::from(*s)).collect(),
         prompt: prompt.into(),
-        out: out.into(),
+        output_dir: output_dir.into(),
         attempts,
         timeout: Duration::from_secs(seconds.get().into()),
         mode,
@@ -270,19 +273,21 @@ mod tests {
         }
 
         fn run(&self, agent: Agent, args: &[&str], body: &str, attempts: u16) -> (u8, Vec<u64>) {
-            let dir = self.root.path();
+            let sandbox_dir = self.root.path();
             let launch = || {
                 let mut shell = Command::new("/bin/sh");
-                shell.current_dir(dir).args(["-euc", body, agent.name()]);
+                shell
+                    .current_dir(sandbox_dir)
+                    .args(["-euc", body, agent.name()]);
                 shell
             };
-            let prompt = dir.join("prompt");
-            let out = dir.join("out");
+            let prompt = sandbox_dir.join("prompt");
+            let output_dir = sandbox_dir.join("out");
             let runner = Runner {
                 agent,
                 args: args.iter().map(|s| String::from(*s)).collect(),
                 prompt,
-                out,
+                output_dir,
                 attempts: attempts.try_into().unwrap(),
                 timeout: self.timeout,
                 mode: self.mode,

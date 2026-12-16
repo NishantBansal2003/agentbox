@@ -8,8 +8,8 @@ use std::path::PathBuf;
 /// Arguments for viewing the sandbox output.
 #[derive(Debug, Args)]
 pub struct LogsArgs {
-    /// Directory used to start the run.
-    run_dir: PathBuf,
+    /// Task directory used to start the sandbox.
+    task_dir: PathBuf,
     /// Keep streaming output as it arrives.
     #[arg(short, long)]
     follow: bool,
@@ -27,6 +27,6 @@ impl LogsArgs {
         } else {
             Action::Logs
         };
-        super::manage(&self.run_dir, action)
+        super::manage(&self.task_dir, action)
     }
 }

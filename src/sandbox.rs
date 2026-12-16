@@ -44,12 +44,12 @@ pub enum Mode {
 /// # Errors
 ///
 /// Returns an error if either input cannot be resolved or encoded.
-fn container(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxError> {
+fn container(task_dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxError> {
     let mut docker = Command::new("docker");
     if let Mode::Start = mode {
-        let path = canonical_path(dir)?;
-        let name = container_name(&path);
-        let title = path.file_name().unwrap_or_default().to_string_lossy();
+        let task_dir = canonical_path(task_dir)?;
+        let name = container_name(&task_dir);
+        let title = task_dir.file_name().unwrap_or_default().to_string_lossy();
         docker.args([
             "run",
             "--detach",
@@ -71,7 +71,7 @@ fn container(dir: &Path, config: &Config, mode: Mode) -> Result<Command, Sandbox
         }
     }
     apply_limits(&mut docker, &config.limits);
-    let volume = volume_name(dir, &config.workspace)?;
+    let volume = volume_name(task_dir, &config.workspace_dir)?;
     docker.args([
         "--network=bridge",
         "--env=HOME=/agent-home",
@@ -124,16 +124,16 @@ fn login_command(mut docker: Command, config: &Config) -> Command {
 /// # Errors
 ///
 /// Returns an error for invalid mounts or inaccessible output.
-pub fn run(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxError> {
-    let mut docker = container(dir, config, mode)?;
+pub fn run(task_dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxError> {
+    let mut docker = container(task_dir, config, mode)?;
     if matches!(mode, Mode::Login) {
         return Ok(login_command(docker, config));
     }
-    let name = volume_name(dir, &config.workspace)?;
-    let out = &config.output;
-    let source = mount_source(out)?;
-    std::fs::create_dir_all(out).map_err(|source| SandboxError::Output {
-        path: out.clone(),
+    let name = volume_name(task_dir, &config.workspace_dir)?;
+    let output_dir = &config.output_dir;
+    let source = mount_source(output_dir)?;
+    std::fs::create_dir_all(output_dir).map_err(|source| SandboxError::Output {
+        path: output_dir.clone(),
         source,
     })?;
     docker.args([
@@ -147,12 +147,12 @@ pub fn run(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxEr
             docker.args([
                 "--workdir=/workspace",
                 "--mount",
-                &mount(&config.workspace, "/source")?,
+                &mount(&config.workspace_dir, "/source")?,
             ]);
             PREPARE
         }
         WorkspaceMode::Host => {
-            mount_checkout(&mut docker, &config.workspace)?;
+            mount_checkout(&mut docker, &config.workspace_dir)?;
             ""
         }
     };
@@ -163,7 +163,7 @@ pub fn run(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxEr
     }
     for reference in &config.references {
         docker.arg("--mount").arg(mount(
-            &reference.path,
+            &reference.directory,
             &format!("/refs/{}", reference.name),
         )?);
     }
@@ -183,9 +183,9 @@ pub fn run(dir: &Path, config: &Config, mode: Mode) -> Result<Command, SandboxEr
 /// # Errors
 ///
 /// Returns an error for inaccessible paths or paths that cannot be encoded for Docker.
-fn mount_checkout(docker: &mut Command, checkout: &Path) -> Result<(), SandboxError> {
-    let checkout = canonical_path(checkout)?;
-    let root = mount_source(&checkout)?;
+fn mount_checkout(docker: &mut Command, workspace_dir: &Path) -> Result<(), SandboxError> {
+    let workspace_dir = canonical_path(workspace_dir)?;
+    let root = mount_source(&workspace_dir)?;
     docker.args([
         "--workdir=/workspace/project",
         "--mount",
@@ -194,12 +194,12 @@ fn mount_checkout(docker: &mut Command, checkout: &Path) -> Result<(), SandboxEr
         &format!("type=bind,src={root}/.git,dst=/workspace/project/.git,bind-recursive=disabled"),
         "--mount",
         &mount(
-            &checkout.join(".git/config"),
+            &workspace_dir.join(".git/config"),
             "/workspace/project/.git/config",
         )?,
         "--mount",
         &mount(
-            &checkout.join(".git/hooks"),
+            &workspace_dir.join(".git/hooks"),
             "/workspace/project/.git/hooks",
         )?,
         // Rootful Docker can run as a different UID from the checkout's owner.
@@ -264,27 +264,27 @@ fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
 ///
 /// # Errors
 ///
-/// Returns an error if the run directory cannot be resolved.
-pub fn run_name(dir: &Path) -> Result<String, SandboxError> {
-    Ok(container_name(&canonical_path(dir)?))
+/// Returns an error if the task directory cannot be resolved.
+pub fn run_name(task_dir: &Path) -> Result<String, SandboxError> {
+    Ok(container_name(&canonical_path(task_dir)?))
 }
 
-/// Derive the container name from the canonical run directory.
-fn container_name(path: &Path) -> String {
+/// Derive the container name from the canonical task directory.
+fn container_name(task_dir: &Path) -> String {
     format!(
         "agentbox-{}",
-        blake3::hash(path.as_os_str().as_encoded_bytes())
+        blake3::hash(task_dir.as_os_str().as_encoded_bytes())
     )
 }
 
-/// Derive a stable volume name from the canonical run and source paths.
+/// Derive a stable volume name from the canonical task and workspace paths.
 ///
 /// # Errors
 ///
 /// Returns an error if either path cannot be resolved.
-fn volume_name(dir: &Path, source: &Path) -> Result<String, SandboxError> {
+fn volume_name(task_dir: &Path, workspace_dir: &Path) -> Result<String, SandboxError> {
     let mut hash = blake3::Hasher::new();
-    for path in [dir, source] {
+    for path in [task_dir, workspace_dir] {
         let absolute = canonical_path(path)?;
         hash.update(absolute.as_os_str().as_encoded_bytes())
             .update(&[0]);
@@ -447,8 +447,8 @@ pub fn inspect(target: &str, owner: &str) -> Result<ContainerInfo, SandboxError>
 ///
 /// Returns an error if Docker cannot find the run, the ownership label
 /// does not match, or the current state does not permit resuming.
-pub fn manage(dir: &Path, action: Action) -> Result<Command, SandboxError> {
-    let name = run_name(dir)?;
+pub fn manage(task_dir: &Path, action: Action) -> Result<Command, SandboxError> {
+    let name = run_name(task_dir)?;
     let info = inspect(&name, &name)?;
     let mut docker = Command::new("docker");
     match action {

@@ -235,18 +235,18 @@ fn recent(info: &ContainerInfo) -> io::Result<Recent> {
 /// # Errors
 ///
 /// Returns an error for symlinks, special files or other inaccessible paths.
-fn task_file(dir: &Path, name: &str) -> io::Result<Option<File>> {
-    let dir = match open(
-        dir.join("out"),
+fn task_file(task_dir: &Path, name: &str) -> io::Result<Option<File>> {
+    let output_dir = match open(
+        task_dir.join("out"),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
-        Ok(dir) => dir,
+        Ok(output_dir) => output_dir,
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let file = match openat(
-        dir,
+        output_dir,
         name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
@@ -266,9 +266,9 @@ fn task_file(dir: &Path, name: &str) -> io::Result<Option<File>> {
 /// # Errors
 ///
 /// Returns an error if the note exists and cannot be safely read.
-fn blockers(dir: &Path) -> io::Result<Option<String>> {
+fn blockers(task_dir: &Path) -> io::Result<Option<String>> {
     const MAX_NOTE_BYTES: usize = 16_384;
-    let Some(file) = task_file(dir, "BLOCKERS.md")? else {
+    let Some(file) = task_file(task_dir, "BLOCKERS.md")? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
@@ -291,11 +291,11 @@ fn unavailable(findings: &mut Vec<Finding>, source: &str, error: &io::Error) {
     findings.push(Finding {
         kind: "evidence-unavailable",
         detail: format!("{source} unavailable ({error})"),
-        next: "Review Docker output and access to the run directory.",
+        next: "Review Docker output and access to the task directory.",
     });
 }
 
-fn report(dir: &Path, info: ContainerInfo) -> Report {
+fn report(task_dir: &Path, info: ContainerInfo) -> Report {
     let mut findings = Vec::new();
     if info
         .state
@@ -316,7 +316,7 @@ fn report(dir: &Path, info: ContainerInfo) -> Report {
             None
         }
     };
-    let blockers = blockers(dir).unwrap_or_else(|error| {
+    let blockers = blockers(task_dir).unwrap_or_else(|error| {
         unavailable(&mut findings, "Blocker note", &error);
         None
     });
@@ -327,7 +327,7 @@ fn report(dir: &Path, info: ContainerInfo) -> Report {
             next: "Read the active blocker note below.",
         });
     }
-    let progress = task_file(dir, "PROGRESS.md")
+    let progress = task_file(task_dir, "PROGRESS.md")
         .and_then(|file| file.map(|file| file.metadata()?.modified()).transpose())
         .unwrap_or_else(|error| {
             unavailable(&mut findings, "Progress timestamp", &error);
@@ -480,9 +480,9 @@ fn saw_oom(info: &ContainerInfo, now: u64, findings: &mut Vec<Finding>) -> bool 
 /// # Errors
 ///
 /// Returns an error if the sandbox cannot be identified or the report cannot be written.
-pub fn health(dir: &Path, json: bool, mut writer: impl Write) -> Result<(), HealthError> {
-    let name = sandbox::run_name(dir)?;
-    let report = report(dir, sandbox::inspect(&name, &name)?);
+pub fn health(task_dir: &Path, json: bool, mut writer: impl Write) -> Result<(), HealthError> {
+    let name = sandbox::run_name(task_dir)?;
+    let report = report(task_dir, sandbox::inspect(&name, &name)?);
     if json {
         serde_json::to_writer_pretty(&mut writer, &report).map_err(io::Error::other)?;
         writeln!(writer)?;

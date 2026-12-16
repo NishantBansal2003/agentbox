@@ -8,8 +8,8 @@ use std::path::PathBuf;
 /// Arguments for `agentbox stop`.
 #[derive(Debug, Args)]
 pub struct StopArgs {
-    /// Directory used to start the run.
-    run_dir: PathBuf,
+    /// Task directory used to start the sandbox.
+    task_dir: PathBuf,
 }
 
 impl StopArgs {
@@ -19,6 +19,6 @@ impl StopArgs {
     ///
     /// Returns an error if container management or Docker startup fails.
     pub fn execute(&self) -> Result<(), CommandError> {
-        super::manage(&self.run_dir, Action::Stop)
+        super::manage(&self.task_dir, Action::Stop)
     }
 }

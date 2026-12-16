@@ -1,6 +1,6 @@
 # Using [Agentbox](README.md)
 
-Give each task a **run directory** beside your project. It holds the
+Give each task a **task directory** beside your project. It holds the
 instructions and results. The agent uses Docker and the network to reach
 its provider. It works on an isolated copy by default or edits a host
 checkout directly when requested.
@@ -17,9 +17,11 @@ Diagnostics go to stderr at `info` level by default. Set `RUST_LOG=warn`
 to hide informational messages such as the workspace volume name and
 dashboard address. Set `RUST_LOG=debug` for additional diagnostics.
 
-Create `my-run/` beside `myproject/` and add these two files.
+Create the **task directory** (`my-task/`) beside the **workspace
+directory** (`myproject/`). Commands take the task directory. Set the
+workspace directory with `workspace.path` in `run.toml`.
 
-**`my-run/run.toml`**
+**`my-task/run.toml`**
 
 ```toml
 agent = "claude" # or "codex"
@@ -41,7 +43,7 @@ Use rootless Docker with an image that runs as container root to keep
 new files owned by your host user. Use a separate checkout for each
 concurrent task. [Docker UID and GID mapping](https://docs.docker.com/engine/security/rootless/uid-gid-mapping/)
 
-In **`my-run/PROMPT.md`**, describe the task and when to mark it complete.
+In **`my-task/PROMPT.md`**, describe the task and when to mark it complete.
 
 ```text
 Fix the failing tests and run the suite.
@@ -52,14 +54,14 @@ Create $AGENTBOX_OUT/DONE only when all tests pass.
 ```
 
 ```sh
-cargo run -- check ./my-run
+cargo run -- check ./my-task
 ```
 
 `check` validates the configuration, directories and presence of the
 prompt locally. It doesn't check the image or agent. Paths are relative
-to the run directory. Absolute paths and `~/` work too.
+to the task directory. Absolute paths and `~/` work too.
 
-`start` creates `my-run/out/`. The agent can write
+`start` creates `my-task/out/`. The agent can write
 reports, progress and other results there via `$AGENTBOX_OUT`
 (`/workspace/out`). Keep this directory separate from the project and
 references. It cannot be a symlink.
@@ -67,6 +69,14 @@ references. It cannot be a symlink.
 Agents can read `/PROMPT.md` and hidden project files. Nested
 mounts are excluded. Read-only directories can still expose Unix sockets.
 Mount paths must be UTF-8 without commas, double quotes or line breaks.
+
+| Other directory | Role |
+| --- | --- |
+| `my-task/out/` | Host output directory for artifacts, progress and blockers. The sandbox sees it at `/workspace/out`. |
+| Reference directories | Optional host inputs from `workspace.references`, mounted read-only at `/refs/<name>`. |
+| `/workspace` | Docker volume for recovery state. The project at `/workspace/project` is stored in this volume in copy mode and bound to the workspace directory in host mode. |
+| `/agent-home` | Separate Docker volume for the agent's home, including its saved login. |
+| `/tmp` | Temporary in-memory storage inside the sandbox. |
 
 ## Choose an image
 
@@ -99,10 +109,10 @@ Docker volume per run, source and provider.
 ## Run and monitor
 
 ```sh
-cargo run -- login ./my-run
-cargo run -- start ./my-run
-cargo run -- dash ./my-run
-cargo run -- logs -f ./my-run
+cargo run -- login ./my-task
+cargo run -- start ./my-task
+cargo run -- dash ./my-task
+cargo run -- logs -f ./my-task
 ```
 
 `start` launches the task in a background Docker sandbox and prints the
@@ -117,8 +127,8 @@ to keep watching new messages. Ctrl-C closes the log viewer while the
 sandbox keeps running.
 
 ```sh
-cargo run -- stop ./my-run
-cargo run -- resume ./my-run
+cargo run -- stop ./my-task
+cargo run -- resume ./my-task
 ```
 
 `stop` stops the sandbox and keeps the saved workspace and output.
@@ -132,13 +142,13 @@ retry times, and token usage. The page refreshes every 15 seconds.
 Counts cover completed turns in retained logs. By default, `dash` shows
 all Agentbox sandboxes that still exist in Docker, including stopped
 ones. Pass a task directory to show only its sandbox, or save a snapshot with
-`cargo run -- dash --once ./my-run > my-run/dashboard.html`.
+`cargo run -- dash --once ./my-task > my-task/dashboard.html`.
 
 ### Diagnose a sandbox
 
 ```sh
-cargo run -- health ./my-run
-cargo run -- health ./my-run --json
+cargo run -- health ./my-task
+cargo run -- health ./my-task --json
 ```
 
 `health` runs from the host and reports Docker exit and OOM evidence, a
@@ -163,7 +173,7 @@ With `workspace.mode = "host"`, open the checkout named by
 there with your host tools. Avoid editing the same checkout while the
 agent is writing to it.
 
-Review scan artifacts in `my-run/out/`. In copy mode, the original is
+Review scan artifacts in `my-task/out/`. In copy mode, the original is
 mounted read-only and the agent's copy is initialized once per run and
 source path. If you need that copy, use the container ID shown in the
 dashboard and a new destination.
@@ -171,7 +181,7 @@ dashboard and a new destination.
 ```sh
 id=YOUR_CONTAINER_ID
 docker cp "$id":/workspace/project ./review
-cargo run -- logs ./my-run > my-run/session.log 2>&1
+cargo run -- logs ./my-task > my-task/session.log 2>&1
 ```
 
 ## Clean up
@@ -179,10 +189,10 @@ cargo run -- logs ./my-run > my-run/session.log 2>&1
 1. Save any results and edits you want to keep. Remove the stopped
    container and its logs with `docker rm "$id"`.
 2. To restart with changed settings, keep the workspace and use `start`.
-   Remove `my-run/out/DONE` first or the agent will skip the work.
+   Remove `my-task/out/DONE` first or the agent will skip the work.
 3. To discard the isolated copy or recovery state, remove the workspace
    volume printed by Agentbox. A host checkout is managed separately.
-   Save any artifacts before deleting `my-run/`.
+   Save any artifacts before deleting `my-task/`.
 
 ## Optional settings
 

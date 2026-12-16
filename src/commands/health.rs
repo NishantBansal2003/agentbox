@@ -10,7 +10,7 @@ use std::path::PathBuf;
 #[derive(Debug, Args)]
 pub struct HealthArgs {
     /// Directory identifying the task.
-    run_dir: PathBuf,
+    task_dir: PathBuf,
     /// Print the health report as JSON.
     #[arg(long)]
     json: bool,
@@ -24,7 +24,7 @@ impl HealthArgs {
     /// Returns an error if the sandbox cannot be inspected or the report cannot be written.
     pub fn execute(&self) -> Result<(), CommandError> {
         Ok(diagnostics::health(
-            &self.run_dir,
+            &self.task_dir,
             self.json,
             io::stdout().lock(),
         )?)

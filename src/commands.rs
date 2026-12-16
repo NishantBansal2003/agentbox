@@ -56,9 +56,9 @@ pub enum CommandError {
 /// # Errors
 ///
 /// Returns an error if validation, container setup or Docker startup fails.
-fn run(dir: &Path, mode: Mode) -> Result<(), CommandError> {
-    let config = config::check(dir)?;
-    exec_docker(sandbox::run(dir, &config, mode)?)
+fn run_in_sandbox(task_dir: &Path, mode: Mode) -> Result<(), CommandError> {
+    let config = config::check(task_dir)?;
+    exec_docker(sandbox::run(task_dir, &config, mode)?)
 }
 
 /// Manage an existing container even if its manifest has changed.
@@ -66,8 +66,8 @@ fn run(dir: &Path, mode: Mode) -> Result<(), CommandError> {
 /// # Errors
 ///
 /// Returns an error if container management or Docker startup fails.
-fn manage(dir: &Path, action: Action) -> Result<(), CommandError> {
-    exec_docker(sandbox::manage(dir, action)?)
+fn manage(task_dir: &Path, action: Action) -> Result<(), CommandError> {
+    exec_docker(sandbox::manage(task_dir, action)?)
 }
 
 /// Replace this process so Docker receives terminal signals directly.

@@ -396,10 +396,10 @@ fn response(
 ///
 /// # Errors
 ///
-/// Returns an error if the run path or local listener is unavailable or
+/// Returns an error if the task directory or local listener is unavailable or
 /// Docker cannot render a snapshot.
-pub fn serve(dir: Option<&Path>, once: bool) -> Result<(), DashboardError> {
-    let name = dir.map(sandbox::run_name).transpose()?;
+pub fn serve(task_dir: Option<&Path>, once: bool) -> Result<(), DashboardError> {
+    let name = task_dir.map(sandbox::run_name).transpose()?;
     if once {
         println!("{}", page(name.as_deref(), once)?);
         return Ok(());

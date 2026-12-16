@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[derive(Debug, Args)]
 pub struct DashArgs {
     /// Task directory to display. Omit it to show all existing Agentbox sandboxes.
-    run_dir: Option<PathBuf>,
+    task_dir: Option<PathBuf>,
     /// Print an HTML snapshot and exit.
     #[arg(long)]
     once: bool,
@@ -22,7 +22,7 @@ impl DashArgs {
     ///
     /// Returns an error if the dashboard cannot be served or printed.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Ok(dashboard::serve(self.run_dir.as_deref(), self.once)?)
+        Ok(dashboard::serve(self.task_dir.as_deref(), self.once)?)
     }
 }
 
@@ -36,13 +36,13 @@ mod tests {
     fn parse_live_dashboard() {
         for expected in [None, Some("run")] {
             let args = ["agentbox", "dash"].into_iter().chain(expected);
-            let Commands::Dash(DashArgs { run_dir, once }) =
+            let Commands::Dash(DashArgs { task_dir, once }) =
                 Cli::try_parse_from(args).unwrap().command
             else {
                 panic!("dash must select the dashboard");
             };
             assert!(!once);
-            assert_eq!(run_dir, expected.map(PathBuf::from));
+            assert_eq!(task_dir, expected.map(PathBuf::from));
         }
     }
 }

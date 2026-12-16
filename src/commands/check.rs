@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[derive(Debug, Args)]
 pub struct CheckArgs {
     /// Directory containing run.toml and PROMPT.md.
-    run_dir: PathBuf,
+    task_dir: PathBuf,
 }
 
 impl CheckArgs {
@@ -19,7 +19,7 @@ impl CheckArgs {
     ///
     /// Returns an error if the run settings or paths are invalid.
     pub fn execute(&self) -> Result<(), CommandError> {
-        config::check(&self.run_dir)?;
+        config::check(&self.task_dir)?;
         println!("run configuration is valid");
         Ok(())
     }

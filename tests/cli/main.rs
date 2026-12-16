@@ -1,4 +1,4 @@
-//! Exercise run commands from outside the run directory.
+//! Exercise run commands from outside the task directory.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -52,8 +52,8 @@ fn record_docker(dir: &std::path::Path) {
 }
 
 #[test]
-fn check_from_outside_run_directory() {
-    // The CLI uses the supplied run directory and the caller's home.
+fn check_from_outside_task_directory() {
+    // The CLI uses the supplied task directory and the caller's home.
     let home = setup();
     let output = check(&home, "agent = 'codex'\nworkspace.path = '~/run/project'");
     assert!(output.status.success(), "{output:?}");
@@ -119,8 +119,8 @@ fn help_public_commands() {
             "Restart the sandbox to continue unfinished work",
         ),
         (&["help"], "agentbox <COMMAND>"),
-        (&["check", "--help"], "<RUN_DIR>"),
-        (&["dash", "--help"], "[RUN_DIR]"),
+        (&["check", "--help"], "<TASK_DIR>"),
+        (&["dash", "--help"], "[TASK_DIR]"),
         (
             &["dash", "--help"],
             "Omit it to show all existing Agentbox sandboxes",
