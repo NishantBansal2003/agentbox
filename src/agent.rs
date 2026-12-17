@@ -4,9 +4,11 @@ use std::fmt;
 use std::process::Command;
 use uuid::Uuid;
 
-/// Keep Codex on `ChatGPT` authentication for login, start and resume.
+/// Require `ChatGPT` sign-in so Codex cannot fall back to API-key billing.
+/// Apply this to login, start and resume so each command enforces the rule.
 const CHATGPT_LOGIN: &str = "forced_login_method=chatgpt";
-/// Store Codex auth in the private container home.
+/// Save the subscription login in the private Docker home volume so later
+/// containers can reuse it without a host keyring or a mount of `~/.codex`.
 const CODEX_STORE: &str = "cli_auth_credentials_store=file";
 
 /// An agent CLI supported by Agentbox.
@@ -75,6 +77,8 @@ impl Agent {
                 "-c",
                 CODEX_STORE,
                 "--ignore-user-config",
+                // A scan can start in an empty workspace and clone later.
+                "--skip-git-repo-check",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--json",
                 "-",
@@ -84,12 +88,12 @@ impl Agent {
 
     /// Add the arguments to continue a validated provider session.
     ///
-    /// Claude resumes with a flag on the original command. Codex has a separate
-    /// `exec resume` subcommand with its own argument layout.
-    pub fn resume(self, command: &mut Command, args: &[String], session: Uuid) {
+    /// Claude adds a flag to its normal start options. Codex uses a separate
+    /// `exec resume` subcommand.
+    pub fn resume(self, command: &mut Command, session: Uuid) {
         let id = session.to_string();
         match self {
-            Self::Claude => command.args(args).arg("--resume").arg(id),
+            Self::Claude => command.args(self.start_args()).arg("--resume").arg(id),
             Self::Codex => command.args([
                 "exec",
                 "resume",
@@ -98,6 +102,7 @@ impl Agent {
                 "-c",
                 CODEX_STORE,
                 "--ignore-user-config",
+                "--skip-git-repo-check",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--json",
                 &id,

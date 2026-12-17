@@ -84,6 +84,9 @@ impl Sandbox {
     fn apply_common_options(&self, docker: &mut Command) {
         self.apply_limits(docker);
         let volume = &self.volume;
+        // Both CLIs reuse this volume across containers. Claude stores its
+        // login in the Linux home directory by default. Codex is told to use
+        // file storage instead of a keyring.
         docker.args([
             "--network=bridge",
             "--env=HOME=/agent-home",
@@ -252,8 +255,8 @@ impl Sandbox {
 
     /// Select the provider command and launch the supervisor.
     fn append_start_args(&self, docker: &mut Command, prepare: &str) {
-        // Claude has no equivalent to Codex's forced login setting. Check
-        // its own auth status before launching the unattended turn.
+        // Login selects claude.ai. Check that Claude is still using that
+        // subscription before launching an unattended turn.
         const CHECK_CLAUDE: &str = r#"if ! (cd /tmp && claude auth status --json) |
     grep -Eq '"authMethod"[[:space:]]*:[[:space:]]*"claude[.]ai"'; then
     printf '%s\n' '{"agentbox":"login_required"}'

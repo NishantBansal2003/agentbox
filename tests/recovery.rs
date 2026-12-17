@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,21 @@ fn supervise_recovers_session_from_checkpoint() {
     // writes.
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
-    symlink("/bin/sh", dir.join("claude")).unwrap();
+    let claude = dir.join("claude");
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+set -e
+read -r task
+test "$task" = 'literal $HOME'
+while [ "$#" -gt 0 ] && [ "$1" != --resume ]; do shift; done
+printf '%s\n' "$*" >&2
+echo '{broken'
+: > "$AGENTBOX_OUT/DONE"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(dir.join("prompt"), "literal $HOME\n").unwrap();
     let session = "b0043530-ee60-4cd2-9d06-871d2be1b637";
     let saved = json!({"session": session, "reset": 1}).to_string();
@@ -31,21 +45,7 @@ fn supervise_recovers_session_from_checkpoint() {
             .env("HOME", dir.join("home"))
             .env("PATH", dir)
             .env("AGENTBOX_OUT", dir.join("out"))
-            .args([
-                "__supervise",
-                "1",
-                "5",
-                "resume",
-                "prompt",
-                "claude",
-                "-ec",
-                r#"read -r task
-test "$task" = 'literal $HOME'
-echo "$*" >&2
-echo '{broken'
-: > "$AGENTBOX_OUT/DONE""#,
-                "claude",
-            ])
+            .args(["__supervise", "1", "5", "resume", "prompt", "claude", "-p"])
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");

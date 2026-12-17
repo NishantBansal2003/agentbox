@@ -18,7 +18,7 @@ fn start_agent_invocation() {
         ),
         (
             "codex",
-            "codex\nexec\n-c\nforced_login_method=chatgpt\n-c\ncli_auth_credentials_store=file\n--ignore-user-config\n--dangerously-bypass-approvals-and-sandbox\n--json\n-\n",
+            "codex\nexec\n-c\nforced_login_method=chatgpt\n-c\ncli_auth_credentials_store=file\n--ignore-user-config\n--skip-git-repo-check\n--dangerously-bypass-approvals-and-sandbox\n--json\n-\n",
         ),
     ] {
         fs::write(dir.join("run/run.toml"), VALID.replace("claude", agent)).unwrap();

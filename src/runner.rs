@@ -181,7 +181,7 @@ impl Runner {
             let mut command = launch();
             command.env("AGENTBOX_OUT", &self.output_dir);
             match (self.mode, state.session()) {
-                (SessionMode::Resume, Some(id)) => self.agent.resume(&mut command, &self.args, id),
+                (SessionMode::Resume, Some(id)) => self.agent.resume(&mut command, id),
                 _ => {
                     command.args(&self.args);
                 }
@@ -332,8 +332,9 @@ echo '{{"type":"system","subtype":"init","session_id":"{SESSION}"}}'"#
         run.mode = SessionMode::Fresh;
         assert_eq!(run.claude(r#"test "$*" = "-p""#, 1), (INCOMPLETE, vec![]));
         run.mode = SessionMode::Resume;
+        let args = Agent::Claude.start_args().join(" ");
         let finish = format!(
-            r#"test "$*" = "-p --resume {SESSION}"
+            r#"test "$*" = "{args} --resume {SESSION}"
 touch "$AGENTBOX_OUT/DONE""#
         );
         assert_eq!(run.claude(&finish, 1), (0, vec![]));
@@ -356,7 +357,7 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
             assert_eq!(codex(&event), (INCOMPLETE, vec![]));
         }
         let resumed = format!(
-            r#"test "$*" = "exec resume -c forced_login_method=chatgpt -c cli_auth_credentials_store=file --ignore-user-config --dangerously-bypass-approvals-and-sandbox --json {SESSION} -""#
+            r#"test "$*" = "exec resume -c forced_login_method=chatgpt -c cli_auth_credentials_store=file --ignore-user-config --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox --json {SESSION} -""#
         );
         assert_eq!(codex(&resumed), (INCOMPLETE, vec![]));
     }
