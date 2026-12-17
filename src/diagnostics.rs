@@ -557,6 +557,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn task_file_sets_close_on_exec() {
+        let task = tempfile::tempdir().unwrap();
+        let out = task.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("BLOCKERS.md"), "blocked").unwrap();
+        let file = task_file(task.path(), "BLOCKERS.md").unwrap().unwrap();
+        let flags = rustix::io::fcntl_getfd(&file).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+    }
+
+    #[test]
+    fn task_file_rejects_fifo_without_a_writer() {
+        let task = tempfile::tempdir().unwrap();
+        let out = task.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, out.join("BLOCKERS.md"), Mode::RUSR).unwrap();
+        let error = task_file(task.path(), "BLOCKERS.md").unwrap_err();
+        assert_eq!(error.to_string(), "expected a regular file");
+    }
+
+    #[test]
+    fn task_file_rejects_fifo_in_place_of_output_directory() {
+        let task = tempfile::tempdir().unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, task.path().join("out"), Mode::RUSR).unwrap();
+        let error = task_file(task.path(), "BLOCKERS.md").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+    }
+
+    #[test]
     fn check_silence_checks_progress_at_quiet_cutoff() {
         let current_time = QUIET_SECONDS * 2;
         let mut report = Report {

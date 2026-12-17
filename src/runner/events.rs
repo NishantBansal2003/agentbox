@@ -66,6 +66,8 @@ pub fn classify(message: &str, reset: Option<&Value>, now: u64) -> Outcome {
         "invalid api key",
         "please run /login",
         "token expired",
+        "login expired",
+        "login reached its time limit",
         "unauthorized",
         "login required",
     ]) {
@@ -114,5 +116,25 @@ pub fn decision(event: &Value, now: u64) -> Option<Outcome> {
             Some(classify(&message, reset, now))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decision_requests_login_when_claude_session_expires() {
+        let event = json!({"type":"result", "is_error":true, "result":"Login expired"});
+        assert_eq!(decision(&event, 1000), Some(Outcome::Login));
+    }
+
+    #[test]
+    fn classify_requests_login_when_claude_reaches_sign_in_time_limit() {
+        assert_eq!(
+            classify("Login reached its time limit", None, 1000),
+            Outcome::Login
+        );
     }
 }

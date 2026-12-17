@@ -12,6 +12,9 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Largest Docker probe stream accepted for diagnostics, in bytes.
+const MAX_PROBE_OUTPUT: u64 = 1_048_576;
+
 /// A run input or Docker operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
@@ -476,44 +479,68 @@ pub struct ContainerInfo {
 /// cannot be read.
 pub fn probe(args: &[&str]) -> io::Result<Output> {
     const TIMEOUT: Duration = Duration::from_secs(5);
-    const POLL: Duration = Duration::from_millis(25);
-    const MAX_OUTPUT: u64 = 1024 * 1024;
+    probe_command(Command::new("docker").args(args), TIMEOUT)
+}
+
+/// Capture a command's output and terminate it if it exceeds the timeout.
+///
+/// # Errors
+///
+/// Returns an error if the process cannot finish or its output cannot be read.
+fn probe_command(command: &mut Command, timeout: Duration) -> io::Result<Output> {
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
-    let mut child = Command::new("docker")
-        .args(args)
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .spawn()?;
     let start = Instant::now();
     let status = loop {
-        match child.try_wait() {
+        let result = child.try_wait();
+        match result {
             Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < TIMEOUT => thread::sleep(POLL),
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(result.err().unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::TimedOut, "Docker probe timed out")
-                }));
+            Ok(None) => {
+                if let Some(delay) = probe_poll_delay(start.elapsed(), timeout) {
+                    thread::sleep(delay);
+                    continue;
+                }
             }
+            Err(_) => {}
         }
-    };
-    let read = |file: &mut std::fs::File| -> io::Result<Vec<u8>> {
-        file.rewind()?;
-        let mut bytes = Vec::new();
-        file.take(MAX_OUTPUT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_OUTPUT {
-            return Err(io::Error::other("Docker probe output exceeded the limit"));
-        }
-        Ok(bytes)
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(result
+            .err()
+            .unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Docker probe timed out")));
     };
     Ok(Output {
         status,
-        stdout: read(&mut stdout)?,
-        stderr: read(&mut stderr)?,
+        stdout: read_probe_output(&mut stdout)?,
+        stderr: read_probe_output(&mut stderr)?,
     })
+}
+
+/// Wait at most one poll interval or the time left in the probe budget.
+fn probe_poll_delay(elapsed: Duration, timeout: Duration) -> Option<Duration> {
+    const POLL: Duration = Duration::from_millis(25);
+    let remaining = timeout.saturating_sub(elapsed);
+    (!remaining.is_zero()).then_some(remaining.min(POLL))
+}
+
+/// Read one captured stream up to the Docker probe output limit.
+///
+/// # Errors
+///
+/// Returns an error if reading fails or the stream exceeds the limit.
+fn read_probe_output(mut stream: impl Read + Seek) -> io::Result<Vec<u8>> {
+    stream.rewind()?;
+    let mut bytes = Vec::new();
+    stream.take(MAX_PROBE_OUTPUT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PROBE_OUTPUT {
+        return Err(io::Error::other("Docker probe output exceeded the limit"));
+    }
+    Ok(bytes)
 }
 
 impl ContainerInfo {
@@ -620,6 +647,39 @@ fn exec_docker(mut docker: Command) -> Result<(), SandboxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_command_stops_an_unresponsive_process() {
+        let error = probe_command(
+            Command::new("/bin/sleep").arg("10"),
+            Duration::from_millis(20),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn probe_poll_delay_stops_at_deadline() {
+        let timeout = Duration::from_secs(1);
+        assert_eq!(probe_poll_delay(timeout, timeout), None);
+    }
+
+    #[test]
+    fn probe_poll_delay_does_not_sleep_past_deadline() {
+        let timeout = Duration::from_secs(1);
+        let remaining = Duration::from_millis(1);
+        assert_eq!(
+            probe_poll_delay(Duration::from_millis(999), timeout),
+            Some(remaining)
+        );
+    }
+
+    #[test]
+    fn read_probe_output_accepts_exact_limit() {
+        const ONE_MIB: usize = 1024 * 1024;
+        let bytes = vec![b'x'; ONE_MIB];
+        assert_eq!(read_probe_output(io::Cursor::new(&bytes)).unwrap(), bytes);
+    }
 
     #[test]
     fn container_name_uses_sha256_of_task_path() {

@@ -332,6 +332,19 @@ fn response(
     response
 }
 
+/// Accept only well-formed rows whose name matches an Agentbox label.
+fn owned_run(row: &str) -> Option<(&str, &str)> {
+    let mut fields = row.split_whitespace();
+    let [Some(id), Some(container), Some(label), None] = std::array::from_fn(|_| fields.next())
+    else {
+        return None;
+    };
+    if container != label || !container.starts_with("agentbox-") {
+        return None;
+    }
+    Some((id, container))
+}
+
 /// A local view of all sandboxes or the sandbox for one task.
 pub struct Dashboard {
     filter: String,
@@ -377,15 +390,9 @@ impl Dashboard {
         let mut html = header(once);
         let mut empty = true;
         for row in String::from_utf8_lossy(&list.stdout).lines() {
-            let mut fields = row.split_whitespace();
-            let [Some(id), Some(container), Some(label), None] =
-                std::array::from_fn(|_| fields.next())
-            else {
+            let Some((id, container)) = owned_run(row) else {
                 continue;
             };
-            if container != label || !container.starts_with("agentbox-") {
-                continue;
-            }
             let Some(article) = run_card(id, container)? else {
                 continue;
             };
@@ -444,6 +451,11 @@ mod tests {
             "state": {"Status": "running"}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn owned_run_rejects_matching_label_on_non_agentbox_name() {
+        assert_eq!(owned_run("id other other"), None);
     }
 
     #[test]
