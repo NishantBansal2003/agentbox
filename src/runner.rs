@@ -165,7 +165,8 @@ impl Runner {
                 .with_file_name(format!(".{agent}-state.json")),
         )?;
         let mut backoff = Backoff::default();
-        for turn in 1..=self.attempts.get() {
+        let mut turn = 1;
+        loop {
             if done.is_file() {
                 return Ok(0);
             }
@@ -211,10 +212,6 @@ impl Runner {
                 }
                 Outcome::Limited(until) => {
                     state.set_reset(Some(until))?;
-                    if last {
-                        writeln!(output, "{}", json!({"agentbox":"limited","until":until}))?;
-                        return Ok(76);
-                    }
                     continue;
                 }
                 Outcome::Success if done.is_file() => {
@@ -232,8 +229,8 @@ impl Runner {
                 json!({"agentbox":phase,"until":(self.now)()+delay})
             )?;
             sleep(delay);
+            turn += 1;
         }
-        unreachable!("the final turn always returns an exit code")
     }
 }
 
@@ -262,7 +259,6 @@ mod tests {
 
     const SESSION: &str = "b0043530-ee60-4cd2-9d06-871d2be1b637";
     const INCOMPLETE: u8 = 75;
-    const LIMITED: u8 = 76;
 
     struct Run {
         root: TempDir,
@@ -304,7 +300,18 @@ mod tests {
             };
             let mut waits = Vec::new();
             let code = runner
-                .run(launch, |delay| waits.push(delay), io::sink(), io::sink())
+                .run(
+                    launch,
+                    |delay| {
+                        assert!(
+                            waits.len() <= usize::from(attempts),
+                            "scripted run exceeded its wait budget"
+                        );
+                        waits.push(delay);
+                    },
+                    io::sink(),
+                    io::sink(),
+                )
                 .unwrap();
             (code, waits)
         }
@@ -348,7 +355,9 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
             );
             assert_eq!(codex(&event), (INCOMPLETE, vec![]));
         }
-        let resumed = format!(r#"test "$*" = "exec resume --json {SESSION} -""#);
+        let resumed = format!(
+            r#"test "$*" = "exec resume -c forced_login_method=chatgpt -c cli_auth_credentials_store=file --ignore-user-config --dangerously-bypass-approvals-and-sandbox --json {SESSION} -""#
+        );
         assert_eq!(codex(&resumed), (INCOMPLETE, vec![]));
     }
 
@@ -384,10 +393,11 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
     #[test]
     fn run_saved_limit() {
         let run = Run::new();
-        let body = r#"echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1100}}'
-echo '{"type":"result","is_error":true,"result":"failed"}'
-exit 1"#;
-        assert_eq!(run.claude(body, 1), (LIMITED, vec![]));
+        let checkpoint = run.root.path().join(".claude-state.json");
+        Checkpoint::load(checkpoint)
+            .unwrap()
+            .set_reset(Some(1220))
+            .unwrap();
         assert_eq!(run.claude("exit 0", 1), (INCOMPLETE, vec![220]));
     }
 
@@ -404,8 +414,10 @@ exit 1"#;
 
     #[test]
     fn run_quota_rejection() {
-        let body = r#"echo '{"type":"turn.failed","error":{"code":"usage_limit_reached","resets_at":1300}}'"#;
-        assert_eq!(Run::new().claude(body, 2), (LIMITED, vec![420]));
+        let body = r#"if test -f "$AGENTBOX_OUT/limited"; then exit 0; fi
+touch "$AGENTBOX_OUT/limited"
+echo '{"type":"turn.failed","error":{"code":"usage_limit_reached","resets_at":1300}}'"#;
+        assert_eq!(Run::new().claude(body, 1), (INCOMPLETE, vec![420]));
     }
 
     #[test]
@@ -434,11 +446,13 @@ echo 'too many requests' >&2"#;
             ("1001.5", 121),
         ] {
             let body = format!(
-                r#"echo '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{reset}}}}}'"#
+                r#"if test -f "$AGENTBOX_OUT/limited"; then exit 0; fi
+touch "$AGENTBOX_OUT/limited"
+echo '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{reset}}}}}'"#
             );
             assert_eq!(
-                Run::new().claude(&body, 2),
-                (LIMITED, vec![wait]),
+                Run::new().claude(&body, 1),
+                (INCOMPLETE, vec![wait]),
                 "{reset}"
             );
         }
@@ -450,10 +464,14 @@ echo 'too many requests' >&2"#;
             ("limit reached|1900000000", 1_900_000_000 - 1000 + 120),
             ("quota exceeded 1900000000", 1800),
         ] {
-            let body = format!("echo '{message}' >&2; exit 1");
+            let body = format!(
+                r#"if test -f "$AGENTBOX_OUT/limited"; then exit 0; fi
+touch "$AGENTBOX_OUT/limited"
+echo '{message}' >&2; exit 1"#
+            );
             assert_eq!(
-                Run::new().claude(&body, 2),
-                (LIMITED, vec![wait]),
+                Run::new().claude(&body, 1),
+                (INCOMPLETE, vec![wait]),
                 "{message}"
             );
         }

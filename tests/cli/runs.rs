@@ -3,7 +3,7 @@
 use super::{VALID, check, failure, record_docker, run, setup};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
+use std::os::unix::net::UnixListener;
 
 #[test]
 fn start_agent_invocation() {
@@ -14,9 +14,12 @@ fn start_agent_invocation() {
     for (agent, command) in [
         (
             "claude",
-            "claude\n-p\n--output-format\nstream-json\n--verbose\n",
+            "claude\n-p\n--dangerously-skip-permissions\n--setting-sources\n\n--strict-mcp-config\n--output-format\nstream-json\n--verbose\n",
         ),
-        ("codex", "codex\nexec\n--json\n-\n"),
+        (
+            "codex",
+            "codex\nexec\n-c\nforced_login_method=chatgpt\n-c\ncli_auth_credentials_store=file\n--ignore-user-config\n--dangerously-bypass-approvals-and-sandbox\n--json\n-\n",
+        ),
     ] {
         fs::write(dir.join("run/run.toml"), VALID.replace("claude", agent)).unwrap();
         let output = run(&home, &["start", "run"]);
@@ -27,12 +30,14 @@ fn start_agent_invocation() {
         let name = options.lines().nth(5).unwrap();
         assert!(options.contains(&format!("--label\nagentbox.run={name}\n")));
         assert!(options.contains(&format!("--label=agentbox.agent={agent}\n")));
-        assert!(!options.contains("dst=/agentbox,"));
+        assert!(options.contains("dst=/agentbox,"));
         assert!(options.contains("dst=/workspace,volume-nocopy"));
         assert!(options.contains("--read-only"));
         assert!(!options.contains("--rm"));
-        assert!(script.ends_with(&format!("\nagentbox\n{command}")));
-        assert!(script.contains("\"$@\" < /PROMPT.md"));
+        assert!(script.ends_with(&format!(
+            "\nagentbox\n8\n3600\nresume\n/PROMPT.md\n{command}"
+        )));
+        assert!(script.contains("exec /agentbox __supervise \"$@\""));
         assert!(!args.contains("Run the tests."));
     }
 }
@@ -48,7 +53,7 @@ fn manage_run_states() {
         r#"#!/bin/sh
 if [ "$1" = container ]; then
     read -r state code oom < status
-    printf '{"id":"run-id","owner":"%s","agent":"claude","title":"run","state":{"Status":"%s","ExitCode":%s,"OOMKilled":%s}}\n' "$5" "$state" "$code" "${oom:-false}"
+    printf '{"id":"run-id","owner":"%s","isolation":"subscription-v1","agent":"claude","title":"run","state":{"Status":"%s","ExitCode":%s,"OOMKilled":%s}}\n' "$5" "$state" "$code" "${oom:-false}"
 else
     echo "$@"
 fi
@@ -123,72 +128,89 @@ printf '{"id":"run-id","owner":"%s","agent":"claude","title":"","state":{"Status
 }
 
 #[test]
-fn start_completion_marker() {
-    // Run the container's shell script locally with a harmless stand-in for the
-    // CLI.
+fn login_uses_subscription_without_host_bind_mounts() {
     let home = setup();
-    let dir = home.path();
-    record_docker(dir);
-    fs::write(dir.join("run/run.toml"), VALID).unwrap();
-    let result = run(&home, &["start", "run"]);
-    let args = String::from_utf8(result.stdout).unwrap();
-    let (_, command) = args.split_once("\n-ec\n").unwrap();
-    let (script, _) = command.split_once("\nagentbox\n").unwrap();
-    let script = script
-        .replace("/source/.", "run/project/.")
-        .replace("/PROMPT.md", "../run/PROMPT.md");
-    let turn = |body: &str| {
-        Command::new("/bin/sh")
-            .current_dir(dir)
-            .env("HOME", dir.join("home"))
-            .env("AGENTBOX_OUT", dir.join("out"))
-            .args(["-ec", &script, "agentbox", "/bin/sh", "-c", body])
-            .output()
-            .unwrap()
-    };
-    let unfinished = turn("cat");
-    assert_eq!(unfinished.stdout, b"Run the tests.");
-    assert_eq!(unfinished.status.code(), Some(75));
-    assert!(dir.join("home").is_dir());
-    assert_eq!(turn("exit 23").status.code(), Some(1));
-    assert!(turn("touch \"$AGENTBOX_OUT/DONE\"").status.success());
-    assert!(turn("exit 23").status.success());
+    record_docker(home.path());
+    for (agent, sign_in) in [
+        ("claude", "claude\nauth\nlogin\n--claudeai\n"),
+        (
+            "codex",
+            "codex\nlogin\n-c\nforced_login_method=chatgpt\n-c\ncli_auth_credentials_store=file\n--device-auth\n",
+        ),
+    ] {
+        fs::write(
+            home.path().join("run/run.toml"),
+            VALID.replace("claude", agent),
+        )
+        .unwrap();
+        let options = |command| {
+            let output = run(&home, &[command, "run"]);
+            assert_eq!(output.status.code(), Some(17), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let login = options("login");
+        assert!(login.ends_with(sign_in), "{login}");
+        assert!(login.contains("--network=bridge\n"));
+        assert!(login.contains("--log-driver=none\n"));
+        assert!(!login.contains("type=bind"));
+        let home_mount = login
+            .lines()
+            .find(|line| line.starts_with("type=volume"))
+            .unwrap();
+        let start = options("start");
+        assert!(start.contains(home_mount));
+        for args in [&login, &start] {
+            for var in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "FTP_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+            ] {
+                assert!(
+                    args.lines().any(|arg| arg == format!("--env={var}=")),
+                    "{var}"
+                );
+                let lower = var.to_ascii_lowercase();
+                assert!(
+                    args.lines().any(|arg| arg == format!("--env={lower}=")),
+                    "{lower}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
-fn login_shares_provider_home_with_start() {
-    // Login shares only the selected agent's home with its background
-    // container.
+fn start_empty_workspace_uses_bridge_network_without_a_proxy() {
     let home = setup();
     record_docker(home.path());
-    let args = |action| {
-        let output = run(&home, &[action, "run"]);
-        assert_eq!(output.status.code(), Some(17), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    for (agent, command) in [("claude", "auth\nlogin"), ("codex", "login\n--device-auth")] {
-        let manifest = format!(
-            "{}\nreferences.docs = 'project'",
-            VALID.replace("claude", agent)
-        );
-        fs::write(home.path().join("run/run.toml"), manifest).unwrap();
-        let login = args("login");
-        assert!(login.ends_with(&format!("--entrypoint={agent}\nalpine:3.23\n{command}\n")));
-        assert!(login.contains("--log-driver=none"));
-        assert!(!login.contains("type=bind"));
-        assert_eq!(login.matches("type=volume").count(), 1);
-        let volume = login
-            .lines()
-            .find(|s| s.starts_with("type=volume"))
-            .unwrap();
-        assert!(volume.ends_with(&format!("-{agent}-home,dst=/agent-home,volume-nocopy")));
-        let start = args("start");
-        assert!(start.contains(volume));
-        for command in [login, start] {
-            assert!(command.contains("--network=bridge\n--env=HOME=/agent-home"));
-            assert!(!command.contains("--network=none"));
-        }
-    }
+    fs::write(home.path().join("run/run.toml"), "agent = 'claude'").unwrap();
+    let output = run(&home, &["start", "run"]);
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    let args = String::from_utf8(output.stdout).unwrap();
+    assert!(args.contains("--network=bridge\n"));
+    assert!(!args.contains("provider.sock"));
+    assert!(args.contains("claude auth status --json"));
+    assert!(!args.contains("--env=ANTHROPIC_API_KEY"));
+    assert!(!args.contains("--env=OPENAI_API_KEY"));
+    assert!(args.contains("mkdir -p project\ncd project\n"));
+    assert!(!args.contains("dst=/source"));
+}
+
+#[test]
+fn start_rejects_a_socket_in_shared_input() {
+    let home = setup();
+    fs::write(home.path().join("run/run.toml"), VALID).unwrap();
+    let socket = home.path().join("run/project/host.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    assert_eq!(
+        failure(&run(&home, &["start", "run"])),
+        format!(
+            "sandbox input contains a special file: {}\n",
+            socket.strip_prefix(home.path()).unwrap().display()
+        )
+    );
 }
 
 #[test]

@@ -30,7 +30,7 @@ struct Cli {
 enum Commands {
     /// Validate run settings and paths.
     Check(CheckArgs),
-    /// Sign in to the agent provider.
+    /// Sign in to the agent subscription.
     Login(LoginArgs),
     /// Start work in a background sandbox.
     Start(StartArgs),

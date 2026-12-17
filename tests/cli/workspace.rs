@@ -241,12 +241,8 @@ fn start_host_checkout_mounts_work_and_git_metadata() {
     for mount in [
         format!("type=bind,src={path},dst=/workspace/project,bind-recursive=disabled"),
         format!("type=bind,src={path}/.git,dst=/workspace/project/.git,bind-recursive=disabled"),
-        format!(
-            "type=bind,src={path}/.git/config,dst=/workspace/project/.git/config,readonly,bind-recursive=disabled"
-        ),
-        format!(
-            "type=bind,src={path}/.git/hooks,dst=/workspace/project/.git/hooks,readonly,bind-recursive=disabled"
-        ),
+        "type=bind,src=/dev/null,dst=/workspace/project/.git/config,readonly,bind-recursive=disabled".into(),
+        "--tmpfs=/workspace/project/.git/hooks:ro,nosuid,nodev,noexec".into(),
     ] {
         assert!(args.lines().any(|line| line == mount), "{mount}");
     }

@@ -4,6 +4,11 @@ use std::fmt;
 use std::process::Command;
 use uuid::Uuid;
 
+/// Keep Codex on `ChatGPT` authentication for login, start and resume.
+const CHATGPT_LOGIN: &str = "forced_login_method=chatgpt";
+/// Store Codex auth in the private container home.
+const CODEX_STORE: &str = "cli_auth_credentials_store=file";
+
 /// An agent CLI supported by Agentbox.
 #[derive(Clone, Copy)]
 pub enum Agent {
@@ -35,19 +40,45 @@ impl Agent {
         }
     }
 
-    /// Arguments for interactive authentication.
+    /// Open the provider's first-party subscription sign-in flow.
     pub fn login_args(self) -> &'static [&'static str] {
         match self {
-            Self::Claude => &["auth", "login"],
-            Self::Codex => &["login", "--device-auth"],
+            Self::Claude => &["auth", "login", "--claudeai"],
+            Self::Codex => &[
+                "login",
+                "-c",
+                CHATGPT_LOGIN,
+                "-c",
+                CODEX_STORE,
+                "--device-auth",
+            ],
         }
     }
 
     /// Arguments for a new turn with a prompt on stdin and structured output.
     pub fn start_args(self) -> &'static [&'static str] {
         match self {
-            Self::Claude => &["-p", "--output-format", "stream-json", "--verbose"],
-            Self::Codex => &["exec", "--json", "-"],
+            Self::Claude => &[
+                "-p",
+                "--dangerously-skip-permissions",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ],
+            Self::Codex => &[
+                "exec",
+                "-c",
+                CHATGPT_LOGIN,
+                "-c",
+                CODEX_STORE,
+                "--ignore-user-config",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--json",
+                "-",
+            ],
         }
     }
 
@@ -59,7 +90,19 @@ impl Agent {
         let id = session.to_string();
         match self {
             Self::Claude => command.args(args).arg("--resume").arg(id),
-            Self::Codex => command.args(["exec", "resume", "--json", &id, "-"]),
+            Self::Codex => command.args([
+                "exec",
+                "resume",
+                "-c",
+                CHATGPT_LOGIN,
+                "-c",
+                CODEX_STORE,
+                "--ignore-user-config",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--json",
+                &id,
+                "-",
+            ]),
         };
     }
 }

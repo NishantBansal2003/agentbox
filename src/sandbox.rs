@@ -1,5 +1,6 @@
 //! Launch and manage Docker sandboxes for provider login and background tasks.
 
+use crate::agent::Agent;
 use crate::config::{Config, WorkspaceMode};
 use crate::runner::{SUPERVISE_COMMAND, SessionMode};
 use serde::{Deserialize, Serialize};
@@ -28,11 +29,25 @@ pub enum SandboxError {
     Docker(String),
     #[error("cannot start docker: {0}")]
     Exec(#[source] io::Error),
+    #[error("this container predates subscription-only runs; remove it and start a new run")]
+    LegacyRun,
+    #[error("sandbox input contains a special file: {0}")]
+    SpecialFile(PathBuf),
     #[error("unexpected Docker run metadata")]
     Metadata,
     #[error("cannot resume a run in state {0}")]
     Resume(String),
 }
+
+/// Policy version stored on containers eligible for resume.
+const SUBSCRIPTION_POLICY: &str = "subscription-v1";
+
+/// Keep both CLIs on their dedicated subscription sign-in.
+const SUBSCRIPTION_ENV: &str = r"unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN OPENAI_BASE_URL
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
+unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ENABLE_CLAUDEAI_MCP_SERVERS=false
+";
 
 /// A sandbox configured to launch with validated task settings.
 pub struct Sandbox {
@@ -47,9 +62,17 @@ impl Sandbox {
     ///
     /// Returns an error if the workspace directory cannot be resolved.
     pub fn new(config: Config) -> Result<Self, SandboxError> {
-        let workspace_dir = canonical_path(&config.workspace.directory)?;
+        let workspace_dir = config
+            .workspace
+            .directory
+            .as_deref()
+            .map(canonical_path)
+            .transpose()?;
         let mut hash = Sha256::new();
-        for path in [config.task_dir(), workspace_dir.as_path()] {
+        for path in [config.task_dir()]
+            .into_iter()
+            .chain(workspace_dir.as_deref())
+        {
             hash.update(path.as_os_str().as_encoded_bytes());
             hash.update([0]);
         }
@@ -66,9 +89,23 @@ impl Sandbox {
             "--env=HOME=/agent-home",
             "--mount",
             &format!(
-                "type=volume,src={volume}-{}-home,dst=/agent-home,volume-nocopy",
+                "type=volume,src={volume}-{}-subscription,dst=/agent-home,volume-nocopy",
                 self.config.agent
             ),
+        ]);
+        // Docker injects its client proxy settings into new containers unless
+        // explicitly overridden. Proxy URLs can carry host credentials.
+        docker.args([
+            "--env=HTTP_PROXY=",
+            "--env=http_proxy=",
+            "--env=HTTPS_PROXY=",
+            "--env=https_proxy=",
+            "--env=FTP_PROXY=",
+            "--env=ftp_proxy=",
+            "--env=ALL_PROXY=",
+            "--env=all_proxy=",
+            "--env=NO_PROXY=",
+            "--env=no_proxy=",
         ]);
         docker.args([
             "--read-only",
@@ -95,15 +132,14 @@ impl Sandbox {
         }
     }
 
-    /// Sign in to the provider without mounting task files or retaining login
-    /// output.
+    /// Sign in inside a dedicated container without mounting task files.
     ///
     /// # Errors
     ///
     /// Returns an error if Docker cannot start.
     pub fn login(&self) -> Result<(), SandboxError> {
         let mut docker = Command::new("docker");
-        docker.args(["run", "--rm", "--pull=never", "--interactive"]);
+        docker.args(["run", "--rm", "--init", "--pull=never", "--interactive"]);
         if io::stdin().is_terminal() {
             docker.arg("--tty");
         }
@@ -112,8 +148,12 @@ impl Sandbox {
             "--tmpfs=/tmp:nosuid,nodev",
             "--log-driver=none",
             "--workdir=/tmp",
-            &format!("--entrypoint={}", self.config.agent),
+            "--entrypoint=/bin/sh",
             &self.config.image,
+            "-ec",
+            &format!("{SUBSCRIPTION_ENV}exec \"$@\""),
+            "agentbox",
+            self.config.agent.name(),
         ]);
         docker.args(self.config.agent.login_args());
         exec_docker(docker)
@@ -140,8 +180,23 @@ impl Sandbox {
             &format!("agentbox.run={name}"),
             &format!("--label=agentbox.agent={}", self.config.agent),
             &format!("--label=agentbox.title={title}"),
+            &format!("--label=agentbox.isolation={SUBSCRIPTION_POLICY}"),
             "--tmpfs=/tmp:nosuid,nodev",
             "--env=AGENTBOX_OUT=/workspace/out",
+            "--env=IS_SANDBOX=1",
+            "--env=GIT_AUTHOR_NAME=Agentbox",
+            "--env=GIT_AUTHOR_EMAIL=agentbox@localhost",
+            "--env=GIT_COMMITTER_NAME=Agentbox",
+            "--env=GIT_COMMITTER_EMAIL=agentbox@localhost",
+            "--env=GIT_CONFIG_NOSYSTEM=1",
+            "--env=GIT_CONFIG_GLOBAL=/dev/null",
+            "--env=GIT_CONFIG_COUNT=3",
+            "--env=GIT_CONFIG_KEY_0=safe.directory",
+            "--env=GIT_CONFIG_VALUE_0=/workspace/project",
+            "--env=GIT_CONFIG_KEY_1=core.hooksPath",
+            "--env=GIT_CONFIG_VALUE_1=/dev/null",
+            "--env=GIT_CONFIG_KEY_2=commit.gpgSign",
+            "--env=GIT_CONFIG_VALUE_2=false",
         ]);
         self.apply_common_options(&mut docker);
         let volume = &self.volume;
@@ -151,6 +206,7 @@ impl Sandbox {
             path: output_dir.clone(),
             source,
         })?;
+        check_tree(output_dir)?;
         docker.args([
             "--mount",
             &format!("type=bind,src={source},dst=/workspace/out,bind-recursive=disabled"),
@@ -159,25 +215,25 @@ impl Sandbox {
         ]);
         let prepare = match self.config.workspace.mode {
             WorkspaceMode::Copy => {
-                docker.args([
-                    "--workdir=/workspace",
-                    "--mount",
-                    &mount(&self.config.workspace.directory, "/source")?,
-                ]);
-                PREPARE
+                docker.arg("--workdir=/workspace");
+                if let Some(directory) = &self.config.workspace.directory {
+                    let source = mount(directory, "/source")?;
+                    check_tree(directory)?;
+                    docker.args(["--mount", &source]);
+                    PREPARE
+                } else {
+                    "mkdir -p project\ncd project\n"
+                }
             }
             WorkspaceMode::Host => {
                 self.mount_checkout(&mut docker)?;
                 ""
             }
         };
-        if self.config.recovery.is_some() {
-            // The host executable supplies the supervisor to images that only
-            // contain the agent CLI.
-            let executable = std::env::current_exe().map_err(SandboxError::Executable)?;
-            docker.arg("--mount").arg(mount(&executable, "/agentbox")?);
-        }
+        let executable = std::env::current_exe().map_err(SandboxError::Executable)?;
+        docker.arg("--mount").arg(mount(&executable, "/agentbox")?);
         for reference in &self.config.workspace.references {
+            check_tree(&reference.directory)?;
             docker.arg("--mount").arg(mount(
                 &reference.directory,
                 &format!("/refs/{}", reference.name),
@@ -194,36 +250,35 @@ impl Sandbox {
         exec_docker(docker)
     }
 
-    /// Select the provider command and optionally supervise it.
+    /// Select the provider command and launch the supervisor.
     fn append_start_args(&self, docker: &mut Command, prepare: &str) {
-        // Keep prompt text out of shell syntax. Exit 75 means a clean but
-        // unfinished turn.
-        const RUN: &str = r#"mkdir -p "$HOME" "$AGENTBOX_OUT"
-if [ -f "$AGENTBOX_OUT/DONE" ]; then exit 0; fi
-"$@" < /PROMPT.md || exit 1
-if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
-
-        // The shell takes the first argument after its script as $0. The
-        // placeholder keeps all supervisor settings and provider arguments
-        // available in "$@".
-        if let Some(policy) = &self.config.recovery {
-            let mode = if policy.resume_session {
-                SessionMode::Resume
-            } else {
-                SessionMode::Fresh
-            };
-            docker.args([
-                "-ec",
-                &format!("{prepare}exec /agentbox {SUPERVISE_COMMAND} \"$@\""),
-                "agentbox",
-                &policy.attempts.to_string(),
-                &policy.timeout_seconds.to_string(),
-                mode.as_str(),
-                "/PROMPT.md",
-            ]);
+        // Claude has no equivalent to Codex's forced login setting. Check
+        // its own auth status before launching the unattended turn.
+        const CHECK_CLAUDE: &str = r#"if ! (cd /tmp && claude auth status --json) |
+    grep -Eq '"authMethod"[[:space:]]*:[[:space:]]*"claude[.]ai"'; then
+    printf '%s\n' '{"agentbox":"login_required"}'
+    exit 77
+fi
+"#;
+        let policy = &self.config.recovery;
+        let mode = if policy.resume_session {
+            SessionMode::Resume
         } else {
-            docker.args(["-ec", &format!("{prepare}{RUN}"), "agentbox"]);
-        }
+            SessionMode::Fresh
+        };
+        let check = match self.config.agent {
+            Agent::Claude => CHECK_CLAUDE,
+            Agent::Codex => "",
+        };
+        docker.args([
+            "-ec",
+            &format!("{prepare}if [ -f \"$AGENTBOX_OUT/DONE\" ]; then exit 0; fi\n{SUBSCRIPTION_ENV}{check}exec /agentbox {SUPERVISE_COMMAND} \"$@\""),
+            "agentbox",
+            &policy.attempts.to_string(),
+            &policy.timeout_seconds.to_string(),
+            mode.as_str(),
+            "/PROMPT.md",
+        ]);
         docker
             .arg(self.config.agent.name())
             .args(self.config.agent.start_args());
@@ -237,7 +292,14 @@ if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
     /// Returns an error for inaccessible paths or paths that cannot be encoded
     /// for Docker.
     fn mount_checkout(&self, docker: &mut Command) -> Result<(), SandboxError> {
-        let workspace_dir = canonical_path(&self.config.workspace.directory)?;
+        let directory = self
+            .config
+            .workspace
+            .directory
+            .as_deref()
+            .expect("validated host workspace requires a directory");
+        let workspace_dir = canonical_path(directory)?;
+        check_tree(&workspace_dir)?;
         let root = mount_source(&workspace_dir)?;
         docker.args([
             "--workdir=/workspace/project",
@@ -248,20 +310,8 @@ if [ ! -f "$AGENTBOX_OUT/DONE" ]; then exit 75; fi"#;
                 "type=bind,src={root}/.git,dst=/workspace/project/.git,bind-recursive=disabled"
             ),
             "--mount",
-            &mount(
-                &workspace_dir.join(".git/config"),
-                "/workspace/project/.git/config",
-            )?,
-            "--mount",
-            &mount(
-                &workspace_dir.join(".git/hooks"),
-                "/workspace/project/.git/hooks",
-            )?,
-            // Rootful Docker can run as a different UID from the checkout's
-            // owner.
-            "--env=GIT_CONFIG_COUNT=1",
-            "--env=GIT_CONFIG_KEY_0=safe.directory",
-            "--env=GIT_CONFIG_VALUE_0=/workspace/project",
+            &mount(Path::new("/dev/null"), "/workspace/project/.git/config")?,
+            "--tmpfs=/workspace/project/.git/hooks:ro,nosuid,nodev,noexec",
         ]);
         Ok(())
     }
@@ -275,6 +325,28 @@ const PREPARE: &str = r#"if [ ! -d project ]; then
 fi
 cd project
 "#;
+
+/// Reject host sockets and other special files in a shared directory.
+///
+/// # Errors
+///
+/// Returns an error if an entry cannot be read or is a special file.
+fn check_tree(directory: &Path) -> Result<(), SandboxError> {
+    let entries = std::fs::read_dir(directory).map_err(|source| SandboxError::Resolve {
+        path: directory.into(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            check_tree(&entry.path())?;
+        } else if !kind.is_file() && !kind.is_symlink() {
+            return Err(SandboxError::SpecialFile(entry.path()));
+        }
+    }
+    Ok(())
+}
 
 /// Resolve a Docker input or report the path that failed.
 fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
@@ -375,6 +447,8 @@ pub struct ContainerInfo {
     /// Immutable Docker container ID.
     pub id: String,
     owner: String,
+    #[serde(default)]
+    isolation: Option<String>,
     /// Provider name recorded when the run started.
     pub agent: String,
     /// Display title recorded when the run started.
@@ -442,6 +516,7 @@ impl ContainerInfo {
     pub fn inspect(target: &str, owner: &str) -> Result<Self, SandboxError> {
         const TEMPLATE: &str = concat!(
             r#"{"id":{{json .Id}},"owner":{{json (index .Config.Labels "agentbox.run")}},"#,
+            r#""isolation":{{json (index .Config.Labels "agentbox.isolation")}},"#,
             r#""agent":{{json (index .Config.Labels "agentbox.agent")}},"#,
             r#""title":{{json (index .Config.Labels "agentbox.title")}},"state":{{json .State}}}"#,
         );
@@ -479,6 +554,9 @@ impl ContainerInfo {
     pub fn resume(self) -> Result<(), SandboxError> {
         if !self.state.is_exited() || self.state.phase() == "done" {
             return Err(SandboxError::Resume(self.state.phase().into()));
+        }
+        if self.isolation.as_deref() != Some(SUBSCRIPTION_POLICY) {
+            return Err(SandboxError::LegacyRun);
         }
         self.exec(&["start"])
     }

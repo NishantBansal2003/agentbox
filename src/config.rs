@@ -16,8 +16,10 @@ struct Manifest {
     // Keep the supplied name for the diagnostic when the provider is unknown.
     agent: String,
     image: Option<String>,
+    #[serde(default)]
     workspace: WorkspaceManifest,
-    recovery: Option<Recovery>,
+    #[serde(default)]
+    recovery: Recovery,
     #[serde(default)]
     limits: Limits,
 }
@@ -35,6 +37,18 @@ pub struct Recovery {
     pub resume_session: bool,
 }
 
+impl Default for Recovery {
+    fn default() -> Self {
+        const ATTEMPTS: NonZeroU16 = NonZeroU16::new(8).expect("nonzero attempt budget");
+        const TIMEOUT: NonZeroU32 = NonZeroU32::new(3600).expect("nonzero turn timeout");
+        Self {
+            attempts: ATTEMPTS,
+            timeout_seconds: TIMEOUT,
+            resume_session: true,
+        }
+    }
+}
+
 /// Optional Docker resource limits for a run.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,10 +63,10 @@ pub struct Limits {
     pub pids: Option<NonZeroU32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkspaceManifest {
-    path: PathBuf,
+    path: Option<PathBuf>,
     #[serde(default)]
     mode: WorkspaceMode,
     #[serde(default)]
@@ -90,6 +104,8 @@ pub enum ConfigError {
     Reference(String, PathBuf),
     #[error("limits.swap_gib requires limits.memory_gib")]
     SwapWithoutMemory,
+    #[error("workspace.mode = 'host' requires workspace.path")]
+    MissingHostPath,
     #[error("workspace.path must not be empty")]
     EmptyPath,
     #[error("cannot expand '~' without a home directory")]
@@ -119,7 +135,7 @@ pub struct Reference {
 /// Validated project paths and workspace mode.
 pub struct Workspace {
     /// Project directory resolved from the task directory.
-    pub directory: PathBuf,
+    pub directory: Option<PathBuf>,
     /// Where the agent saves project edits.
     pub mode: WorkspaceMode,
     /// Named directories in mount name order.
@@ -140,7 +156,7 @@ pub struct Config {
     /// Host output directory for the run.
     pub output_dir: PathBuf,
     /// Optional session supervisor settings.
-    pub recovery: Option<Recovery>,
+    pub recovery: Recovery,
     /// Resource limits for the sandbox.
     pub limits: Limits,
 }
@@ -154,13 +170,19 @@ impl WorkspaceManifest {
     /// Returns an error if a path or reference name is invalid.
     fn resolve(self, task_dir: &Path) -> Result<Workspace, ConfigError> {
         let references = resolve_references(task_dir, self.references)?;
-        if self.path.as_os_str().is_empty() {
-            return Err(ConfigError::EmptyPath);
-        }
-        let directory = resolve(task_dir, &self.path)?;
-        if !directory.is_dir() {
-            return Err(ConfigError::Workspace(directory));
-        }
+        let directory = self
+            .path
+            .map(|path| {
+                if path.as_os_str().is_empty() {
+                    return Err(ConfigError::EmptyPath);
+                }
+                let directory = resolve(task_dir, &path)?;
+                if !directory.is_dir() {
+                    return Err(ConfigError::Workspace(directory));
+                }
+                Ok(directory)
+            })
+            .transpose()?;
         Ok(Workspace {
             directory,
             mode: self.mode,
@@ -178,14 +200,18 @@ impl Workspace {
     /// Returns an error for a linked or incomplete checkout, unresolved paths
     /// or overlapping references.
     fn validate_host_checkout(&self) -> Result<(), ConfigError> {
-        let git = self.directory.join(".git");
+        let directory = self
+            .directory
+            .as_ref()
+            .ok_or(ConfigError::MissingHostPath)?;
+        let git = directory.join(".git");
         if !fs::symlink_metadata(&git).is_ok_and(|meta| meta.is_dir())
             || !fs::symlink_metadata(git.join("config")).is_ok_and(|meta| meta.is_file())
             || !fs::symlink_metadata(git.join("hooks")).is_ok_and(|meta| meta.is_dir())
         {
-            return Err(ConfigError::HostCheckout(self.directory.clone()));
+            return Err(ConfigError::HostCheckout(directory.clone()));
         }
-        let workspace_dir = canonical_path(&self.directory)?;
+        let workspace_dir = canonical_path(directory)?;
         for reference in &self.references {
             let reference_dir = canonical_path(&reference.directory)?;
             if reference_dir.starts_with(&workspace_dir)
@@ -210,7 +236,7 @@ impl Workspace {
         if output_dir.is_symlink() || (output_dir.exists() && !output_dir.is_dir()) {
             return Err(ConfigError::Output);
         }
-        for path in [self.directory.as_path(), prompt].into_iter().chain(
+        for path in self.directory.as_deref().into_iter().chain([prompt]).chain(
             self.references
                 .iter()
                 .map(|reference| reference.directory.as_path()),
@@ -390,7 +416,11 @@ mod tests {
         let run = task_dir();
         let task_dir = run.path();
         assert_eq!(
-            check_manifest(task_dir, VALID).unwrap().workspace.directory,
+            check_manifest(task_dir, VALID)
+                .unwrap()
+                .workspace
+                .directory
+                .unwrap(),
             task_dir.join("project")
         );
     }
@@ -404,7 +434,8 @@ mod tests {
             check_manifest(run.path(), &absolute)
                 .unwrap()
                 .workspace
-                .directory,
+                .directory
+                .unwrap(),
             project
         );
     }
@@ -418,13 +449,7 @@ mod tests {
     #[test]
     fn check_missing_manifest_fields() {
         let run = task_dir();
-        for (manifest, reason) in [
-            ("workspace.path = '.'", "missing field `agent`"),
-            ("agent = 'claude'", "missing field `workspace`"),
-            ("agent = 'claude'\n[workspace]", "missing field `path`"),
-        ] {
-            assert_parse_error(run.path(), manifest, reason);
-        }
+        assert_parse_error(run.path(), "workspace.path = '.'", "missing field `agent`");
     }
 
     #[test]

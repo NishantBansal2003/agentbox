@@ -111,7 +111,7 @@ fn help_public_commands() {
     let home = tempfile::tempdir().unwrap();
     for (args, expected) in [
         (&["--help"][..], "agentbox <COMMAND>"),
-        (&["--help"], "Sign in to the agent provider"),
+        (&["--help"], "Sign in to the agent subscription"),
         (&["--help"], "Start work in a background sandbox"),
         (&["--help"], "Stop the background sandbox for this task"),
         (

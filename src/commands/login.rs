@@ -1,4 +1,4 @@
-//! Sign in to the agent provider.
+//! Sign in to the agent subscription.
 
 use super::CommandError;
 use crate::config::Config;
@@ -14,7 +14,7 @@ pub struct LoginArgs {
 }
 
 impl LoginArgs {
-    /// Sign in to the agent provider.
+    /// Sign in to the agent subscription.
     ///
     /// # Errors
     ///

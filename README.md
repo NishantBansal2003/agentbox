@@ -2,11 +2,12 @@
 
 Agentbox runs Claude Code and Codex in local Docker containers. Keep
 instructions and results together in a task directory. For scanning, use
-an isolated copy of the project. For project builds, use a dedicated
+a private workspace. For project builds, use a dedicated
 host checkout so edits and commits are visible locally.
 
 - **Isolation** — Read-only references and CPU, memory, and process
-  limits. Agents can reach their providers.
+  limits. Agents have direct outbound network access. Host credentials
+  stay outside the container, and model requests use subscription sign-in.
 - **Recovery** — Stop a sandbox and restart it to continue unfinished work.
   Retry failed turns, continue agent sessions, and wait for quota resets.
 - **Monitoring** — View sandbox state, container details, and agent
