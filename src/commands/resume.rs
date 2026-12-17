@@ -13,11 +13,12 @@ pub struct ResumeArgs {
 }
 
 impl ResumeArgs {
-    /// Restart the sandbox to continue unfinished work.
+    /// Restart the retained container with its existing mounts and settings.
     ///
     /// # Errors
     ///
-    /// Returns an error if container management or Docker startup fails.
+    /// Returns an error if the run is missing, cannot resume or Docker fails
+    /// to start.
     pub fn execute(&self) -> Result<(), CommandError> {
         Ok(ContainerInfo::for_task(&self.task_dir)?.resume()?)
     }

@@ -1,4 +1,4 @@
-//! Interpret provider control events without classifying transcript text.
+//! Interpret provider control events and failed-process diagnostics.
 
 use regex::Regex;
 use serde_json::Value;
@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Result of one agent invocation.
+/// Provider turn result used to decide whether and when to retry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The provider completed a turn.
@@ -21,7 +21,7 @@ pub enum Outcome {
     Limited(u64),
 }
 
-/// Only session initialization events can supply a resume argument.
+/// Extract a UUID from a session initialization event for later resume.
 pub fn session(event: &Value) -> Option<Uuid> {
     let id = match event["type"].as_str()? {
         "thread.started" => &event["thread_id"],
@@ -31,15 +31,14 @@ pub fn session(event: &Value) -> Option<Uuid> {
     id.as_str()?.parse().ok()
 }
 
-/// Providers may report fractional Unix seconds.
+/// Convert provider timestamps to whole Unix seconds.
 fn seconds(value: &Value) -> Option<u64> {
     Some(Duration::try_from_secs_f64(value.as_f64()?).ok()?.as_secs())
 }
 
-/// Accept reset times in Unix seconds. Ignore expired or millisecond
-/// timestamps.
+/// Use a future reset in Unix seconds, or fall back to a fixed wait.
 fn deadline(reset: Option<u64>, now: u64) -> u64 {
-    // Allow for clock skew. Without a deadline, wait half an hour.
+    // Add slack for clock skew and bound the wait when the reset is unknown.
     const MARGIN: u64 = 120;
     const FALLBACK: u64 = 1800;
     match reset {
@@ -48,16 +47,18 @@ fn deadline(reset: Option<u64>, now: u64) -> u64 {
     }
 }
 
-/// Classify a failed provider result or the end of a failed process's stderr.
+/// Detect login and quota failures in provider errors or the tail of stderr.
 ///
 /// # Panics
 ///
 /// Panics if the built-in reset timestamp expression is invalid.
 pub fn classify(message: &str, reset: Option<&Value>, now: u64) -> Outcome {
+    // Some providers embed the reset timestamp in the error message.
     static RESET: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:limit reached\||resets_at[=: ]+)([0-9]{10})\b")
             .expect("the provider reset expression must compile")
     });
+    // Match both provider error codes and human-readable messages.
     let text = message.to_ascii_lowercase().replace('_', " ");
     let contains = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
     if contains(&[
@@ -91,7 +92,12 @@ pub fn classify(message: &str, reset: Option<&Value>, now: u64) -> Outcome {
     Outcome::Failed
 }
 
-/// Extract a provider decision from a structured control event.
+/// Read a turn result from a control event. Ordinary transcript events yield
+/// no outcome.
+///
+/// # Panics
+///
+/// Panics if the built-in reset timestamp expression is invalid.
 pub fn decision(event: &Value, now: u64) -> Option<Outcome> {
     match event["type"].as_str()? {
         "rate_limit_event" => {

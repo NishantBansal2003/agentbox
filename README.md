@@ -26,12 +26,12 @@ src/
   main.rs             # CLI entry point and command dispatch
   commands.rs         # Shared command errors and command modules
   commands/           # CLI arguments and handlers
+    dashboard.rs      # Local dashboard for task status and usage
   config.rs           # Task configuration and workspace validation
   agent.rs            # Login, start, and resume arguments for each agent CLI
   sandbox.rs          # Docker container lifecycle and workspace mounts
   runner.rs           # Supervision, retries, and quota waits
   runner/             # Session checkpoints, provider events, and subprocesses
-  dashboard.rs        # Local dashboard for task status and usage
   diagnostics.rs      # Health reports and blocker detection
 docs/
   USAGE.md            # Setup and usage guide

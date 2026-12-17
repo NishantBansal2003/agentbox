@@ -1,7 +1,7 @@
 //! Command-line entry point for agentbox runs.
 
 use crate::commands::{
-    CheckArgs, CommandError, DashArgs, HealthArgs, LoginArgs, LogsArgs, ResumeArgs, StartArgs,
+    CheckArgs, CommandError, DashboardArgs, HealthArgs, LoginArgs, LogsArgs, ResumeArgs, StartArgs,
     StopArgs, SuperviseArgs,
 };
 use clap::{Parser, Subcommand};
@@ -10,11 +10,11 @@ use std::process::ExitCode;
 mod agent;
 mod commands;
 mod config;
-mod dashboard;
 mod diagnostics;
 mod runner;
 mod sandbox;
 
+// Package metadata and command parsing common to every invocation.
 #[derive(Debug, Parser)]
 #[command(
     name = "agentbox",
@@ -26,6 +26,7 @@ struct Cli {
     command: Commands,
 }
 
+// The binary handles host commands and the hidden container supervisor.
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Validate run settings and paths.
@@ -44,7 +45,7 @@ enum Commands {
     Logs(LogsArgs),
     /// Show the dashboard for a task directory or all existing Agentbox
     /// sandboxes.
-    Dash(DashArgs),
+    Dashboard(DashboardArgs),
     #[command(name = runner::SUPERVISE_COMMAND, hide = true, disable_help_flag = true)]
     Supervise(SuperviseArgs),
 }
@@ -64,13 +65,18 @@ impl Commands {
             Self::Resume(args) => args.execute()?,
             Self::Health(args) => args.execute()?,
             Self::Logs(args) => args.execute()?,
-            Self::Dash(args) => args.execute()?,
+            Self::Dashboard(args) => args.execute()?,
             Self::Supervise(args) => return args.execute().map(ExitCode::from),
         }
         Ok(ExitCode::SUCCESS)
     }
 }
 
+/// Initialize logging and report runtime failures once at the CLI boundary.
+///
+/// # Panics
+///
+/// Panics if another global logger was installed before startup.
 fn main() -> ExitCode {
     simple_logger::SimpleLogger::new()
         .with_level(log::LevelFilter::Info)

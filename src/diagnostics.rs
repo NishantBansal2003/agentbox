@@ -11,10 +11,10 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-// Allow ten minutes for quiet tools before flagging a possible stall.
+/// Silence budget for long-running tools, based on both logs and progress.
 const QUIET_SECONDS: u64 = 600;
 
-/// Latest diagnostic events observed for a sandbox.
+/// Run phase, retry deadline and last known problem derived from log events.
 #[derive(Default)]
 pub struct Evidence {
     phase: Option<String>,
@@ -22,6 +22,7 @@ pub struct Evidence {
     last_problem: Option<Problem>,
 }
 
+/// Actionable outcomes shared by the dashboard and health report.
 #[derive(Clone, Copy)]
 enum Problem {
     Login,
@@ -31,7 +32,116 @@ enum Problem {
     Stalled,
 }
 
+/// A health report could not identify the sandbox or write the result.
+#[derive(Debug, thiserror::Error)]
+pub enum HealthError {
+    /// The task's retained container could not be identified or inspected.
+    #[error(transparent)]
+    Sandbox(#[from] sandbox::SandboxError),
+    /// The report could not be serialized or written.
+    #[error("cannot write sandbox health report: {0}")]
+    Output(#[from] io::Error),
+}
+
+/// A diagnostic with a stable JSON kind, evidence and a next action.
+#[derive(Serialize)]
+struct Finding {
+    kind: &'static str,
+    detail: String,
+    next: &'static str,
+}
+
+/// Resource values from one Docker stats sample, with Docker's units intact.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all(deserialize = "PascalCase"))]
+struct Resources {
+    #[serde(rename(deserialize = "CPUPerc"))]
+    cpu_percent: String,
+    #[serde(rename(deserialize = "MemPerc"))]
+    memory_percent: String,
+    #[serde(rename(deserialize = "MemUsage"))]
+    memory_usage: String,
+    #[serde(rename(deserialize = "PIDs"))]
+    pids: String,
+}
+
+/// Recent event evidence and whether either stream has output this invocation.
+#[derive(Default)]
+struct Recent {
+    evidence: Evidence,
+    last_agent_output_at: Option<String>,
+    has_output: bool,
+}
+
+/// One health snapshot used for both human-readable and JSON output.
+#[derive(Serialize)]
+struct Report {
+    container_id: String,
+    phase: String,
+    state: sandbox::ContainerState,
+    resources: Option<Resources>,
+    last_agent_output_at: Option<String>,
+    progress_modified_unix_seconds: Option<u64>,
+    retry_at_unix_seconds: Option<u64>,
+    blockers: Option<String>,
+    findings: Vec<Finding>,
+}
+
+impl Evidence {
+    /// Fold a supervisor or provider event into the current run evidence.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the provider reset timestamp expression is invalid.
+    pub fn observe(&mut self, event: &Value) {
+        if let Some(phase) = event["agentbox"].as_str() {
+            self.phase = Some(phase.into());
+            self.until = event["until"].as_u64();
+            self.last_problem = match phase {
+                "login_required" => Some(Problem::Login),
+                "limited" | "waiting_for_limit" => Some(Problem::Quota),
+                "turn_timeout" => Some(Problem::Timeout),
+                "turn_failed" => Some(Problem::Failed),
+                "stalled" => Some(Problem::Stalled),
+                "done" => None,
+                _ => self.last_problem,
+            };
+            return;
+        }
+        // Keep login and quota evidence across generic provider failures.
+        self.last_problem = match runner::decision(event, now()) {
+            Some(Outcome::Login) => Some(Problem::Login),
+            Some(Outcome::Limited(until)) => {
+                self.until = Some(until);
+                Some(Problem::Quota)
+            }
+            Some(Outcome::Failed)
+                if !matches!(self.last_problem, Some(Problem::Login | Problem::Quota)) =>
+            {
+                Some(Problem::Failed)
+            }
+            Some(Outcome::Success) => None,
+            _ => self.last_problem,
+        };
+    }
+
+    /// Describe the latest known problem for display on the dashboard.
+    pub fn last_problem(&self) -> Option<String> {
+        self.last_problem.map(|problem| problem.finding().detail)
+    }
+
+    /// Detect a scheduled wait that should suppress the stall check.
+    fn waiting(&self, now: u64) -> bool {
+        self.until.is_some_and(|until| until > now)
+            && matches!(
+                self.phase.as_deref(),
+                Some("waiting_for_limit" | "retry" | "stalled" | "continuing")
+            )
+    }
+}
+
 impl Problem {
+    /// Map a provider or supervisor outcome to a user-facing diagnostic.
     fn finding(self) -> Finding {
         let (kind, detail, next) = match self {
             Self::Login => (
@@ -68,126 +178,18 @@ impl Problem {
     }
 }
 
-impl Evidence {
-    /// Record the latest known problem from a supervisor or provider event.
-    pub fn observe(&mut self, event: &Value) {
-        if let Some(phase) = event["agentbox"].as_str() {
-            self.phase = Some(phase.into());
-            self.until = event["until"].as_u64();
-            self.last_problem = match phase {
-                "login_required" => Some(Problem::Login),
-                "limited" | "waiting_for_limit" => Some(Problem::Quota),
-                "turn_timeout" => Some(Problem::Timeout),
-                "turn_failed" => Some(Problem::Failed),
-                "stalled" => Some(Problem::Stalled),
-                "done" => None,
-                _ => self.last_problem,
-            };
-            return;
-        }
-        self.last_problem = match runner::decision(event, now()) {
-            Some(Outcome::Login) => Some(Problem::Login),
-            Some(Outcome::Limited(until)) => {
-                self.until = Some(until);
-                Some(Problem::Quota)
-            }
-            Some(Outcome::Failed)
-                if !matches!(self.last_problem, Some(Problem::Login | Problem::Quota)) =>
-            {
-                Some(Problem::Failed)
-            }
-            Some(Outcome::Success) => None,
-            _ => self.last_problem,
-        };
-    }
-
-    /// Describe the latest known problem for display on the dashboard.
-    pub fn last_problem(&self) -> Option<String> {
-        self.last_problem.map(|problem| problem.finding().detail)
-    }
-
-    fn waiting(&self, now: u64) -> bool {
-        self.until.is_some_and(|until| until > now)
-            && matches!(
-                self.phase.as_deref(),
-                Some("waiting_for_limit" | "retry" | "stalled" | "continuing")
-            )
-    }
-}
-
-/// A health report could not identify the sandbox or write the result.
-#[derive(Debug, thiserror::Error)]
-pub enum HealthError {
-    #[error(transparent)]
-    Sandbox(#[from] sandbox::SandboxError),
-    #[error("cannot write sandbox health report: {0}")]
-    Output(#[from] io::Error),
-}
-
-#[derive(Serialize)]
-struct Finding {
-    kind: &'static str,
-    detail: String,
-    next: &'static str,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all(deserialize = "PascalCase"))]
-struct Resources {
-    #[serde(rename(deserialize = "CPUPerc"))]
-    cpu_percent: String,
-    #[serde(rename(deserialize = "MemPerc"))]
-    memory_percent: String,
-    #[serde(rename(deserialize = "MemUsage"))]
-    memory_usage: String,
-    #[serde(rename(deserialize = "PIDs"))]
-    pids: String,
-}
-
-#[derive(Default)]
-struct Recent {
-    evidence: Evidence,
-    last_agent_output_at: Option<String>,
-    has_output: bool,
-}
-
-#[derive(Serialize)]
-struct Report {
-    container_id: String,
-    phase: String,
-    state: sandbox::ContainerState,
-    resources: Option<Resources>,
-    last_agent_output_at: Option<String>,
-    progress_modified_unix_seconds: Option<u64>,
-    retry_at_unix_seconds: Option<u64>,
-    blockers: Option<String>,
-    findings: Vec<Finding>,
-}
-
-fn now() -> u64 {
-    UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()
-}
-
-/// Read the output of a bounded Docker probe.
-///
-/// # Errors
-///
-/// Returns an error if Docker fails or reports non-UTF-8 output.
-fn output(args: &[&str]) -> io::Result<String> {
-    let result = sandbox::probe(args)?;
-    if !result.status.success() {
-        return Err(io::Error::other("Docker returned an error"));
-    }
-    String::from_utf8(result.stdout).map_err(io::Error::other)
-}
-
 impl Recent {
-    /// Read timestamped logs from the full current container invocation.
+    /// Read a bounded log tail, scoped to the current start time if available.
     ///
     /// # Errors
     ///
     /// Returns an error if Docker cannot retrieve the logs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the provider reset timestamp expression is invalid.
     fn load(info: &ContainerInfo) -> io::Result<Self> {
+        // Retain enough events for context without reading the full transcript.
         const LOG_LINES: &str = "200";
         let mut args = vec!["logs", "--timestamps", "--tail", LOG_LINES];
         if let Some(start) = info.state.started_at.as_deref() {
@@ -213,6 +215,7 @@ impl Recent {
             let Ok(event) = serde_json::from_str::<Value>(text) else {
                 continue;
             };
+            // Only provider events update the provider activity timestamp.
             if event["agentbox"].is_null() && event["type"].is_string() {
                 recent.last_agent_output_at = Some(timestamp.into());
             }
@@ -222,64 +225,12 @@ impl Recent {
     }
 }
 
-/// Open an optional regular file beneath the output directory.
-///
-/// # Errors
-///
-/// Returns an error for symlinks, special files or other inaccessible paths.
-fn task_file(task_dir: &Path, name: &str) -> io::Result<Option<File>> {
-    let output_dir = match open(
-        task_dir.join("out"),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(output_dir) => output_dir,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let file = match openat(
-        output_dir,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(file) => File::from(file),
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("expected a regular file"));
-    }
-    Ok(Some(file))
-}
-
-/// Read a limited snapshot of the agent's active blocker note.
-///
-/// # Errors
-///
-/// Returns an error if the note exists and cannot be safely read.
-fn blockers(task_dir: &Path) -> io::Result<Option<String>> {
-    const MAX_NOTE_BYTES: usize = 16_384;
-    let Some(file) = task_file(task_dir, "BLOCKERS.md")? else {
-        return Ok(None);
-    };
-    let mut bytes = Vec::new();
-    file.take((MAX_NOTE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    let truncated = bytes.len() > MAX_NOTE_BYTES;
-    bytes.truncate(MAX_NOTE_BYTES);
-    let mut text: String = String::from_utf8_lossy(&bytes)
-        .trim()
-        .chars()
-        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .collect();
-    if truncated {
-        text.push_str("\n[Blocker note truncated]");
-    }
-    Ok((!text.is_empty()).then_some(text))
-}
-
 impl Report {
+    /// Collect available evidence and record failed probes as findings.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the provider reset timestamp expression is invalid.
     fn collect(task_dir: &Path, info: ContainerInfo) -> Self {
         let log = Recent::load(&info);
         let mut report = Self {
@@ -327,6 +278,7 @@ impl Report {
         report
     }
 
+    /// Check the task's blocker note and use progress file mtime as activity.
     fn record_task_files(&mut self, task_dir: &Path) {
         self.blockers = blockers(task_dir)
             .map_err(|error| self.unavailable("Blocker note", &error))
@@ -348,6 +300,7 @@ impl Report {
             .map(|time| time.as_secs());
     }
 
+    /// Prefer the log outcome and fall back to exit codes for login and quota.
     fn record_outcome(&mut self, log: Option<Recent>) {
         let problem =
             log.as_ref()
@@ -373,6 +326,7 @@ impl Report {
         }
     }
 
+    /// Preserve a probe failure so missing evidence is visible in the report.
     fn unavailable(&mut self, source: &str, error: &io::Error) {
         self.findings.push(Finding {
             kind: "evidence-unavailable",
@@ -381,7 +335,9 @@ impl Report {
         });
     }
 
+    /// Capture current resource use and flag memory near its limit.
     fn sample_resources(&mut self) {
+        // Flag pressure before the configured memory limit is reached.
         const PRESSURE_PERCENT: f64 = 90.0;
         self.resources = output(&[
             "stats",
@@ -411,6 +367,8 @@ impl Report {
         }
     }
 
+    /// Look for an idle period after prior output, excluding waits and recent
+    /// progress.
     fn check_silence(&mut self, current_time: u64, log: Option<&Recent>) {
         let Some(log) = log else {
             return;
@@ -431,6 +389,7 @@ impl Report {
             });
             return;
         }
+        // Any recent output counts, including stderr and non-JSON lines.
         let since = current_time.saturating_sub(QUIET_SECONDS).to_string();
         match sandbox::probe(&["logs", "--since", &since, "--tail", "1", &self.container_id]) {
             Ok(result) if !result.status.success() => self.unavailable(
@@ -451,6 +410,7 @@ impl Report {
         }
     }
 
+    /// Look for a Docker OOM event since the current container start.
     fn saw_oom(&mut self, now: u64) -> bool {
         let Some(start) = self.state.started_at.as_deref() else {
             return false;
@@ -540,12 +500,94 @@ impl Report {
     }
 }
 
-/// Print the current health report for a task.
+/// Return the current Unix time in seconds for log and quota comparisons.
+fn now() -> u64 {
+    UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()
+}
+
+/// Read the output of a bounded Docker probe.
+///
+/// # Errors
+///
+/// Returns an error if Docker fails or reports non-UTF-8 output.
+fn output(args: &[&str]) -> io::Result<String> {
+    let result = sandbox::probe(args)?;
+    if !result.status.success() {
+        return Err(io::Error::other("Docker returned an error"));
+    }
+    String::from_utf8(result.stdout).map_err(io::Error::other)
+}
+
+/// Open a task artifact for diagnostics without following sandbox symlinks.
+///
+/// # Errors
+///
+/// Returns an error for symlinks, special files or other inaccessible paths.
+fn task_file(task_dir: &Path, name: &str) -> io::Result<Option<File>> {
+    let output_dir = match open(
+        task_dir.join("out"),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(output_dir) => output_dir,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    // Anchor the lookup to the opened directory and avoid blocking on a FIFO
+    // before the file type check.
+    let file = match openat(
+        output_dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => File::from(file),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    Ok(Some(file))
+}
+
+/// Read a limited snapshot of the agent's active blocker note.
+///
+/// # Errors
+///
+/// Returns an error if the note exists and cannot be safely read.
+fn blockers(task_dir: &Path) -> io::Result<Option<String>> {
+    // Bound the preview and use one extra byte to detect truncation.
+    const MAX_NOTE_BYTES: usize = 16_384;
+    let Some(file) = task_file(task_dir, "BLOCKERS.md")? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take((MAX_NOTE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > MAX_NOTE_BYTES;
+    bytes.truncate(MAX_NOTE_BYTES);
+    let mut text: String = String::from_utf8_lossy(&bytes)
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect();
+    if truncated {
+        text.push_str("\n[Blocker note truncated]");
+    }
+    Ok((!text.is_empty()).then_some(text))
+}
+
+/// Inspect the task's retained run and write its current health report.
 ///
 /// # Errors
 ///
 /// Returns an error if the sandbox cannot be identified or the report cannot be
 /// written.
+///
+/// # Panics
+///
+/// Panics if the provider reset timestamp expression is invalid.
 pub fn health(task_dir: &Path, json: bool, writer: impl Write) -> Result<(), HealthError> {
     let report = Report::collect(task_dir, ContainerInfo::for_task(task_dir)?);
     Ok(report.write(json, writer)?)

@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-/// Recovery state for a single run and provider.
+/// Session and quota state that survives restarts of one run and provider.
 pub struct Checkpoint {
     path: PathBuf,
     fields: Map<String, Value>,
 }
 
 impl Checkpoint {
-    /// Ignore missing, malformed or truncated checkpoints.
+    /// Load saved state or start empty if the checkpoint is missing or invalid.
     ///
     /// # Errors
     ///
@@ -33,7 +33,8 @@ impl Checkpoint {
         self.fields.get("session")?.as_str()?.parse().ok()
     }
 
-    /// Replace the checkpoint atomically so a stopped run can resume.
+    /// Replace the checkpoint atomically so an interrupted write preserves the
+    /// previous state.
     ///
     /// # Errors
     ///
@@ -46,7 +47,7 @@ impl Checkpoint {
         Ok(())
     }
 
-    /// Save a newly reported conversation ID.
+    /// Save a conversation ID only when the provider reports a new value.
     ///
     /// # Errors
     ///
@@ -60,7 +61,7 @@ impl Checkpoint {
         self.save()
     }
 
-    /// Persist or clear the retry deadline.
+    /// Persist the retry deadline in Unix seconds, or clear it with `None`.
     ///
     /// # Errors
     ///
@@ -70,7 +71,7 @@ impl Checkpoint {
         self.save()
     }
 
-    /// Keep the deadline on disk until the wait finishes.
+    /// Wait out a saved quota deadline before starting a turn.
     ///
     /// # Errors
     ///
@@ -97,6 +98,7 @@ impl Checkpoint {
             )?;
             sleep(until - now);
         }
+        // A restart during sleep still needs the deadline.
         self.set_reset(None)
     }
 }

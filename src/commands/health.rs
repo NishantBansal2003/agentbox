@@ -17,12 +17,15 @@ pub struct HealthArgs {
 }
 
 impl HealthArgs {
-    /// Print health evidence for the selected sandbox.
+    /// Write a text or JSON snapshot of the selected run's health.
     ///
     /// # Errors
     ///
-    /// Returns an error if the sandbox cannot be inspected or the report cannot
-    /// be written.
+    /// Returns an error if inspection or report output fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the provider reset timestamp expression is invalid.
     pub fn execute(&self) -> Result<(), CommandError> {
         Ok(diagnostics::health(
             &self.task_dir,

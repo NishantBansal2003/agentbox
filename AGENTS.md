@@ -29,6 +29,10 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Deny warnings and Clippy pedantic lints. Scope any justified lint
   exception to the item that requires it and explain why.
 - Keep consecutive imports together without blank lines.
+- After imports and module declarations, group module-level constants and
+  statics at the top, then declare structs, enums and other types. Group
+  their impl blocks in type declaration order, followed by free functions
+  and inline tests.
 - Use `thiserror` for runtime errors and include the operation that
   failed. Use descriptive assertions and `expect` messages for broken
   invariants. Reserve bare `unwrap()` for tests.

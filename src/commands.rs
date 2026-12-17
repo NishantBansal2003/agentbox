@@ -1,12 +1,11 @@
 //! Command arguments and handlers for the Agentbox CLI.
 
 use crate::config::ConfigError;
-use crate::dashboard::DashboardError;
 use crate::runner::RunnerError;
 use crate::sandbox::SandboxError;
 
 mod check;
-mod dash;
+mod dashboard;
 mod health;
 mod login;
 mod logs;
@@ -15,7 +14,8 @@ mod start;
 mod stop;
 mod supervise;
 pub use check::CheckArgs;
-pub use dash::DashArgs;
+pub use dashboard::DashboardArgs;
+use dashboard::DashboardError;
 pub use health::HealthArgs;
 pub use login::LoginArgs;
 pub use logs::LogsArgs;
@@ -24,7 +24,7 @@ pub use start::StartArgs;
 pub use stop::StopArgs;
 pub use supervise::SuperviseArgs;
 
-/// Runtime failures reported by the CLI.
+/// Operation errors forwarded with their original messages to the CLI boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
     /// Invalid run settings or paths.

@@ -16,11 +16,11 @@ pub struct LogsArgs {
 }
 
 impl LogsArgs {
-    /// Show captured output from the Agentbox sandbox.
+    /// Stream the retained container's logs through Docker.
     ///
     /// # Errors
     ///
-    /// Returns an error if container management or Docker startup fails.
+    /// Returns an error if lookup fails or Docker cannot start.
     pub fn execute(&self) -> Result<(), CommandError> {
         Ok(ContainerInfo::for_task(&self.task_dir)?.logs(self.follow)?)
     }

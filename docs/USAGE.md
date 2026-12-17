@@ -131,7 +131,7 @@ paths using SHA-256.
 ```sh
 cargo run -- login ./my-task
 cargo run -- start ./my-task
-cargo run -- dash ./my-task
+cargo run -- dashboard ./my-task
 cargo run -- logs -f ./my-task
 ```
 
@@ -165,13 +165,13 @@ container created with the old proxy setup to direct networking, remove
 `start` again. Keep the Docker volumes to retain your subscription
 login, session, and workspace. Task output stays on the host.
 
-Run `cargo run -- dash` and open <http://127.0.0.1:8765/> for sandbox
+Run `cargo run -- dashboard` and open <http://127.0.0.1:8765/> for sandbox
 state, container IDs, start and finish times, exit codes, activity,
 retry times, and token usage. The page refreshes every 15 seconds.
-Counts cover completed turns in retained logs. By default, `dash` shows
+Counts cover completed turns in retained logs. By default, `dashboard` shows
 all Agentbox sandboxes that still exist in Docker, including stopped
 ones. Pass a task directory to show only its sandbox, or save a snapshot with
-`cargo run -- dash --once ./my-task > my-task/dashboard.html`.
+`cargo run -- dashboard --once ./my-task > my-task/dashboard.html`.
 
 ### Diagnose a sandbox
 

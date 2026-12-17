@@ -8,16 +8,21 @@ use std::ffi::OsString;
 /// Forward provider flags verbatim to the recovery supervisor.
 #[derive(Debug, Args)]
 pub struct SuperviseArgs {
+    // The runner parses the fixed prefix. Clap leaves provider flags intact.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<OsString>,
 }
 
 impl SuperviseArgs {
-    /// Preserve the supervisor's run status on exit.
+    /// Return the task status code for the container exit.
     ///
     /// # Errors
     ///
     /// Returns an error for invalid arguments or supervisor failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a provider worker panics or a piped stream is missing.
     pub fn execute(&self) -> Result<u8, CommandError> {
         Ok(runner::supervise(&self.args)?)
     }

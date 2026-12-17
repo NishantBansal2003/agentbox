@@ -10,8 +10,10 @@ mod health;
 mod runs;
 mod workspace;
 
+/// A minimal manifest for the project directory created by `setup`.
 const VALID: &str = "agent = 'claude'\n[workspace]\npath = 'project'";
 
+/// Run from outside the task with a private home and no host Docker on PATH.
 fn run(home: &TempDir, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_agentbox"))
         .env_remove("RUST_LOG")
@@ -23,6 +25,7 @@ fn run(home: &TempDir, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Create task inputs and leave manifest and Docker setup to each test.
 fn setup() -> TempDir {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join("run");
@@ -36,6 +39,7 @@ fn check(home: &TempDir, manifest: &str) -> Output {
     run(home, &["check", "run"])
 }
 
+/// Assert the CLI's runtime error contract and return the logged message.
 fn failure(output: &Output) -> &str {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(output.stdout, b"");
@@ -45,6 +49,7 @@ fn failure(output: &Output) -> &str {
         .expect("runtime errors must be logged to stderr")
 }
 
+/// Install a Docker stand-in that exposes arguments and a known exit code.
 fn record_docker(dir: &std::path::Path) {
     let docker = dir.join("docker");
     fs::write(&docker, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 17\n").unwrap();
@@ -53,7 +58,6 @@ fn record_docker(dir: &std::path::Path) {
 
 #[test]
 fn check_from_outside_task_directory() {
-    // The CLI uses the supplied task directory and the caller's home.
     let home = setup();
     let output = check(&home, "agent = 'codex'\nworkspace.path = '~/run/project'");
     assert!(output.status.success(), "{output:?}");
@@ -72,8 +76,11 @@ fn usage_invalid_arguments() {
         (&["check"][..], "required arguments were not provided"),
         (&["check", "run", "extra"], "unexpected argument 'extra'"),
         (&["other", "run"], "unrecognized subcommand 'other'"),
-        (&["dash", "--bad"], "unexpected argument '--bad'"),
-        (&["dash", "--bad", "run"], "unexpected argument '--bad'"),
+        (&["dashboard", "--bad"], "unexpected argument '--bad'"),
+        (
+            &["dashboard", "--bad", "run"],
+            "unexpected argument '--bad'",
+        ),
         (
             &["logs", "--invalid", "run"],
             "unexpected argument '--invalid'",
@@ -120,9 +127,9 @@ fn help_public_commands() {
         ),
         (&["help"], "agentbox <COMMAND>"),
         (&["check", "--help"], "<TASK_DIR>"),
-        (&["dash", "--help"], "[TASK_DIR]"),
+        (&["dashboard", "--help"], "[TASK_DIR]"),
         (
-            &["dash", "--help"],
+            &["dashboard", "--help"],
             "Omit it to show all existing Agentbox sandboxes",
         ),
         (&["health", "--help"], "--json"),

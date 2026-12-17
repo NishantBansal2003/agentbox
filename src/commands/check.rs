@@ -13,11 +13,15 @@ pub struct CheckArgs {
 }
 
 impl CheckArgs {
-    /// Validate run settings and paths.
+    /// Check the manifest and mount paths before any Docker operation.
     ///
     /// # Errors
     ///
     /// Returns an error if the run settings or paths are invalid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if stdout cannot be written.
     pub fn execute(&self) -> Result<(), CommandError> {
         Config::load(&self.task_dir)?;
         println!("run configuration is valid");

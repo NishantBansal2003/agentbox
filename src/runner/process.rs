@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-// Bound memory even when an agent emits a large diagnostic without newlines.
+/// Maximum stderr bytes retained for failure classification.
 const TAIL: usize = 4096;
 
 /// Forward diagnostics, retaining only the tail for failure classification.
@@ -27,12 +27,13 @@ fn diagnostics(mut reader: impl Read, writer: &mut impl Write) -> io::Result<Vec
             return Ok(tail);
         }
         writer.write_all(&buf[..count])?;
+        // Discard old bytes before appending so long lines stay bounded.
         tail.drain(..(tail.len() + count).saturating_sub(TAIL));
         tail.extend_from_slice(&buf[..count]);
     }
 }
 
-/// Forward raw lines even when the provider emits malformed JSON.
+/// Forward every line and use valid JSON events to update recovery state.
 ///
 /// # Errors
 ///
@@ -55,8 +56,7 @@ fn stream(
             continue;
         };
         observe(&event)?;
-        // A generic final failure must not erase a more specific provider
-        // error.
+        // Keep an earlier provider decision when a generic failure follows it.
         if let Some(next) = events::decision(&event, now())
             && (next != Outcome::Failed || outcome.is_none())
         {
@@ -104,10 +104,12 @@ pub fn invoke(
         });
         let result = stream(stdout, output, now, observe);
         if result.is_err() {
+            // With stdout no longer drained, the child may block on a write.
             let _ = kill_process_group(group, Signal::KILL);
         }
         let status = child.wait();
         let _ = cancel.send(());
+        // Descendants can hold stderr open after the main child exits.
         let _ = kill_process_group(group, Signal::KILL);
         let tail = tail.join().expect("diagnostic reader must not panic")?;
         let status = status?;

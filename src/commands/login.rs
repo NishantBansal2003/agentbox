@@ -14,11 +14,11 @@ pub struct LoginArgs {
 }
 
 impl LoginArgs {
-    /// Sign in to the agent subscription.
+    /// Open the subscription login flow in a container with a persistent home.
     ///
     /// # Errors
     ///
-    /// Returns an error if validation, container setup or Docker startup fails.
+    /// Returns an error if validation, volume setup or Docker startup fails.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
         Ok(Sandbox::new(config)?.login()?)

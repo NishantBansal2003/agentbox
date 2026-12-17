@@ -18,14 +18,16 @@ mod events;
 mod process;
 pub use events::{Outcome, decision};
 
-/// Internal command invoked by the sandbox when recovery is configured.
+/// Hidden CLI entry point the sandbox uses to start the supervisor.
 pub const SUPERVISE_COMMAND: &str = "__supervise";
 
-/// An invalid container invocation or a supervisor failure.
+/// Failures that prevent the supervisor from returning a task exit status.
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
+    /// The container did not supply the required supervisor settings.
     #[error("invalid recovery arguments")]
     Arguments,
+    /// A run file, provider process or output stream failed.
     #[error("recovery failed: {0}")]
     Io(#[from] io::Error),
 }
@@ -39,22 +41,7 @@ pub enum SessionMode {
     Resume,
 }
 
-impl SessionMode {
-    /// Encode the session mode for the internal container command.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Fresh => "fresh",
-            Self::Resume => "resume",
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        [Self::Fresh, Self::Resume]
-            .into_iter()
-            .find(|mode| mode.as_str() == value)
-    }
-}
-
+/// Settings for launching and retrying turns within one container invocation.
 struct Runner {
     agent: Agent,
     args: Vec<String>,
@@ -68,41 +55,27 @@ struct Runner {
     now: fn() -> u64,
 }
 
+/// Retry state for consecutive failures or short turns without progress.
 #[derive(Default)]
 struct Backoff {
     error_delay: u64,
     fast_turns: u16,
 }
 
-impl Backoff {
-    /// Short turns without a progress update count toward the stall limit.
-    const FAST: Duration = Duration::from_secs(120);
+impl SessionMode {
+    /// Encode the session mode for the internal container command.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Resume => "resume",
+        }
+    }
 
-    /// Back off after crashes and repeated short turns without progress.
-    fn next(&mut self, failed: bool, elapsed: Duration, unchanged: bool) -> (&str, u64) {
-        // Crashes start at one minute and double up to half an hour.
-        const FIRST: u64 = 60;
-        const MAX: u64 = 1800;
-        // Keep quick successes from spinning. Pause after three without
-        // progress.
-        const PAUSE: u64 = 10;
-        const FAST_LIMIT: u16 = 3;
-        if failed {
-            self.fast_turns = 0;
-            self.error_delay = (self.error_delay * 2).clamp(FIRST, MAX);
-            return ("retry", self.error_delay);
-        }
-        self.error_delay = 0;
-        self.fast_turns = if elapsed < Self::FAST && unchanged {
-            self.fast_turns + 1
-        } else {
-            0
-        };
-        if self.fast_turns >= FAST_LIMIT {
-            ("stalled", MAX)
-        } else {
-            ("continuing", PAUSE)
-        }
+    /// Read the session mode passed by the container entry point.
+    fn parse(value: &str) -> Option<Self> {
+        [Self::Fresh, Self::Resume]
+            .into_iter()
+            .find(|mode| mode.as_str() == value)
     }
 }
 
@@ -112,14 +85,15 @@ impl Runner {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid arguments or an inaccessible agent home.
+    /// Rejects invalid arguments, missing required environment variables
+    /// or an agent home that cannot be created.
     fn from_environment(args: &[OsString]) -> Result<Self, RunnerError> {
         let args = args
             .iter()
             .map(|arg| arg.to_str().ok_or(RunnerError::Arguments))
             .collect::<Result<Vec<_>, _>>()?;
-        // The sandbox prepends supervisor settings and leaves the remaining
-        // arguments to the provider.
+        // The fixed prefix belongs to Agentbox. Forward the remaining flags to
+        // the provider when starting a fresh turn.
         let [attempts, timeout, mode, prompt, agent, flags @ ..] = args.as_slice() else {
             return Err(RunnerError::Arguments);
         };
@@ -147,12 +121,15 @@ impl Runner {
         })
     }
 
-    /// Run the invocation budget, keeping the last session and pending quota
-    /// reset.
+    /// Run turns until DONE, a login failure or the retry budget is exhausted.
     ///
     /// # Errors
     ///
     /// Returns an error for inaccessible run files, output or agent processes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a provider worker panics or a piped stream is missing.
     fn run(
         &self,
         launch: impl Fn() -> Command,
@@ -165,9 +142,8 @@ impl Runner {
         let progress = self.output_dir.join("PROGRESS.md");
         let modified = || progress.metadata().and_then(|m| m.modified()).ok();
         fs::create_dir_all(&self.output_dir)?;
-        // Keep supervisor state in the workspace volume, beside the
-        // host-mounted out directory. Even fresh turns must honor a quota reset
-        // saved by an earlier invocation.
+        // Store the checkpoint beside out in the workspace volume. Fresh
+        // sessions still honor a saved quota reset.
         let mut state = Checkpoint::load(
             self.output_dir
                 .with_file_name(format!(".{agent}-state.json")),
@@ -225,6 +201,8 @@ impl Runner {
                     return Ok(77);
                 }
                 Outcome::Limited(until) => {
+                    // A quota rejection delays the current turn without
+                    // spending a retry.
                     state.set_reset(Some(until))?;
                     continue;
                 }
@@ -248,12 +226,47 @@ impl Runner {
     }
 }
 
+impl Backoff {
+    /// Short turns without a progress update count toward the stall limit.
+    const FAST: Duration = Duration::from_secs(120);
+
+    /// Back off after crashes and repeated short turns without progress.
+    fn next(&mut self, failed: bool, elapsed: Duration, unchanged: bool) -> (&str, u64) {
+        // Double the delay on consecutive failures, within these bounds.
+        const FIRST: u64 = 60;
+        const MAX: u64 = 1800;
+        // Pace successful turns and use the maximum delay if they keep
+        // finishing quickly without progress.
+        const PAUSE: u64 = 10;
+        const FAST_LIMIT: u16 = 3;
+        if failed {
+            self.fast_turns = 0;
+            self.error_delay = (self.error_delay * 2).clamp(FIRST, MAX);
+            return ("retry", self.error_delay);
+        }
+        self.error_delay = 0;
+        self.fast_turns = if elapsed < Self::FAST && unchanged {
+            self.fast_turns + 1
+        } else {
+            0
+        };
+        if self.fast_turns >= FAST_LIMIT {
+            ("stalled", MAX)
+        } else {
+            ("continuing", PAUSE)
+        }
+    }
+}
+
 /// Run the internal container command after workspace initialization.
 ///
 /// # Errors
 ///
-/// Returns an error for invalid arguments, missing paths or supervisor
-/// failures.
+/// Returns an error for invalid settings or a run setup or I/O failure.
+///
+/// # Panics
+///
+/// Panics if a provider worker panics or a piped stream is missing.
 pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
     let runner = Runner::from_environment(args)?;
     Ok(runner.run(

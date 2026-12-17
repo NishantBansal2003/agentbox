@@ -14,11 +14,15 @@ pub struct StartArgs {
 }
 
 impl StartArgs {
-    /// Start work in a background sandbox.
+    /// Validate the task, prepare its workspace mounts and launch Docker.
     ///
     /// # Errors
     ///
     /// Returns an error if validation, container setup or Docker startup fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a validated host workspace has no project directory.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
         Ok(Sandbox::new(config)?.start()?)

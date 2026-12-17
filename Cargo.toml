@@ -36,4 +36,5 @@ uuid = { version = "1", default-features = false }
 warnings = "deny"
 
 [lints.clippy]
-pedantic = "deny"
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }

@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use tempfile::TempDir;
 
+/// Fake a matching container inspection and let each test define its probes.
 fn fixture(state: &str, probes: &str) -> TempDir {
     let home = setup();
     let docker = home.path().join("docker");
@@ -23,6 +24,7 @@ esac
     home
 }
 
+/// Require successful health output before checking its findings.
 fn report(home: &TempDir) -> Value {
     let output = run(home, &["health", "run", "--json"]);
     assert!(output.status.success(), "{output:?}");

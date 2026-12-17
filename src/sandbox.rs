@@ -12,8 +12,27 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Largest Docker probe stream accepted for diagnostics, in bytes.
+/// Maximum bytes read into memory per stream for a Docker probe.
 const MAX_PROBE_OUTPUT: u64 = 1_048_576;
+
+/// Resume requires the container to have the current subscription policy label.
+const SUBSCRIPTION_POLICY: &str = "subscription-v1";
+
+/// Clear image-provided credentials and overrides before running an agent CLI.
+const SUBSCRIPTION_ENV: &str = r"unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN OPENAI_BASE_URL
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
+unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ENABLE_CLAUDEAI_MCP_SERVERS=false
+";
+
+/// Stage the initial copy so a retry never picks up a half-copied project.
+const PREPARE: &str = r#"if [ ! -d project ]; then
+    staging=$(mktemp -d .init.XXXXXX)
+    cp -RP /source/. "$staging/"
+    mv -T "$staging" project
+fi
+cd project
+"#;
 
 /// A run input or Docker operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -32,34 +51,61 @@ pub enum SandboxError {
     Docker(String),
     #[error("cannot start docker: {0}")]
     Exec(#[source] io::Error),
+    /// The retained container lacks the current subscription policy label.
     #[error("this container predates subscription-only runs; remove it and start a new run")]
     LegacyRun,
     #[error("sandbox input contains a special file: {0}")]
     SpecialFile(PathBuf),
+    /// Docker returned malformed metadata or an unexpected ownership label.
     #[error("unexpected Docker run metadata")]
     Metadata,
     #[error("cannot resume a run in state {0}")]
     Resume(String),
 }
 
-/// Policy version stored on containers eligible for resume.
-const SUBSCRIPTION_POLICY: &str = "subscription-v1";
-
-/// Keep both CLIs on their dedicated subscription sign-in.
-const SUBSCRIPTION_ENV: &str = r"unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN OPENAI_BASE_URL
-unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
-unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
-export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ENABLE_CLAUDEAI_MCP_SERVERS=false
-";
-
-/// A sandbox configured to launch with validated task settings.
+/// Validated task settings and volume identity shared by login and start.
 pub struct Sandbox {
     config: Config,
     volume: String,
 }
 
+/// Docker lifecycle data used to report task status and decide when to resume.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "PascalCase"))]
+pub struct ContainerState {
+    status: String,
+    /// Exit code recorded by Docker.
+    pub exit_code: Option<u64>,
+    /// Whether Docker recorded an OOM kill.
+    #[serde(rename(deserialize = "OOMKilled"), default)]
+    pub oom_killed: bool,
+    /// Time the container last started.
+    pub started_at: Option<String>,
+    /// Time the container last exited.
+    pub finished_at: Option<String>,
+    /// Error text Docker attached to the container state.
+    pub error: Option<String>,
+}
+
+/// An inspected run whose ownership label matches the expected task.
+#[derive(Deserialize)]
+pub struct ContainerInfo {
+    /// Immutable Docker container ID.
+    pub id: String,
+    owner: String,
+    #[serde(default)]
+    isolation: Option<String>,
+    /// Provider name recorded when the run started.
+    pub agent: String,
+    /// Display title recorded when the run started.
+    pub title: String,
+    /// Docker's lifecycle details.
+    pub state: ContainerState,
+}
+
 impl Sandbox {
-    /// Associate the task and workspace with their persistent Docker volumes.
+    /// Derive volume names from the task and project paths so changing the
+    /// project uses separate storage.
     ///
     /// # Errors
     ///
@@ -77,6 +123,7 @@ impl Sandbox {
             .chain(workspace_dir.as_deref())
         {
             hash.update(path.as_os_str().as_encoded_bytes());
+            // Delimit paths to distinguish pairs with the same concatenation.
             hash.update([0]);
         }
         let volume = format!("agentbox-{:x}", hash.finalize());
@@ -87,9 +134,7 @@ impl Sandbox {
     fn apply_common_options(&self, docker: &mut Command) {
         self.apply_limits(docker);
         let volume = &self.volume;
-        // Both CLIs reuse this volume across containers. Claude stores its
-        // login in the Linux home directory by default. Codex is told to use
-        // file storage instead of a keyring.
+        // Share the provider's home volume between login and task containers.
         docker.args([
             "--network=bridge",
             "--env=HOME=/agent-home",
@@ -99,8 +144,8 @@ impl Sandbox {
                 self.config.agent
             ),
         ]);
-        // Docker injects its client proxy settings into new containers unless
-        // explicitly overridden. Proxy URLs can carry host credentials.
+        // Clear Docker's injected client proxy settings, which may carry
+        // host credentials.
         docker.args([
             "--env=HTTP_PROXY=",
             "--env=http_proxy=",
@@ -169,7 +214,11 @@ impl Sandbox {
     ///
     /// # Errors
     ///
-    /// Returns an error if sandbox setup or Docker startup fails.
+    /// Reports mount preparation or Docker startup failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a validated host workspace has no project directory.
     pub fn start(&self) -> Result<(), SandboxError> {
         let task_dir = self.config.task_dir();
         let name = container_name(task_dir);
@@ -221,6 +270,7 @@ impl Sandbox {
             source,
         })?;
         check_tree(output_dir)?;
+        // Keep artifacts visible on the host and recovery state in the volume.
         docker.args([
             "--mount",
             &format!("type=bind,src={source},dst=/workspace/out,bind-recursive=disabled"),
@@ -264,10 +314,10 @@ impl Sandbox {
         exec_docker(docker)
     }
 
-    /// Select the provider command and launch the supervisor.
+    /// Prepare the workspace, check subscription mode and exec the supervisor
+    /// with its settings followed by the provider arguments.
     fn append_start_args(&self, docker: &mut Command, prepare: &str) {
-        // Login selects claude.ai. Check that Claude is still using that
-        // subscription before launching an unattended turn.
+        // Recheck Claude's auth method before every unattended run.
         const CHECK_CLAUDE: &str = r#"if ! (cd /tmp && claude auth status --json) |
     grep -Eq '"authMethod"[[:space:]]*:[[:space:]]*"claude[.]ai"'; then
     printf '%s\n' '{"agentbox":"login_required"}'
@@ -298,13 +348,16 @@ fi
             .args(self.config.agent.start_args());
     }
 
-    /// Attach the checkout and its Git database while protecting hooks and
-    /// config.
+    /// Share the working tree and Git objects while masking the host config
+    /// and hooks.
     ///
     /// # Errors
     ///
-    /// Returns an error for inaccessible paths or paths that cannot be encoded
-    /// for Docker.
+    /// Rejects inaccessible paths, special files and invalid mount sources.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a validated host workspace has no project directory.
     fn mount_checkout(&self, docker: &mut Command) -> Result<(), SandboxError> {
         let directory = self
             .config
@@ -331,104 +384,6 @@ fi
     }
 }
 
-/// Publish the project only when the entire copy succeeds.
-const PREPARE: &str = r#"if [ ! -d project ]; then
-    staging=$(mktemp -d .init.XXXXXX)
-    cp -RP /source/. "$staging/"
-    mv -T "$staging" project
-fi
-cd project
-"#;
-
-/// Reject host sockets and other special files in a shared directory.
-///
-/// # Errors
-///
-/// Returns an error if an entry cannot be read or is a special file.
-fn check_tree(directory: &Path) -> Result<(), SandboxError> {
-    let entries = std::fs::read_dir(directory).map_err(|source| SandboxError::Resolve {
-        path: directory.into(),
-        source,
-    })?;
-    for entry in entries {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            check_tree(&entry.path())?;
-        } else if !kind.is_file() && !kind.is_symlink() {
-            return Err(SandboxError::SpecialFile(entry.path()));
-        }
-    }
-    Ok(())
-}
-
-/// Resolve a Docker input or report the path that failed.
-fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
-    path.canonicalize().map_err(|source| SandboxError::Resolve {
-        path: path.into(),
-        source,
-    })
-}
-
-/// Identify the run independently of edits to its manifest.
-///
-/// # Errors
-///
-/// Returns an error if the task directory cannot be resolved.
-pub fn run_name(task_dir: &Path) -> Result<String, SandboxError> {
-    Ok(container_name(&canonical_path(task_dir)?))
-}
-
-/// Derive the container name from the canonical task directory.
-fn container_name(task_dir: &Path) -> String {
-    format!(
-        "agentbox-{:x}",
-        Sha256::digest(task_dir.as_os_str().as_encoded_bytes())
-    )
-}
-
-/// Encode one read-only mount without including nested mounts.
-///
-/// # Errors
-///
-/// Returns an error for inaccessible paths or unsupported CSV characters.
-fn mount(path: &Path, target: &str) -> Result<String, SandboxError> {
-    let source = canonical_path(path)?;
-    let value = mount_source(&source)?;
-    Ok(format!(
-        "type=bind,src={value},dst={target},readonly,bind-recursive=disabled"
-    ))
-}
-
-/// Docker parses --mount as CSV even when no shell is involved.
-///
-/// # Errors
-///
-/// Returns an error for paths that cannot be encoded as one field.
-fn mount_source(path: &Path) -> Result<&str, SandboxError> {
-    path.to_str()
-        .filter(|s| !s.contains([',', '"', '\n', '\r']))
-        .ok_or_else(|| SandboxError::Mount(path.into()))
-}
-
-/// Docker's recorded lifecycle details for a sandbox.
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all(deserialize = "PascalCase"))]
-pub struct ContainerState {
-    status: String,
-    /// Exit code recorded by Docker.
-    pub exit_code: Option<u64>,
-    /// Whether Docker recorded an OOM kill.
-    #[serde(rename(deserialize = "OOMKilled"), default)]
-    pub oom_killed: bool,
-    /// Time the container last started.
-    pub started_at: Option<String>,
-    /// Time the container last exited.
-    pub finished_at: Option<String>,
-    /// Error text Docker attached to the container state.
-    pub error: Option<String>,
-}
-
 impl ContainerState {
     /// Whether Docker has recorded the container exiting.
     pub fn is_exited(&self) -> bool {
@@ -440,7 +395,7 @@ impl ContainerState {
         self.status == "running"
     }
 
-    /// Translate the container state into the Agentbox task state.
+    /// Interpret exit codes as task phases, giving Docker's OOM flag priority.
     pub fn phase(&self) -> &str {
         match (self.status.as_str(), self.exit_code) {
             ("exited", _) if self.oom_killed => "out-of-memory",
@@ -455,103 +410,15 @@ impl ContainerState {
     }
 }
 
-/// A container whose ownership label matches the run.
-#[derive(Deserialize)]
-pub struct ContainerInfo {
-    /// Immutable Docker container ID.
-    pub id: String,
-    owner: String,
-    #[serde(default)]
-    isolation: Option<String>,
-    /// Provider name recorded when the run started.
-    pub agent: String,
-    /// Display title recorded when the run started.
-    pub title: String,
-    /// Docker's lifecycle details.
-    pub state: ContainerState,
-}
-
-/// Run a one-shot Docker inspection or diagnostic with a wall-clock limit.
-///
-/// # Errors
-///
-/// Returns an error if Docker cannot run, exceeds the time or output limit, or
-/// cannot be read.
-pub fn probe(args: &[&str]) -> io::Result<Output> {
-    const TIMEOUT: Duration = Duration::from_secs(5);
-    probe_command(Command::new("docker").args(args), TIMEOUT)
-}
-
-/// Capture a command's output and terminate it if it exceeds the timeout.
-///
-/// # Errors
-///
-/// Returns an error if the process cannot finish or its output cannot be read.
-fn probe_command(command: &mut Command, timeout: Duration) -> io::Result<Output> {
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()?;
-    let start = Instant::now();
-    let status = loop {
-        let result = child.try_wait();
-        match result {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if let Some(delay) = probe_poll_delay(start.elapsed(), timeout) {
-                    thread::sleep(delay);
-                    continue;
-                }
-            }
-            Err(_) => {}
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(result
-            .err()
-            .unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Docker probe timed out")));
-    };
-    Ok(Output {
-        status,
-        stdout: read_probe_output(&mut stdout)?,
-        stderr: read_probe_output(&mut stderr)?,
-    })
-}
-
-/// Wait at most one poll interval or the time left in the probe budget.
-fn probe_poll_delay(elapsed: Duration, timeout: Duration) -> Option<Duration> {
-    const POLL: Duration = Duration::from_millis(25);
-    let remaining = timeout.saturating_sub(elapsed);
-    (!remaining.is_zero()).then_some(remaining.min(POLL))
-}
-
-/// Read one captured stream up to the Docker probe output limit.
-///
-/// # Errors
-///
-/// Returns an error if reading fails or the stream exceeds the limit.
-fn read_probe_output(mut stream: impl Read + Seek) -> io::Result<Vec<u8>> {
-    stream.rewind()?;
-    let mut bytes = Vec::new();
-    stream.take(MAX_PROBE_OUTPUT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_PROBE_OUTPUT {
-        return Err(io::Error::other("Docker probe output exceeded the limit"));
-    }
-    Ok(bytes)
-}
-
 impl ContainerInfo {
-    /// Inspect one sandbox and verify its ownership before reading or operating
-    /// on it.
+    /// Check that Docker returned the expected run before using its ID.
     ///
     /// # Errors
     ///
     /// Returns an error if the probe fails or the response does not identify
     /// the expected run.
     pub fn inspect(target: &str, owner: &str) -> Result<Self, SandboxError> {
+        // Read just the labels and state the CLI uses to keep the probe small.
         const TEMPLATE: &str = concat!(
             r#"{"id":{{json .Id}},"owner":{{json (index .Config.Labels "agentbox.run")}},"#,
             r#""isolation":{{json (index .Config.Labels "agentbox.isolation")}},"#,
@@ -587,8 +454,8 @@ impl ContainerInfo {
     ///
     /// # Errors
     ///
-    /// Returns an error if the container cannot be resumed or Docker cannot
-    /// start.
+    /// Requires an exited run that still has work and uses the current policy.
+    /// Reports Docker startup failures.
     pub fn resume(self) -> Result<(), SandboxError> {
         if !self.state.is_exited() || self.state.phase() == "done" {
             return Err(SandboxError::Resume(self.state.phase().into()));
@@ -628,11 +495,163 @@ impl ContainerInfo {
     /// Returns an error if Docker cannot start.
     fn exec(self, args: &[&str]) -> Result<(), SandboxError> {
         let mut docker = Command::new("docker");
-        // The ID still identifies the inspected container if its name is
-        // reused.
+        // Use the ID in case the container name has been reused since inspect.
         docker.args(args).arg(self.id);
         exec_docker(docker)
     }
+}
+
+/// Reject special files such as host sockets before sharing a directory.
+/// Walk directories without following symlinks.
+///
+/// # Errors
+///
+/// Returns an error if an entry cannot be read or is a special file.
+fn check_tree(directory: &Path) -> Result<(), SandboxError> {
+    let entries = std::fs::read_dir(directory).map_err(|source| SandboxError::Resolve {
+        path: directory.into(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            check_tree(&entry.path())?;
+        } else if !kind.is_file() && !kind.is_symlink() {
+            return Err(SandboxError::SpecialFile(entry.path()));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve symlinks before giving Docker a host path.
+///
+/// # Errors
+///
+/// Reports the original path if it cannot be resolved.
+fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
+    path.canonicalize().map_err(|source| SandboxError::Resolve {
+        path: path.into(),
+        source,
+    })
+}
+
+/// Identify the run independently of edits to its manifest.
+///
+/// # Errors
+///
+/// Returns an error if the task directory cannot be resolved.
+pub fn run_name(task_dir: &Path) -> Result<String, SandboxError> {
+    Ok(container_name(&canonical_path(task_dir)?))
+}
+
+/// Derive a stable Docker name from the canonical task directory, including
+/// paths that Docker could not use directly as names.
+fn container_name(task_dir: &Path) -> String {
+    format!(
+        "agentbox-{:x}",
+        Sha256::digest(task_dir.as_os_str().as_encoded_bytes())
+    )
+}
+
+/// Encode one read-only mount without including nested mounts.
+///
+/// # Errors
+///
+/// Returns an error for inaccessible paths or unsupported CSV characters.
+fn mount(path: &Path, target: &str) -> Result<String, SandboxError> {
+    let source = canonical_path(path)?;
+    let value = mount_source(&source)?;
+    Ok(format!(
+        "type=bind,src={value},dst={target},readonly,bind-recursive=disabled"
+    ))
+}
+
+/// Accept paths that can be inserted directly into Docker's mount CSV.
+///
+/// # Errors
+///
+/// Rejects non-UTF-8 paths, quotes, commas and line breaks.
+fn mount_source(path: &Path) -> Result<&str, SandboxError> {
+    path.to_str()
+        .filter(|s| !s.contains([',', '"', '\n', '\r']))
+        .ok_or_else(|| SandboxError::Mount(path.into()))
+}
+
+/// Run a one-shot Docker inspection or diagnostic with a wall-clock limit.
+///
+/// # Errors
+///
+/// Returns an error if Docker cannot run, exceeds the time or output limit, or
+/// cannot be read. The caller interprets the Docker exit status.
+pub fn probe(args: &[&str]) -> io::Result<Output> {
+    // Keep read-only CLI commands responsive if the Docker daemon stalls.
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    probe_command(Command::new("docker").args(args), TIMEOUT)
+}
+
+/// Capture a command's output and terminate it if it exceeds the timeout.
+///
+/// # Errors
+///
+/// Returns an error on timeout or a process or output I/O failure.
+fn probe_command(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    // Files let Docker write while we poll for exit, without filling a pipe.
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    let start = Instant::now();
+    let status = loop {
+        let result = child.try_wait();
+        match result {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if let Some(delay) = probe_poll_delay(start.elapsed(), timeout) {
+                    thread::sleep(delay);
+                    continue;
+                }
+            }
+            Err(_) => {}
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(result
+            .err()
+            .unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Docker probe timed out")));
+    };
+    Ok(Output {
+        status,
+        stdout: read_probe_output(&mut stdout)?,
+        stderr: read_probe_output(&mut stderr)?,
+    })
+}
+
+/// Wait at most one poll interval or the time left in the probe budget.
+fn probe_poll_delay(elapsed: Duration, timeout: Duration) -> Option<Duration> {
+    // Poll frequently and cap the final sleep at the time remaining.
+    const POLL: Duration = Duration::from_millis(25);
+    let remaining = timeout.saturating_sub(elapsed);
+    (!remaining.is_zero()).then_some(remaining.min(POLL))
+}
+
+/// Read one captured stream up to the Docker probe output limit.
+///
+/// # Errors
+///
+/// Returns an error if reading fails or the stream exceeds the limit.
+fn read_probe_output(mut stream: impl Read + Seek) -> io::Result<Vec<u8>> {
+    stream.rewind()?;
+    let mut bytes = Vec::new();
+    // Read one extra byte to distinguish an exact fit from oversized output.
+    stream.take(MAX_PROBE_OUTPUT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PROBE_OUTPUT {
+        return Err(io::Error::other("Docker probe output exceeded the limit"));
+    }
+    Ok(bytes)
 }
 
 /// Replace this process so Docker receives terminal signals directly.

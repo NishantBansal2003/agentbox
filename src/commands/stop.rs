@@ -13,11 +13,11 @@ pub struct StopArgs {
 }
 
 impl StopArgs {
-    /// Stop the background sandbox for this task.
+    /// Stop the task's container while retaining it for logs or resume.
     ///
     /// # Errors
     ///
-    /// Returns an error if container management or Docker startup fails.
+    /// Returns an error if lookup fails or Docker cannot start.
     pub fn execute(&self) -> Result<(), CommandError> {
         Ok(ContainerInfo::for_task(&self.task_dir)?.stop()?)
     }

@@ -1,22 +1,34 @@
-//! Local read-only dashboard built from retained Docker events.
+//! Live and snapshot run dashboards.
 
 use crate::diagnostics::Evidence;
 use crate::sandbox::{self, ContainerInfo, SandboxError};
+use clap::Args;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::io::{self, BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tiny_http::{Header, Method, Response, Server};
 
-/// Only serve local requests addressed to the dashboard itself.
+/// Loopback address used for both binding and validating the Host header.
 const ADDRESS: &str = "127.0.0.1:8765";
+
+/// Live and snapshot run dashboards.
+#[derive(Debug, Args)]
+pub struct DashboardArgs {
+    /// Task directory to display. Omit it to show all existing Agentbox
+    /// sandboxes.
+    task_dir: Option<PathBuf>,
+    /// Print an HTML snapshot and exit.
+    #[arg(long)]
+    once: bool,
+}
 
 /// The dashboard could not be opened or rendered.
 #[derive(Debug, thiserror::Error)]
 pub enum DashboardError {
-    /// The requested run could not be resolved.
+    /// The task path could not be resolved or Docker inspection failed.
     #[error(transparent)]
     Run(#[from] sandbox::SandboxError),
     /// Docker could not start or the run list could not be read.
@@ -30,6 +42,7 @@ pub enum DashboardError {
     Listen(String),
 }
 
+/// Token totals for one model across the retained turns.
 #[derive(Default, Debug, PartialEq)]
 struct Tokens {
     input: u64,
@@ -37,6 +50,7 @@ struct Tokens {
     cached: u64,
 }
 
+/// Run activity, usage and quota data derived from retained provider logs.
 #[derive(Default)]
 struct Summary {
     evidence: Evidence,
@@ -47,8 +61,33 @@ struct Summary {
     windows: BTreeMap<String, u64>,
 }
 
+/// A local view of all sandboxes or the sandbox for one task.
+struct Dashboard {
+    filter: String,
+}
+
+impl DashboardArgs {
+    /// Serve the dashboard or print a single snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Reports task lookup, page generation and listener setup failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the snapshot cannot be written to stdout.
+    pub fn execute(&self) -> Result<(), DashboardError> {
+        let dashboard = Dashboard::new(self.task_dir.as_deref())?;
+        if self.once {
+            dashboard.print_snapshot()
+        } else {
+            dashboard.serve()
+        }
+    }
+}
+
 impl Summary {
-    /// Stream logs so the full transcript never has to live in memory.
+    /// Summarize logs one line at a time to avoid buffering the transcript.
     ///
     /// # Errors
     ///
@@ -78,6 +117,7 @@ impl Summary {
         Ok(summary)
     }
 
+    /// Fold a supervisor update or provider event into the run summary.
     fn event(&mut self, e: &Value) {
         self.evidence.observe(e);
         if let Some(phase) = e["agentbox"].as_str() {
@@ -97,8 +137,7 @@ impl Summary {
                 }
             }
             Some("result" | "turn.completed") => {
-                // Claude's per-model totals and aggregate usage cover the same
-                // turn.
+                // Prefer per-model usage to avoid counting the turn twice.
                 if let Some(models) = e["modelUsage"].as_object().filter(|m| !m.is_empty()) {
                     for (model, usage) in models {
                         self.add(model.clone(), usage);
@@ -130,6 +169,7 @@ impl Summary {
         }
     }
 
+    /// Normalize provider field names before adding a turn's usage.
     fn add(&mut self, model: String, usage: &Value) {
         let count = |names: &[&str]| {
             names
@@ -151,6 +191,7 @@ impl Summary {
         ]));
     }
 
+    /// Render one run from inspected Docker state and retained log evidence.
     fn card(&self, container: &ContainerInfo) -> String {
         let mut html = format!(
             "<article><small>{}</small><h2>{}</h2><b>{}</b> · {}",
@@ -226,137 +267,13 @@ impl Summary {
     }
 }
 
-fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn timestamp(epoch: u64) -> String {
-    let remaining = epoch.saturating_sub(
-        std::time::UNIX_EPOCH
-            .elapsed()
-            .unwrap_or_default()
-            .as_secs(),
-    );
-    format!("{epoch} ({}m {}s left)", remaining / 60, remaining % 60)
-}
-
-/// Build the page header without rewriting any run content.
-fn header(once: bool) -> String {
-    // Refresh live views every 15 seconds. Saved snapshots stay static.
-    const REFRESH_SECONDS: u64 = 15;
-    const STYLE: &str = r"
-body{font:16px/1.6 system-ui,sans-serif;background:#f4f6f8;color:#172534;margin:0}
-main{max-width:960px;margin:auto;padding:4vw}
-header{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap}
-h1,h2{letter-spacing:-.035em;margin:.4rem 0}
-article{background:white;border:1px solid #dae2e7;margin:20px 0;padding:24px;border-radius:14px;overflow:auto}
-small,b{color:#05675e}small{font-weight:700;text-transform:uppercase;letter-spacing:.1em}
-table{width:100%;text-align:right;font-variant-numeric:tabular-nums;border-collapse:collapse;margin-top:16px}
-td,th{border-top:1px solid #dbe5eb;padding:10px 4px}td:first-child,th:first-child{text-align:left}
-th,span,p{color:#536778;font-size:14px}
-";
-    let (refresh, label) = if once {
-        (String::new(), "Snapshot".to_owned())
-    } else {
-        (
-            format!(r#"<meta http-equiv="refresh" content="{REFRESH_SECONDS}">"#),
-            format!("Refreshes every {REFRESH_SECONDS} seconds"),
-        )
-    };
-    format!(
-        r#"<!doctype html>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-{refresh}
-<title>Agentbox · Runs</title>
-<style>{STYLE}</style>
-<main><header><h1>Agentbox runs</h1><span>Retained logs · {label}</span></header>
-"#
-    )
-}
-
-/// Skip containers that disappeared or have malformed metadata.
-///
-/// # Errors
-///
-/// Returns an error if Docker cannot be invoked.
-fn run_card(id: &str, container: &str) -> Result<Option<String>, DashboardError> {
-    let mut info = match ContainerInfo::inspect(id, container) {
-        Ok(info) => info,
-        Err(SandboxError::Docker(_) | SandboxError::Metadata) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if info.title.is_empty() {
-        container.clone_into(&mut info.title);
-    }
-    let data = Summary::load(&info.id).unwrap_or_else(|error| {
-        log::debug!("cannot read logs for container {}: {error}", info.id);
-        Summary {
-            activity: "logs unavailable".into(),
-            ..Summary::default()
-        }
-    });
-    Ok(Some(data.card(&info)))
-}
-
-fn response(
-    method: &Method,
-    path: &str,
-    headers: &[Header],
-    render: impl FnOnce() -> String,
-) -> Response<io::Cursor<Vec<u8>>> {
-    if method != &Method::Get
-        || path != "/"
-        || !headers
-            .iter()
-            .any(|h| h.field.equiv("Host") && h.value.as_str() == ADDRESS)
-    {
-        return Response::from_string("").with_status_code(404);
-    }
-    let mut response = Response::from_string(render());
-    for (key, value) in [
-        ("Content-Type", "text/html; charset=utf-8"),
-        ("Cache-Control", "no-store"),
-        (
-            "Content-Security-Policy",
-            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
-        ),
-    ] {
-        if let Ok(header) = Header::from_bytes(key, value) {
-            response.add_header(header);
-        }
-    }
-    response
-}
-
-/// Accept only well-formed rows whose name matches an Agentbox label.
-fn owned_run(row: &str) -> Option<(&str, &str)> {
-    let mut fields = row.split_whitespace();
-    let [Some(id), Some(container), Some(label), None] = std::array::from_fn(|_| fields.next())
-    else {
-        return None;
-    };
-    if container != label || !container.starts_with("agentbox-") {
-        return None;
-    }
-    Some((id, container))
-}
-
-/// A local view of all sandboxes or the sandbox for one task.
-pub struct Dashboard {
-    filter: String,
-}
-
 impl Dashboard {
     /// Build the Docker filter for the requested task directory.
     ///
     /// # Errors
     ///
     /// Returns an error if the task directory cannot be resolved.
-    pub fn new(task_dir: Option<&Path>) -> Result<Self, DashboardError> {
+    fn new(task_dir: Option<&Path>) -> Result<Self, DashboardError> {
         let name = task_dir.map(sandbox::run_name).transpose()?;
         let filter = name.map_or_else(
             || "label=agentbox.run".into(),
@@ -365,7 +282,7 @@ impl Dashboard {
         Ok(Self { filter })
     }
 
-    /// Gather only containers owned by Agentbox.
+    /// Verify ownership before sampling logs for each retained run.
     ///
     /// # Errors
     ///
@@ -410,8 +327,12 @@ impl Dashboard {
     ///
     /// # Errors
     ///
-    /// Returns an error if Docker cannot render a snapshot.
-    pub fn print_snapshot(&self) -> Result<(), DashboardError> {
+    /// Returns an error if Docker cannot list or inspect runs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if stdout cannot be written.
+    fn print_snapshot(&self) -> Result<(), DashboardError> {
         println!("{}", self.page(true)?);
         Ok(())
     }
@@ -421,7 +342,7 @@ impl Dashboard {
     /// # Errors
     ///
     /// Returns an error if the local listener is unavailable.
-    pub fn serve(&self) -> Result<(), DashboardError> {
+    fn serve(&self) -> Result<(), DashboardError> {
         let server =
             Server::http(ADDRESS).map_err(|error| DashboardError::Listen(error.to_string()))?;
         log::info!("Agentbox dashboard at http://{ADDRESS}/");
@@ -437,9 +358,134 @@ impl Dashboard {
     }
 }
 
+/// Escape text inserted into HTML element bodies.
+fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Show reset time in Unix seconds with a countdown that stops at zero.
+fn timestamp(epoch: u64) -> String {
+    let remaining = epoch.saturating_sub(
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_secs(),
+    );
+    format!("{epoch} ({}m {}s left)", remaining / 60, remaining % 60)
+}
+
+/// Add browser refresh only to the live page.
+fn header(once: bool) -> String {
+    // Limit how often an open dashboard polls Docker.
+    const REFRESH_SECONDS: u64 = 15;
+    // Embed styles so a saved snapshot can be opened on its own.
+    const STYLE: &str = r"
+body{font:16px/1.6 system-ui,sans-serif;background:#f4f6f8;color:#172534;margin:0}
+main{max-width:960px;margin:auto;padding:4vw}
+header{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap}
+h1,h2{letter-spacing:-.035em;margin:.4rem 0}
+article{background:white;border:1px solid #dae2e7;margin:20px 0;padding:24px;border-radius:14px;overflow:auto}
+small,b{color:#05675e}small{font-weight:700;text-transform:uppercase;letter-spacing:.1em}
+table{width:100%;text-align:right;font-variant-numeric:tabular-nums;border-collapse:collapse;margin-top:16px}
+td,th{border-top:1px solid #dbe5eb;padding:10px 4px}td:first-child,th:first-child{text-align:left}
+th,span,p{color:#536778;font-size:14px}
+";
+    let (refresh, label) = if once {
+        (String::new(), "Snapshot".to_owned())
+    } else {
+        (
+            format!(r#"<meta http-equiv="refresh" content="{REFRESH_SECONDS}">"#),
+            format!("Refreshes every {REFRESH_SECONDS} seconds"),
+        )
+    };
+    format!(
+        r#"<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{refresh}
+<title>Agentbox · Runs</title>
+<style>{STYLE}</style>
+<main><header><h1>Agentbox runs</h1><span>Retained logs · {label}</span></header>
+"#
+    )
+}
+
+/// Skip runs that fail inspection and show metadata when logs are unavailable.
+///
+/// # Errors
+///
+/// Propagates inspection I/O failures.
+fn run_card(id: &str, container: &str) -> Result<Option<String>, DashboardError> {
+    let mut info = match ContainerInfo::inspect(id, container) {
+        Ok(info) => info,
+        Err(SandboxError::Docker(_) | SandboxError::Metadata) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if info.title.is_empty() {
+        container.clone_into(&mut info.title);
+    }
+    let data = Summary::load(&info.id).unwrap_or_else(|error| {
+        log::debug!("cannot read logs for container {}: {error}", info.id);
+        Summary {
+            activity: "logs unavailable".into(),
+            ..Summary::default()
+        }
+    });
+    Ok(Some(data.card(&info)))
+}
+
+/// Render only requests for the expected local origin and avoid caching logs.
+fn response(
+    method: &Method,
+    path: &str,
+    headers: &[Header],
+    render: impl FnOnce() -> String,
+) -> Response<io::Cursor<Vec<u8>>> {
+    if method != &Method::Get
+        || path != "/"
+        || !headers
+            .iter()
+            .any(|h| h.field.equiv("Host") && h.value.as_str() == ADDRESS)
+    {
+        return Response::from_string("").with_status_code(404);
+    }
+    let mut response = Response::from_string(render());
+    for (key, value) in [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Cache-Control", "no-store"),
+        (
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        ),
+    ] {
+        if let Ok(header) = Header::from_bytes(key, value) {
+            response.add_header(header);
+        }
+    }
+    response
+}
+
+/// Require an Agentbox name and a matching ownership label before inspection.
+fn owned_run(row: &str) -> Option<(&str, &str)> {
+    let mut fields = row.split_whitespace();
+    let [Some(id), Some(container), Some(label), None] = std::array::from_fn(|_| fields.next())
+    else {
+        return None;
+    };
+    if container != label || !container.starts_with("agentbox-") {
+        return None;
+    }
+    Some((id, container))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Cli, Commands};
+    use clap::Parser;
     use serde_json::json;
 
     fn inspected_container(title: &str, agent: &str) -> ContainerInfo {
@@ -539,5 +585,19 @@ mod tests {
         assert_eq!(data.activity, "Read");
         data.event(&json!({"type":"result","usage":"invalid"}));
         assert!(data.models.is_empty());
+    }
+
+    #[test]
+    fn parse_live_dashboard() {
+        for expected in [None, Some("run")] {
+            let args = ["agentbox", "dashboard"].into_iter().chain(expected);
+            let Commands::Dashboard(DashboardArgs { task_dir, once }) =
+                Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("dashboard must select the dashboard");
+            };
+            assert!(!once);
+            assert_eq!(task_dir, expected.map(PathBuf::from));
+        }
     }
 }

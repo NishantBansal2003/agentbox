@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn dash_retained_runs() {
+fn dashboard_retained_runs() {
     // Only owned runs belong in the snapshot. State and title can both contain
     // pipes.
     let home = setup();
@@ -45,7 +45,7 @@ esac
     )
     .unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
-    let output = run(&home, &["dash", "--once"]);
+    let output = run(&home, &["dashboard", "--once"]);
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let html = String::from_utf8(output.stdout).unwrap();
@@ -62,7 +62,7 @@ esac
     assert!(html.contains("<td>42</td>"));
     assert!(html.contains("agentbox-old"));
     assert!(html.contains("logs unavailable"));
-    let empty = run(&home, &["dash", "--once", "run"]);
+    let empty = run(&home, &["dashboard", "--once", "run"]);
     assert!(
         String::from_utf8(empty.stdout)
             .unwrap()
@@ -70,16 +70,16 @@ esac
     );
     fs::write(docker, "#!/bin/sh\nexit 1\n").unwrap();
     assert_eq!(
-        failure(&run(&home, &["dash", "--once"])),
+        failure(&run(&home, &["dashboard", "--once"])),
         "cannot list Docker runs\n"
     );
 }
 
 #[test]
-fn dash_missing_run() {
+fn dashboard_missing_run() {
     // Resolve a run filter before invoking Docker, preserving the failed path.
     let home = setup();
-    let output = run(&home, &["dash", "--once", "missing"]);
+    let output = run(&home, &["dashboard", "--once", "missing"]);
     let error = fs::canonicalize(home.path().join("missing")).unwrap_err();
     assert_eq!(
         failure(&output),
@@ -88,11 +88,11 @@ fn dash_missing_run() {
 }
 
 #[test]
-fn dash_docker_missing() {
+fn dashboard_docker_missing() {
     // A snapshot reports which Docker operation failed when Docker is
     // unavailable.
     let home = setup();
-    let output = run(&home, &["dash", "--once"]);
+    let output = run(&home, &["dashboard", "--once"]);
     let error = std::process::Command::new(home.path().join("docker"))
         .output()
         .expect_err("the test directory must not contain Docker");

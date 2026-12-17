@@ -9,7 +9,7 @@ use std::io;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 
-/// Raw TOML values before resolving paths or validating Docker inputs.
+/// User-supplied TOML before paths and provider settings are validated.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -26,7 +26,7 @@ struct Manifest {
     limits: Limits,
 }
 
-/// Bounded retries for a background run.
+/// Per-start retry budget and provider session policy.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recovery {
@@ -34,21 +34,9 @@ pub struct Recovery {
     pub attempts: NonZeroU16,
     /// Wall-clock budget for each individual invocation.
     pub timeout_seconds: NonZeroU32,
-    /// Continue the recorded provider conversation when available.
+    /// Reuse the saved provider session across turns and manual resumes.
     #[serde(default)]
     pub resume_session: bool,
-}
-
-impl Default for Recovery {
-    fn default() -> Self {
-        const ATTEMPTS: NonZeroU16 = NonZeroU16::new(8).expect("nonzero attempt budget");
-        const TIMEOUT: NonZeroU32 = NonZeroU32::new(3600).expect("nonzero turn timeout");
-        Self {
-            attempts: ATTEMPTS,
-            timeout_seconds: TIMEOUT,
-            resume_session: true,
-        }
-    }
 }
 
 /// Optional Docker resource limits for a run.
@@ -65,6 +53,7 @@ pub struct Limits {
     pub pids: Option<NonZeroU32>,
 }
 
+/// Workspace paths as written in the manifest, with the project optional.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkspaceManifest {
@@ -86,7 +75,7 @@ pub enum WorkspaceMode {
     Host,
 }
 
-/// Run manifest and workspace validation errors.
+/// Settings or paths that prevent a task from being started safely.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cannot read {path}: {source}")]
@@ -118,10 +107,12 @@ pub enum ConfigError {
     NoHome,
     #[error("workspace is not an accessible directory: {0}")]
     Workspace(PathBuf),
+    /// Git metadata cannot be mounted as a standalone host checkout.
     #[error(
         "workspace.mode = 'host' requires a standalone Git checkout with .git/config and .git/hooks: {0}"
     )]
     HostCheckout(PathBuf),
+    /// A writable checkout and read-only reference share a path.
     #[error("reference {0:?} overlaps the writable host checkout")]
     HostReference(String),
     #[error("prompt is not an accessible file: {0}")]
@@ -140,7 +131,7 @@ pub struct Reference {
 
 /// Validated project paths and workspace mode.
 pub struct Workspace {
-    /// Project directory resolved from the task directory.
+    /// Resolved project directory. An empty copy workspace uses `None`.
     pub directory: Option<PathBuf>,
     /// Where the agent saves project edits.
     pub mode: WorkspaceMode,
@@ -148,12 +139,12 @@ pub struct Workspace {
     pub references: Vec<Reference>,
 }
 
-/// Validated inputs for a sandbox.
+/// Settings and resolved paths shared by check, login and start.
 pub struct Config {
     task_dir: PathBuf,
     /// Agent CLI selected for this run.
     pub agent: Agent,
-    /// Local image containing the run's tools.
+    /// Docker image expected to be available locally with the run's tools.
     pub image: String,
     /// Optional model name passed to the selected provider CLI.
     pub model: Option<String>,
@@ -165,15 +156,28 @@ pub struct Config {
     pub prompt: PathBuf,
     /// Host output directory for the run.
     pub output_dir: PathBuf,
-    /// Optional session supervisor settings.
+    /// Turn limits and session reuse settings for the supervisor.
     pub recovery: Recovery,
     /// Resource limits for the sandbox.
     pub limits: Limits,
 }
 
+impl Default for Recovery {
+    /// Enable session reuse and set the budget for an omitted recovery table.
+    fn default() -> Self {
+        // Const evaluation enforces positive built-in limits.
+        const ATTEMPTS: NonZeroU16 = NonZeroU16::new(8).expect("nonzero attempt budget");
+        const TIMEOUT: NonZeroU32 = NonZeroU32::new(3600).expect("nonzero turn timeout");
+        Self {
+            attempts: ATTEMPTS,
+            timeout_seconds: TIMEOUT,
+            resume_session: true,
+        }
+    }
+}
+
 impl WorkspaceManifest {
-    /// Resolve the project directory and read-only references named in the
-    /// manifest.
+    /// Resolve the optional project and reference paths relative to the task.
     ///
     /// # Errors
     ///
@@ -202,8 +206,8 @@ impl WorkspaceManifest {
 }
 
 impl Workspace {
-    /// Keep Git metadata and read-only references inside their intended mount
-    /// boundaries.
+    /// Require standalone Git metadata and keep references outside the writable
+    /// checkout.
     ///
     /// # Errors
     ///
@@ -215,6 +219,8 @@ impl Workspace {
             .as_ref()
             .ok_or(ConfigError::MissingHostPath)?;
         let git = directory.join(".git");
+        // Check the entries themselves so Git metadata cannot redirect these
+        // mounts outside the checkout.
         if !fs::symlink_metadata(&git).is_ok_and(|meta| meta.is_dir())
             || !fs::symlink_metadata(git.join("config")).is_ok_and(|meta| meta.is_file())
             || !fs::symlink_metadata(git.join("hooks")).is_ok_and(|meta| meta.is_dir())
@@ -233,15 +239,13 @@ impl Workspace {
         Ok(())
     }
 
-    /// Reject redirected output and overlap with read-only inputs before
-    /// writing.
+    /// Resolve the output path and keep its mount separate from inputs.
     ///
     /// # Errors
     ///
     /// Returns an error if paths cannot be resolved or the output is unsafe.
     fn output_directory(&self, task_dir: &Path, prompt: &Path) -> Result<PathBuf, ConfigError> {
-        // The task directory is canonical even when the output directory has
-        // yet to be created.
+        // The canonical parent lets us compare out before it exists.
         let output_dir = task_dir.join("out");
         if output_dir.is_symlink() || (output_dir.exists() && !output_dir.is_dir()) {
             return Err(ConfigError::Output);
@@ -252,8 +256,8 @@ impl Workspace {
                 .map(|reference| reference.directory.as_path()),
         ) {
             let input = canonical_path(path)?;
-            // Either nesting direction exposes part of a read-only input
-            // through the writable mount.
+            // A nested path would share files between the input and output
+            // mounts.
             if output_dir.starts_with(&input) || input.starts_with(&output_dir) {
                 return Err(ConfigError::Output);
             }
@@ -263,12 +267,11 @@ impl Workspace {
 }
 
 impl Config {
-    /// Check the manifest and required paths relative to the task directory.
+    /// Validate settings and mount paths without creating the output directory.
     ///
     /// # Errors
     ///
-    /// Returns an error for an unreadable or invalid manifest, an unresolved
-    /// workspace directory or a missing prompt file.
+    /// Rejects unreadable manifests, invalid settings and invalid mount paths.
     pub fn load(task_dir: &Path) -> Result<Self, ConfigError> {
         let manifest = task_dir.join("run.toml");
         let text = fs::read_to_string(&manifest).map_err(|source| ConfigError::Read {
@@ -281,15 +284,13 @@ impl Config {
         })?;
         let agent = Agent::parse(&config.agent).ok_or(ConfigError::Agent(config.agent))?;
 
-        // Docker's swap limit is a total for RAM plus swap, so we need the RAM
-        // limit too.
+        // Docker needs a combined RAM and swap limit.
         if config.limits.swap_gib.is_some() && config.limits.memory_gib.is_none() {
             return Err(ConfigError::SwapWithoutMemory);
         }
 
         let image = config.image.unwrap_or_else(|| "alpine:3.23".into());
-        // A leading dash can make Docker interpret the image argument as an
-        // option.
+        // A leading dash would be parsed as a Docker option.
         if image.is_empty()
             || image.starts_with('-')
             || image.contains(char::is_whitespace)
@@ -354,7 +355,7 @@ fn canonical_path(path: &Path) -> Result<PathBuf, ConfigError> {
     })
 }
 
-/// Resolve reference directories relative to the task directory.
+/// Resolve reference directories in mount-name order for deterministic checks.
 ///
 /// # Errors
 ///
@@ -363,8 +364,6 @@ fn resolve_references(
     task_dir: &Path,
     references: BTreeMap<String, PathBuf>,
 ) -> Result<Vec<Reference>, ConfigError> {
-    // Walk the map in sorted name order so diagnostics and Docker mount
-    // arguments stay deterministic.
     let mut resolved = Vec::with_capacity(references.len());
     for (name, path) in references {
         if name.is_empty()
@@ -389,7 +388,7 @@ fn resolve_references(
     Ok(resolved)
 }
 
-/// Resolve a manifest path against the task directory.
+/// Expand a leading `~` or resolve the path against the task directory.
 ///
 /// # Errors
 ///

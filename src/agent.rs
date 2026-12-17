@@ -4,14 +4,12 @@ use std::fmt;
 use std::process::Command;
 use uuid::Uuid;
 
-/// Require `ChatGPT` sign-in so Codex cannot fall back to API-key billing.
-/// Apply this to login, start and resume so each command enforces the rule.
+/// Use `ChatGPT` subscription auth for Codex login, start and resume.
 const CHATGPT_LOGIN: &str = "forced_login_method=chatgpt";
-/// Save the subscription login in the private Docker home volume so later
-/// containers can reuse it without a host keyring or a mount of `~/.codex`.
+/// Store Codex login in the Docker home volume for later containers.
 const CODEX_STORE: &str = "cli_auth_credentials_store=file";
 
-/// An agent CLI supported by Agentbox.
+/// Provider identity and CLI conventions shared by the manifest and supervisor.
 #[derive(Clone, Copy)]
 pub enum Agent {
     /// Anthropic Claude Code.
@@ -21,6 +19,7 @@ pub enum Agent {
 }
 
 impl Agent {
+    /// Use one list for parsing names and reporting accepted values.
     const ALL: [Self; 2] = [Self::Claude, Self::Codex];
 
     /// Resolve a provider name from a manifest or container argument.
@@ -57,7 +56,7 @@ impl Agent {
         }
     }
 
-    /// Arguments for a new turn with a prompt on stdin and structured output.
+    /// Configure a fresh turn with a prompt on stdin and JSON events on stdout.
     pub fn start_args(self) -> &'static [&'static str] {
         match self {
             Self::Claude => &[
@@ -77,7 +76,7 @@ impl Agent {
                 "-c",
                 CODEX_STORE,
                 "--ignore-user-config",
-                // A scan can start in an empty workspace and clone later.
+                // An empty copy workspace may start without a Git checkout.
                 "--skip-git-repo-check",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--json",
@@ -96,10 +95,7 @@ impl Agent {
         };
     }
 
-    /// Add the arguments to continue a validated provider session.
-    ///
-    /// Claude adds a flag to its normal start options. Codex uses a separate
-    /// `exec resume` subcommand.
+    /// Continue a validated session using Claude's flag or Codex's subcommand.
     pub fn resume(self, command: &mut Command, session: Uuid) {
         let id = session.to_string();
         match self {
@@ -123,6 +119,11 @@ impl Agent {
 }
 
 impl fmt::Display for Agent {
+    /// Display the provider name used in configuration.
+    ///
+    /// # Errors
+    ///
+    /// Propagates formatter write failures.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.name())
     }
