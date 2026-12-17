@@ -13,61 +13,6 @@ mod workspace;
 /// A minimal manifest for the project directory created by `setup`.
 const VALID: &str = "agent = 'claude'\n[workspace]\npath = 'project'";
 
-/// Run from outside the task with a private home and no host Docker on PATH.
-fn run(home: &TempDir, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agentbox"))
-        .env_remove("RUST_LOG")
-        .current_dir(home.path())
-        .env("HOME", home.path())
-        .env("PATH", home.path())
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-/// Create task inputs and leave manifest and Docker setup to each test.
-fn setup() -> TempDir {
-    let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join("run");
-    fs::create_dir_all(dir.join("project")).unwrap();
-    fs::write(dir.join("PROMPT.md"), "Run the tests.").unwrap();
-    home
-}
-
-fn check(home: &TempDir, manifest: &str) -> Output {
-    fs::write(home.path().join("run/run.toml"), manifest).unwrap();
-    run(home, &["check", "run"])
-}
-
-/// Assert the CLI's runtime error contract and return the logged message.
-fn failure(output: &Output) -> &str {
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(output.stdout, b"");
-    std::str::from_utf8(&output.stderr)
-        .unwrap()
-        .strip_prefix("ERROR [agentbox] ")
-        .expect("runtime errors must be logged to stderr")
-}
-
-/// Install a Docker stand-in that exposes arguments and a known exit code.
-fn record_docker(dir: &std::path::Path) {
-    let docker = dir.join("docker");
-    fs::write(&docker, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 17\n").unwrap();
-    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-#[test]
-fn check_from_outside_task_directory() {
-    let home = setup();
-    let output = check(&home, "agent = 'codex'\nworkspace.path = '~/run/project'");
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"run configuration is valid\n");
-    assert_eq!(output.stderr, b"");
-
-    let output = check(&home, "agent = 'claude'\nworkspace.path = ''");
-    assert_eq!(failure(&output), "workspace.path must not be empty\n");
-}
-
 #[test]
 fn usage_invalid_arguments() {
     // Missing, extra and unknown arguments are CLI errors.
@@ -160,4 +105,59 @@ fn version_package_metadata() {
         );
         assert_eq!(output.stderr, b"");
     }
+}
+
+#[test]
+fn check_from_outside_task_directory() {
+    let home = setup();
+    let output = check(&home, "agent = 'codex'\nworkspace.path = '~/run/project'");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"run configuration is valid\n");
+    assert_eq!(output.stderr, b"");
+
+    let output = check(&home, "agent = 'claude'\nworkspace.path = ''");
+    assert_eq!(failure(&output), "workspace.path must not be empty\n");
+}
+
+/// Create task inputs and leave manifest and Docker setup to each test.
+fn setup() -> TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("run");
+    fs::create_dir_all(dir.join("project")).unwrap();
+    fs::write(dir.join("PROMPT.md"), "Run the tests.").unwrap();
+    home
+}
+
+fn check(home: &TempDir, manifest: &str) -> Output {
+    fs::write(home.path().join("run/run.toml"), manifest).unwrap();
+    run(home, &["check", "run"])
+}
+
+/// Run from outside the task with a private home and no host Docker on PATH.
+fn run(home: &TempDir, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_agentbox"))
+        .env_remove("RUST_LOG")
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("PATH", home.path())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Assert the CLI's runtime error contract and return the logged message.
+fn failure(output: &Output) -> &str {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    std::str::from_utf8(&output.stderr)
+        .unwrap()
+        .strip_prefix("ERROR [agentbox] ")
+        .expect("runtime errors must be logged to stderr")
+}
+
+/// Install a Docker stand-in that exposes arguments and a known exit code.
+fn record_docker(dir: &std::path::Path) {
+    let docker = dir.join("docker");
+    fs::write(&docker, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 17\n").unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
 }

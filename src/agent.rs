@@ -32,15 +32,6 @@ impl Agent {
         Self::ALL.map(|agent| format!("'{agent}'")).join(" or ")
     }
 
-    /// The executable name also identifies the provider in manifests, Docker
-    /// metadata and checkpoints.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-        }
-    }
-
     /// Open the provider's first-party subscription sign-in flow.
     pub fn login_args(self) -> &'static [&'static str] {
         match self {
@@ -54,6 +45,28 @@ impl Agent {
                 "--device-auth",
             ],
         }
+    }
+
+    /// Continue a validated session using Claude's flag or Codex's subcommand.
+    pub fn resume(self, command: &mut Command, session: Uuid) {
+        let id = session.to_string();
+        match self {
+            Self::Claude => command.args(self.start_args()).arg("--resume").arg(id),
+            Self::Codex => command.args([
+                "exec",
+                "resume",
+                "-c",
+                CHATGPT_LOGIN,
+                "-c",
+                CODEX_STORE,
+                "--ignore-user-config",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--json",
+                &id,
+                "-",
+            ]),
+        };
     }
 
     /// Configure a fresh turn with a prompt on stdin and JSON events on stdout.
@@ -95,26 +108,13 @@ impl Agent {
         };
     }
 
-    /// Continue a validated session using Claude's flag or Codex's subcommand.
-    pub fn resume(self, command: &mut Command, session: Uuid) {
-        let id = session.to_string();
+    /// The executable name also identifies the provider in manifests, Docker
+    /// metadata and checkpoints.
+    pub fn name(self) -> &'static str {
         match self {
-            Self::Claude => command.args(self.start_args()).arg("--resume").arg(id),
-            Self::Codex => command.args([
-                "exec",
-                "resume",
-                "-c",
-                CHATGPT_LOGIN,
-                "-c",
-                CODEX_STORE,
-                "--ignore-user-config",
-                "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--json",
-                &id,
-                "-",
-            ]),
-        };
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
     }
 }
 

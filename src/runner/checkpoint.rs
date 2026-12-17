@@ -28,49 +28,6 @@ impl Checkpoint {
         Ok(Self { path, fields })
     }
 
-    /// Return only a validated provider session ID.
-    pub fn session(&self) -> Option<Uuid> {
-        self.fields.get("session")?.as_str()?.parse().ok()
-    }
-
-    /// Replace the checkpoint atomically so an interrupted write preserves the
-    /// previous state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the volume cannot store the new state.
-    fn save(&self) -> io::Result<()> {
-        let checkpoint_dir = self.path.parent().unwrap_or(Path::new("."));
-        let mut temp = NamedTempFile::new_in(checkpoint_dir)?;
-        serde_json::to_writer(&mut temp, &self.fields)?;
-        temp.persist(&self.path)?;
-        Ok(())
-    }
-
-    /// Save a conversation ID only when the provider reports a new value.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the checkpoint cannot be saved.
-    pub fn record_session(&mut self, session: Option<Uuid>) -> io::Result<()> {
-        let Some(id) = session else { return Ok(()) };
-        if self.session() == Some(id) {
-            return Ok(());
-        }
-        self.fields.insert("session".into(), json!(id.to_string()));
-        self.save()
-    }
-
-    /// Persist the retry deadline in Unix seconds, or clear it with `None`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the checkpoint cannot be saved.
-    pub fn set_reset(&mut self, reset: Option<u64>) -> io::Result<()> {
-        self.fields.insert("reset".into(), json!(reset));
-        self.save()
-    }
-
     /// Wait out a saved quota deadline before starting a turn.
     ///
     /// # Errors
@@ -100,6 +57,49 @@ impl Checkpoint {
         }
         // A restart during sleep still needs the deadline.
         self.set_reset(None)
+    }
+
+    /// Persist the retry deadline in Unix seconds, or clear it with `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the checkpoint cannot be saved.
+    pub fn set_reset(&mut self, reset: Option<u64>) -> io::Result<()> {
+        self.fields.insert("reset".into(), json!(reset));
+        self.save()
+    }
+
+    /// Save a conversation ID only when the provider reports a new value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the checkpoint cannot be saved.
+    pub fn record_session(&mut self, session: Option<Uuid>) -> io::Result<()> {
+        let Some(id) = session else { return Ok(()) };
+        if self.session() == Some(id) {
+            return Ok(());
+        }
+        self.fields.insert("session".into(), json!(id.to_string()));
+        self.save()
+    }
+
+    /// Return only a validated provider session ID.
+    pub fn session(&self) -> Option<Uuid> {
+        self.fields.get("session")?.as_str()?.parse().ok()
+    }
+
+    /// Replace the checkpoint atomically so an interrupted write preserves the
+    /// previous state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the volume cannot store the new state.
+    fn save(&self) -> io::Result<()> {
+        let checkpoint_dir = self.path.parent().unwrap_or(Path::new("."));
+        let mut temp = NamedTempFile::new_in(checkpoint_dir)?;
+        serde_json::to_writer(&mut temp, &self.fields)?;
+        temp.persist(&self.path)?;
+        Ok(())
     }
 }
 

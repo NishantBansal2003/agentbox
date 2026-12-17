@@ -32,15 +32,6 @@ pub enum RunnerError {
     Io(#[from] io::Error),
 }
 
-/// How recovery turns handle a recorded session.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SessionMode {
-    /// Start a new conversation on each turn.
-    Fresh,
-    /// Continue the recorded conversation when available.
-    Resume,
-}
-
 /// Settings for launching and retrying turns within one container invocation.
 struct Runner {
     agent: Agent,
@@ -55,6 +46,15 @@ struct Runner {
     now: fn() -> u64,
 }
 
+/// How recovery turns handle a recorded session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    /// Start a new conversation on each turn.
+    Fresh,
+    /// Continue the recorded conversation when available.
+    Resume,
+}
+
 /// Retry state for consecutive failures or short turns without progress.
 #[derive(Default)]
 struct Backoff {
@@ -62,21 +62,23 @@ struct Backoff {
     fast_turns: u16,
 }
 
-impl SessionMode {
-    /// Encode the session mode for the internal container command.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Fresh => "fresh",
-            Self::Resume => "resume",
-        }
-    }
-
-    /// Read the session mode passed by the container entry point.
-    fn parse(value: &str) -> Option<Self> {
-        [Self::Fresh, Self::Resume]
-            .into_iter()
-            .find(|mode| mode.as_str() == value)
-    }
+/// Run the internal container command after workspace initialization.
+///
+/// # Errors
+///
+/// Returns an error for invalid settings or a run setup or I/O failure.
+///
+/// # Panics
+///
+/// Panics if a provider worker panics or a piped stream is missing.
+pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
+    let runner = Runner::from_environment(args)?;
+    Ok(runner.run(
+        || Command::new(runner.agent.name()),
+        |delay| thread::sleep(Duration::from_secs(delay)),
+        io::stdout(),
+        io::stderr(),
+    )?)
 }
 
 impl Runner {
@@ -226,6 +228,23 @@ impl Runner {
     }
 }
 
+impl SessionMode {
+    /// Read the session mode passed by the container entry point.
+    fn parse(value: &str) -> Option<Self> {
+        [Self::Fresh, Self::Resume]
+            .into_iter()
+            .find(|mode| mode.as_str() == value)
+    }
+
+    /// Encode the session mode for the internal container command.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Resume => "resume",
+        }
+    }
+}
+
 impl Backoff {
     /// Short turns without a progress update count toward the stall limit.
     const FAST: Duration = Duration::from_secs(120);
@@ -258,25 +277,6 @@ impl Backoff {
     }
 }
 
-/// Run the internal container command after workspace initialization.
-///
-/// # Errors
-///
-/// Returns an error for invalid settings or a run setup or I/O failure.
-///
-/// # Panics
-///
-/// Panics if a provider worker panics or a piped stream is missing.
-pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
-    let runner = Runner::from_environment(args)?;
-    Ok(runner.run(
-        || Command::new(runner.agent.name()),
-        |delay| thread::sleep(Duration::from_secs(delay)),
-        io::stdout(),
-        io::stderr(),
-    )?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,61 +293,15 @@ mod tests {
         timeout: Duration,
     }
 
-    impl Run {
-        fn new() -> Self {
-            let root = tempfile::tempdir().unwrap();
-            fs::write(root.path().join("prompt"), "literal $HOME").unwrap();
-            Self {
-                root,
-                mode: SessionMode::Resume,
-                timeout: Duration::from_secs(5),
-            }
-        }
-
-        fn run(&self, agent: Agent, args: &[&str], body: &str, attempts: u16) -> (u8, Vec<u64>) {
-            let sandbox_dir = self.root.path();
-            let launch = || {
-                let mut shell = Command::new("/bin/sh");
-                shell
-                    .current_dir(sandbox_dir)
-                    .args(["-euc", body, agent.name()]);
-                shell
-            };
-            let prompt = sandbox_dir.join("prompt");
-            let output_dir = sandbox_dir.join("out");
-            let runner = Runner {
-                agent,
-                args: args.iter().map(|s| String::from(*s)).collect(),
-                model: None,
-                effort: None,
-                prompt,
-                output_dir,
-                attempts: attempts.try_into().unwrap(),
-                timeout: self.timeout,
-                mode: self.mode,
-                now: || 1000,
-            };
-            let mut waits = Vec::new();
-            let code = runner
-                .run(
-                    launch,
-                    |delay| {
-                        assert!(
-                            waits.len() <= usize::from(attempts),
-                            "scripted run exceeded its wait budget"
-                        );
-                        waits.push(delay);
-                    },
-                    io::sink(),
-                    io::sink(),
-                )
-                .unwrap();
-            (code, waits)
-        }
-
-        fn claude(&self, body: &str, attempts: u16) -> (u8, Vec<u64>) {
-            self.run(Agent::Claude, &["-p"], body, attempts)
-        }
+    #[test]
+    fn run_saved_limit() {
+        let run = Run::new();
+        let checkpoint = run.root.path().join(".claude-state.json");
+        Checkpoint::load(checkpoint)
+            .unwrap()
+            .set_reset(Some(1220))
+            .unwrap();
+        assert_eq!(run.claude("exit 0", 1), (INCOMPLETE, vec![220]));
     }
 
     #[test]
@@ -392,25 +346,30 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
     }
 
     #[test]
-    fn run_error_backoff() {
-        assert_eq!(
-            Run::new().claude("exit 9", 8),
-            (1, vec![60, 120, 240, 480, 960, 1800, 1800])
+    fn run_provider_events() {
+        let run = Run::new();
+        let body = format!(
+            r#"echo '{{"type":"system","subtype":"other","session_id":"{SESSION}"}}'
+echo '{{"type":"error","message":"temporary"}}'
+echo '{{"type":"turn.completed"}}'"#
         );
+        assert_eq!(run.claude(&body, 1), (INCOMPLETE, vec![]));
+        assert_eq!(run.claude(r#"test "$#" = 1"#, 1), (INCOMPLETE, vec![]));
     }
 
     #[test]
-    fn run_stalled_turns() {
-        assert_eq!(
-            Run::new().claude("echo text", 4),
-            (INCOMPLETE, vec![10, 10, 1800])
-        );
+    fn run_transcript_quotes_errors() {
+        let body = r#"echo '{"type":"item.completed","text":"invalid API key"}'
+echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}'
+echo '{"type":"result","is_error":false,"result":"usage limit"}'
+echo 'too many requests' >&2"#;
+        assert_eq!(Run::new().claude(body, 1), (INCOMPLETE, vec![]));
     }
 
     #[test]
-    fn run_progress_update() {
-        let body = r#"if test -f "$AGENTBOX_OUT/started"; then touch "$AGENTBOX_OUT/PROGRESS.md"; else touch "$AGENTBOX_OUT/started"; fi"#;
-        assert_eq!(Run::new().claude(body, 4), (INCOMPLETE, vec![10, 10, 10]));
+    fn run_error_after_successful_exit() {
+        let body = r#"echo '{"type":"result","is_error":true}'"#;
+        assert_eq!(Run::new().claude(body, 1), (1, vec![]));
     }
 
     #[test]
@@ -418,17 +377,6 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
         let mut run = Run::new();
         run.timeout = Duration::from_millis(50);
         assert_eq!(run.claude("sleep 30", 1), (1, vec![]));
-    }
-
-    #[test]
-    fn run_saved_limit() {
-        let run = Run::new();
-        let checkpoint = run.root.path().join(".claude-state.json");
-        Checkpoint::load(checkpoint)
-            .unwrap()
-            .set_reset(Some(1220))
-            .unwrap();
-        assert_eq!(run.claude("exit 0", 1), (INCOMPLETE, vec![220]));
     }
 
     #[test]
@@ -448,21 +396,6 @@ echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
 touch "$AGENTBOX_OUT/limited"
 echo '{"type":"turn.failed","error":{"code":"usage_limit_reached","resets_at":1300}}'"#;
         assert_eq!(Run::new().claude(body, 1), (INCOMPLETE, vec![420]));
-    }
-
-    #[test]
-    fn run_error_after_successful_exit() {
-        let body = r#"echo '{"type":"result","is_error":true}'"#;
-        assert_eq!(Run::new().claude(body, 1), (1, vec![]));
-    }
-
-    #[test]
-    fn run_transcript_quotes_errors() {
-        let body = r#"echo '{"type":"item.completed","text":"invalid API key"}'
-echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}'
-echo '{"type":"result","is_error":false,"result":"usage limit"}'
-echo 'too many requests' >&2"#;
-        assert_eq!(Run::new().claude(body, 1), (INCOMPLETE, vec![]));
     }
 
     #[test]
@@ -508,6 +441,28 @@ echo '{message}' >&2; exit 1"#
     }
 
     #[test]
+    fn run_error_backoff() {
+        assert_eq!(
+            Run::new().claude("exit 9", 8),
+            (1, vec![60, 120, 240, 480, 960, 1800, 1800])
+        );
+    }
+
+    #[test]
+    fn run_stalled_turns() {
+        assert_eq!(
+            Run::new().claude("echo text", 4),
+            (INCOMPLETE, vec![10, 10, 1800])
+        );
+    }
+
+    #[test]
+    fn run_progress_update() {
+        let body = r#"if test -f "$AGENTBOX_OUT/started"; then touch "$AGENTBOX_OUT/PROGRESS.md"; else touch "$AGENTBOX_OUT/started"; fi"#;
+        assert_eq!(Run::new().claude(body, 4), (INCOMPLETE, vec![10, 10, 10]));
+    }
+
+    #[test]
     fn next_stall_boundary() {
         let mut backoff = Backoff::default();
         let short = Backoff::FAST.checked_sub(Duration::from_nanos(1)).unwrap();
@@ -517,15 +472,60 @@ echo '{message}' >&2; exit 1"#
         assert_eq!(backoff.next(false, short, true), ("stalled", 1800));
     }
 
-    #[test]
-    fn run_provider_events() {
-        let run = Run::new();
-        let body = format!(
-            r#"echo '{{"type":"system","subtype":"other","session_id":"{SESSION}"}}'
-echo '{{"type":"error","message":"temporary"}}'
-echo '{{"type":"turn.completed"}}'"#
-        );
-        assert_eq!(run.claude(&body, 1), (INCOMPLETE, vec![]));
-        assert_eq!(run.claude(r#"test "$#" = 1"#, 1), (INCOMPLETE, vec![]));
+    impl Run {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            fs::write(root.path().join("prompt"), "literal $HOME").unwrap();
+            Self {
+                root,
+                mode: SessionMode::Resume,
+                timeout: Duration::from_secs(5),
+            }
+        }
+
+        fn claude(&self, body: &str, attempts: u16) -> (u8, Vec<u64>) {
+            self.run(Agent::Claude, &["-p"], body, attempts)
+        }
+
+        fn run(&self, agent: Agent, args: &[&str], body: &str, attempts: u16) -> (u8, Vec<u64>) {
+            let sandbox_dir = self.root.path();
+            let launch = || {
+                let mut shell = Command::new("/bin/sh");
+                shell
+                    .current_dir(sandbox_dir)
+                    .args(["-euc", body, agent.name()]);
+                shell
+            };
+            let prompt = sandbox_dir.join("prompt");
+            let output_dir = sandbox_dir.join("out");
+            let runner = Runner {
+                agent,
+                args: args.iter().map(|s| String::from(*s)).collect(),
+                model: None,
+                effort: None,
+                prompt,
+                output_dir,
+                attempts: attempts.try_into().unwrap(),
+                timeout: self.timeout,
+                mode: self.mode,
+                now: || 1000,
+            };
+            let mut waits = Vec::new();
+            let code = runner
+                .run(
+                    launch,
+                    |delay| {
+                        assert!(
+                            waits.len() <= usize::from(attempts),
+                            "scripted run exceeded its wait budget"
+                        );
+                        waits.push(delay);
+                    },
+                    io::sink(),
+                    io::sink(),
+                )
+                .unwrap();
+            (code, waits)
+        }
     }
 }

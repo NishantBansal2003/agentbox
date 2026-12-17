@@ -31,8 +31,9 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Keep consecutive imports together without blank lines.
 - After imports and module declarations, group module-level constants and
   statics at the top, then declare structs, enums and other types. Group
-  their impl blocks in type declaration order, followed by free functions
-  and inline tests.
+  each type's impl blocks together and keep the types in that same order.
+  Put entry points before their helpers and order functions and methods so
+  calls read downward where practical. Keep inline test modules last.
 - Use `thiserror` for runtime errors and include the operation that
   failed. Use descriptive assertions and `expect` messages for broken
   invariants. Reserve bare `unwrap()` for tests.
@@ -65,6 +66,8 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Give each test one behavior or failure to verify. Use a table for
   inputs that verify the same rule, and include the input in assertion
   failures.
+- Order tests by the execution flow they cover. Keep related cases together
+  and place test helpers below the tests that call them within each file.
 - Keep tests deterministic and offline. Prefer local files and sockets.
   Use recorded fixtures or fake agents for repeatable session tests.
 - Inline unit tests in a final `#[cfg(test)] mod tests` when the combined

@@ -50,6 +50,27 @@ enum Commands {
     Supervise(SuperviseArgs),
 }
 
+/// Initialize logging and report runtime failures once at the CLI boundary.
+///
+/// # Panics
+///
+/// Panics if another global logger was installed before startup.
+fn main() -> ExitCode {
+    simple_logger::SimpleLogger::new()
+        .with_level(log::LevelFilter::Info)
+        .env()
+        .init()
+        .expect("Failed to initialize logger");
+
+    match Cli::parse().command.execute() {
+        Ok(status) => status,
+        Err(error) => {
+            log::error!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 impl Commands {
     /// Dispatch the command and preserve the supervisor's run status.
     ///
@@ -69,26 +90,5 @@ impl Commands {
             Self::Supervise(args) => return args.execute().map(ExitCode::from),
         }
         Ok(ExitCode::SUCCESS)
-    }
-}
-
-/// Initialize logging and report runtime failures once at the CLI boundary.
-///
-/// # Panics
-///
-/// Panics if another global logger was installed before startup.
-fn main() -> ExitCode {
-    simple_logger::SimpleLogger::new()
-        .with_level(log::LevelFilter::Info)
-        .env()
-        .init()
-        .expect("Failed to initialize logger");
-
-    match Cli::parse().command.execute() {
-        Ok(status) => status,
-        Err(error) => {
-            log::error!("{error}");
-            ExitCode::FAILURE
-        }
     }
 }

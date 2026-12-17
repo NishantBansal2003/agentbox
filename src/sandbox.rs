@@ -69,6 +69,22 @@ pub struct Sandbox {
     volume: String,
 }
 
+/// An inspected run whose ownership label matches the expected task.
+#[derive(Deserialize)]
+pub struct ContainerInfo {
+    /// Immutable Docker container ID.
+    pub id: String,
+    owner: String,
+    #[serde(default)]
+    isolation: Option<String>,
+    /// Provider name recorded when the run started.
+    pub agent: String,
+    /// Display title recorded when the run started.
+    pub title: String,
+    /// Docker's lifecycle details.
+    pub state: ContainerState,
+}
+
 /// Docker lifecycle data used to report task status and decide when to resume.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "PascalCase"))]
@@ -85,22 +101,6 @@ pub struct ContainerState {
     pub finished_at: Option<String>,
     /// Error text Docker attached to the container state.
     pub error: Option<String>,
-}
-
-/// An inspected run whose ownership label matches the expected task.
-#[derive(Deserialize)]
-pub struct ContainerInfo {
-    /// Immutable Docker container ID.
-    pub id: String,
-    owner: String,
-    #[serde(default)]
-    isolation: Option<String>,
-    /// Provider name recorded when the run started.
-    pub agent: String,
-    /// Display title recorded when the run started.
-    pub title: String,
-    /// Docker's lifecycle details.
-    pub state: ContainerState,
 }
 
 impl Sandbox {
@@ -128,59 +128,6 @@ impl Sandbox {
         }
         let volume = format!("agentbox-{:x}", hash.finalize());
         Ok(Self { config, volume })
-    }
-
-    /// Configure Docker isolation, resource limits and the agent home.
-    fn apply_common_options(&self, docker: &mut Command) {
-        self.apply_limits(docker);
-        let volume = &self.volume;
-        // Share the provider's home volume between login and task containers.
-        docker.args([
-            "--network=bridge",
-            "--env=HOME=/agent-home",
-            "--mount",
-            &format!(
-                "type=volume,src={volume}-{}-subscription,dst=/agent-home,volume-nocopy",
-                self.config.agent
-            ),
-        ]);
-        // Clear Docker's injected client proxy settings, which may carry
-        // host credentials.
-        docker.args([
-            "--env=HTTP_PROXY=",
-            "--env=http_proxy=",
-            "--env=HTTPS_PROXY=",
-            "--env=https_proxy=",
-            "--env=FTP_PROXY=",
-            "--env=ftp_proxy=",
-            "--env=ALL_PROXY=",
-            "--env=all_proxy=",
-            "--env=NO_PROXY=",
-            "--env=no_proxy=",
-        ]);
-        docker.args([
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-        ]);
-    }
-
-    /// Translate the configured resource limits into Docker flags.
-    fn apply_limits(&self, docker: &mut Command) {
-        let limits = &self.config.limits;
-        if let Some(memory) = limits.memory_gib {
-            // Docker counts RAM and swap together for --memory-swap.
-            let total = u32::from(memory.get()) + u32::from(limits.swap_gib.unwrap_or(0));
-            docker
-                .arg(format!("--memory={memory}g"))
-                .arg(format!("--memory-swap={total}g"));
-        }
-        if let Some(cpus) = limits.cpus {
-            docker.arg(format!("--cpus={cpus}"));
-        }
-        if let Some(pids) = limits.pids {
-            docker.arg(format!("--pids-limit={pids}"));
-        }
     }
 
     /// Sign in inside a dedicated container without mounting task files.
@@ -314,38 +261,57 @@ impl Sandbox {
         exec_docker(docker)
     }
 
-    /// Prepare the workspace, check subscription mode and exec the supervisor
-    /// with its settings followed by the provider arguments.
-    fn append_start_args(&self, docker: &mut Command, prepare: &str) {
-        // Recheck Claude's auth method before every unattended run.
-        const CHECK_CLAUDE: &str = r#"if ! (cd /tmp && claude auth status --json) |
-    grep -Eq '"authMethod"[[:space:]]*:[[:space:]]*"claude[.]ai"'; then
-    printf '%s\n' '{"agentbox":"login_required"}'
-    exit 77
-fi
-"#;
-        let policy = &self.config.recovery;
-        let mode = if policy.resume_session {
-            SessionMode::Resume
-        } else {
-            SessionMode::Fresh
-        };
-        let check = match self.config.agent {
-            Agent::Claude => CHECK_CLAUDE,
-            Agent::Codex => "",
-        };
+    /// Configure Docker isolation, resource limits and the agent home.
+    fn apply_common_options(&self, docker: &mut Command) {
+        self.apply_limits(docker);
+        let volume = &self.volume;
+        // Share the provider's home volume between login and task containers.
         docker.args([
-            "-ec",
-            &format!("{prepare}if [ -f \"$AGENTBOX_OUT/DONE\" ]; then exit 0; fi\n{SUBSCRIPTION_ENV}{check}exec /agentbox {SUPERVISE_COMMAND} \"$@\""),
-            "agentbox",
-            &policy.attempts.to_string(),
-            &policy.timeout_seconds.to_string(),
-            mode.as_str(),
-            "/PROMPT.md",
+            "--network=bridge",
+            "--env=HOME=/agent-home",
+            "--mount",
+            &format!(
+                "type=volume,src={volume}-{}-subscription,dst=/agent-home,volume-nocopy",
+                self.config.agent
+            ),
         ]);
-        docker
-            .arg(self.config.agent.name())
-            .args(self.config.agent.start_args());
+        // Clear Docker's injected client proxy settings, which may carry
+        // host credentials.
+        docker.args([
+            "--env=HTTP_PROXY=",
+            "--env=http_proxy=",
+            "--env=HTTPS_PROXY=",
+            "--env=https_proxy=",
+            "--env=FTP_PROXY=",
+            "--env=ftp_proxy=",
+            "--env=ALL_PROXY=",
+            "--env=all_proxy=",
+            "--env=NO_PROXY=",
+            "--env=no_proxy=",
+        ]);
+        docker.args([
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+        ]);
+    }
+
+    /// Translate the configured resource limits into Docker flags.
+    fn apply_limits(&self, docker: &mut Command) {
+        let limits = &self.config.limits;
+        if let Some(memory) = limits.memory_gib {
+            // Docker counts RAM and swap together for --memory-swap.
+            let total = u32::from(memory.get()) + u32::from(limits.swap_gib.unwrap_or(0));
+            docker
+                .arg(format!("--memory={memory}g"))
+                .arg(format!("--memory-swap={total}g"));
+        }
+        if let Some(cpus) = limits.cpus {
+            docker.arg(format!("--cpus={cpus}"));
+        }
+        if let Some(pids) = limits.pids {
+            docker.arg(format!("--pids-limit={pids}"));
+        }
     }
 
     /// Share the working tree and Git objects while masking the host config
@@ -382,35 +348,54 @@ fi
         ]);
         Ok(())
     }
-}
 
-impl ContainerState {
-    /// Whether Docker has recorded the container exiting.
-    pub fn is_exited(&self) -> bool {
-        self.status == "exited"
-    }
-
-    /// Whether the container is currently running.
-    pub fn is_running(&self) -> bool {
-        self.status == "running"
-    }
-
-    /// Interpret exit codes as task phases, giving Docker's OOM flag priority.
-    pub fn phase(&self) -> &str {
-        match (self.status.as_str(), self.exit_code) {
-            ("exited", _) if self.oom_killed => "out-of-memory",
-            ("exited", Some(0)) => "done",
-            ("exited", Some(75)) => "incomplete",
-            ("exited", Some(76)) => "limited",
-            ("exited", Some(77)) => "login-required",
-            ("exited", Some(143 | 137)) => "interrupted",
-            ("exited", _) => "failed",
-            _ => &self.status,
-        }
+    /// Prepare the workspace, check subscription mode and exec the supervisor
+    /// with its settings followed by the provider arguments.
+    fn append_start_args(&self, docker: &mut Command, prepare: &str) {
+        // Recheck Claude's auth method before every unattended run.
+        const CHECK_CLAUDE: &str = r#"if ! (cd /tmp && claude auth status --json) |
+    grep -Eq '"authMethod"[[:space:]]*:[[:space:]]*"claude[.]ai"'; then
+    printf '%s\n' '{"agentbox":"login_required"}'
+    exit 77
+fi
+"#;
+        let policy = &self.config.recovery;
+        let mode = if policy.resume_session {
+            SessionMode::Resume
+        } else {
+            SessionMode::Fresh
+        };
+        let check = match self.config.agent {
+            Agent::Claude => CHECK_CLAUDE,
+            Agent::Codex => "",
+        };
+        docker.args([
+            "-ec",
+            &format!("{prepare}if [ -f \"$AGENTBOX_OUT/DONE\" ]; then exit 0; fi\n{SUBSCRIPTION_ENV}{check}exec /agentbox {SUPERVISE_COMMAND} \"$@\""),
+            "agentbox",
+            &policy.attempts.to_string(),
+            &policy.timeout_seconds.to_string(),
+            mode.as_str(),
+            "/PROMPT.md",
+        ]);
+        docker
+            .arg(self.config.agent.name())
+            .args(self.config.agent.start_args());
     }
 }
 
 impl ContainerInfo {
+    /// Inspect the retained container for a task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Docker cannot find the run or the ownership label
+    /// does not match.
+    pub fn for_task(task_dir: &Path) -> Result<Self, SandboxError> {
+        let name = run_name(task_dir)?;
+        Self::inspect(&name, &name)
+    }
+
     /// Check that Docker returned the expected run before using its ID.
     ///
     /// # Errors
@@ -437,17 +422,6 @@ impl ContainerInfo {
             return Err(SandboxError::Metadata);
         }
         Ok(info)
-    }
-
-    /// Inspect the retained container for a task.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if Docker cannot find the run or the ownership label
-    /// does not match.
-    pub fn for_task(task_dir: &Path) -> Result<Self, SandboxError> {
-        let name = run_name(task_dir)?;
-        Self::inspect(&name, &name)
     }
 
     /// Restart this container to continue unfinished work.
@@ -501,6 +475,50 @@ impl ContainerInfo {
     }
 }
 
+impl ContainerState {
+    /// Whether Docker has recorded the container exiting.
+    pub fn is_exited(&self) -> bool {
+        self.status == "exited"
+    }
+
+    /// Whether the container is currently running.
+    pub fn is_running(&self) -> bool {
+        self.status == "running"
+    }
+
+    /// Interpret exit codes as task phases, giving Docker's OOM flag priority.
+    pub fn phase(&self) -> &str {
+        match (self.status.as_str(), self.exit_code) {
+            ("exited", _) if self.oom_killed => "out-of-memory",
+            ("exited", Some(0)) => "done",
+            ("exited", Some(75)) => "incomplete",
+            ("exited", Some(76)) => "limited",
+            ("exited", Some(77)) => "login-required",
+            ("exited", Some(143 | 137)) => "interrupted",
+            ("exited", _) => "failed",
+            _ => &self.status,
+        }
+    }
+}
+
+/// Identify the run independently of edits to its manifest.
+///
+/// # Errors
+///
+/// Returns an error if the task directory cannot be resolved.
+pub fn run_name(task_dir: &Path) -> Result<String, SandboxError> {
+    Ok(container_name(&canonical_path(task_dir)?))
+}
+
+/// Derive a stable Docker name from the canonical task directory, including
+/// paths that Docker could not use directly as names.
+fn container_name(task_dir: &Path) -> String {
+    format!(
+        "agentbox-{:x}",
+        Sha256::digest(task_dir.as_os_str().as_encoded_bytes())
+    )
+}
+
 /// Reject special files such as host sockets before sharing a directory.
 /// Walk directories without following symlinks.
 ///
@@ -524,36 +542,6 @@ fn check_tree(directory: &Path) -> Result<(), SandboxError> {
     Ok(())
 }
 
-/// Resolve symlinks before giving Docker a host path.
-///
-/// # Errors
-///
-/// Reports the original path if it cannot be resolved.
-fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
-    path.canonicalize().map_err(|source| SandboxError::Resolve {
-        path: path.into(),
-        source,
-    })
-}
-
-/// Identify the run independently of edits to its manifest.
-///
-/// # Errors
-///
-/// Returns an error if the task directory cannot be resolved.
-pub fn run_name(task_dir: &Path) -> Result<String, SandboxError> {
-    Ok(container_name(&canonical_path(task_dir)?))
-}
-
-/// Derive a stable Docker name from the canonical task directory, including
-/// paths that Docker could not use directly as names.
-fn container_name(task_dir: &Path) -> String {
-    format!(
-        "agentbox-{:x}",
-        Sha256::digest(task_dir.as_os_str().as_encoded_bytes())
-    )
-}
-
 /// Encode one read-only mount without including nested mounts.
 ///
 /// # Errors
@@ -565,6 +553,18 @@ fn mount(path: &Path, target: &str) -> Result<String, SandboxError> {
     Ok(format!(
         "type=bind,src={value},dst={target},readonly,bind-recursive=disabled"
     ))
+}
+
+/// Resolve symlinks before giving Docker a host path.
+///
+/// # Errors
+///
+/// Reports the original path if it cannot be resolved.
+fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
+    path.canonicalize().map_err(|source| SandboxError::Resolve {
+        path: path.into(),
+        source,
+    })
 }
 
 /// Accept paths that can be inserted directly into Docker's mount CSV.
@@ -668,6 +668,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn container_name_uses_sha256_of_task_path() {
+        assert_eq!(
+            container_name(Path::new("/task")),
+            "agentbox-4eca21b357cf3f8ebc5de67275da3f45437a154e90ca86e3b7b89e427ba5ce92"
+        );
+    }
+
+    #[test]
     fn probe_command_stops_an_unresponsive_process() {
         let error = probe_command(
             Command::new("/bin/sleep").arg("10"),
@@ -698,13 +706,5 @@ mod tests {
         const ONE_MIB: usize = 1024 * 1024;
         let bytes = vec![b'x'; ONE_MIB];
         assert_eq!(read_probe_output(io::Cursor::new(&bytes)).unwrap(), bytes);
-    }
-
-    #[test]
-    fn container_name_uses_sha256_of_task_path() {
-        assert_eq!(
-            container_name(Path::new("/task")),
-            "agentbox-4eca21b357cf3f8ebc5de67275da3f45437a154e90ca86e3b7b89e427ba5ce92"
-        );
     }
 }

@@ -13,59 +13,6 @@ use std::time::Duration;
 /// Maximum stderr bytes retained for failure classification.
 const TAIL: usize = 4096;
 
-/// Forward diagnostics, retaining only the tail for failure classification.
-///
-/// # Errors
-///
-/// Returns an error if either stream fails.
-fn diagnostics(mut reader: impl Read, writer: &mut impl Write) -> io::Result<Vec<u8>> {
-    let mut tail = Vec::with_capacity(TAIL);
-    let mut buf = [0; TAIL];
-    loop {
-        let count = reader.read(&mut buf)?;
-        if count == 0 {
-            return Ok(tail);
-        }
-        writer.write_all(&buf[..count])?;
-        // Discard old bytes before appending so long lines stay bounded.
-        tail.drain(..(tail.len() + count).saturating_sub(TAIL));
-        tail.extend_from_slice(&buf[..count]);
-    }
-}
-
-/// Forward every line and use valid JSON events to update recovery state.
-///
-/// # Errors
-///
-/// Returns an error on a stream or checkpoint failure.
-fn stream(
-    reader: impl Read,
-    writer: &mut impl Write,
-    now: fn() -> u64,
-    mut observe: impl FnMut(&Value) -> io::Result<()>,
-) -> io::Result<Option<Outcome>> {
-    let mut reader = BufReader::new(reader);
-    let mut line = Vec::new();
-    let mut outcome = None;
-    while reader.read_until(b'\n', &mut line)? != 0 {
-        writer.write_all(&line)?;
-        writer.flush()?;
-        let event = serde_json::from_slice(&line);
-        line.clear();
-        let Ok(event) = event else {
-            continue;
-        };
-        observe(&event)?;
-        // Keep an earlier provider decision when a generic failure follows it.
-        if let Some(next) = events::decision(&event, now())
-            && (next != Outcome::Failed || outcome.is_none())
-        {
-            outcome = Some(next);
-        }
-    }
-    Ok(outcome)
-}
-
 /// Run one process group. Drain both pipes concurrently and stop leftover
 /// children.
 ///
@@ -123,6 +70,59 @@ pub fn invoke(
             _ => Ok(Outcome::Success),
         }
     })
+}
+
+/// Forward diagnostics, retaining only the tail for failure classification.
+///
+/// # Errors
+///
+/// Returns an error if either stream fails.
+fn diagnostics(mut reader: impl Read, writer: &mut impl Write) -> io::Result<Vec<u8>> {
+    let mut tail = Vec::with_capacity(TAIL);
+    let mut buf = [0; TAIL];
+    loop {
+        let count = reader.read(&mut buf)?;
+        if count == 0 {
+            return Ok(tail);
+        }
+        writer.write_all(&buf[..count])?;
+        // Discard old bytes before appending so long lines stay bounded.
+        tail.drain(..(tail.len() + count).saturating_sub(TAIL));
+        tail.extend_from_slice(&buf[..count]);
+    }
+}
+
+/// Forward every line and use valid JSON events to update recovery state.
+///
+/// # Errors
+///
+/// Returns an error on a stream or checkpoint failure.
+fn stream(
+    reader: impl Read,
+    writer: &mut impl Write,
+    now: fn() -> u64,
+    mut observe: impl FnMut(&Value) -> io::Result<()>,
+) -> io::Result<Option<Outcome>> {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut outcome = None;
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        writer.write_all(&line)?;
+        writer.flush()?;
+        let event = serde_json::from_slice(&line);
+        line.clear();
+        let Ok(event) = event else {
+            continue;
+        };
+        observe(&event)?;
+        // Keep an earlier provider decision when a generic failure follows it.
+        if let Some(next) = events::decision(&event, now())
+            && (next != Outcome::Failed || outcome.is_none())
+        {
+            outcome = Some(next);
+        }
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]

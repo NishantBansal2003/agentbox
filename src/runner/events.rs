@@ -31,19 +31,36 @@ pub fn session(event: &Value) -> Option<Uuid> {
     id.as_str()?.parse().ok()
 }
 
-/// Convert provider timestamps to whole Unix seconds.
-fn seconds(value: &Value) -> Option<u64> {
-    Some(Duration::try_from_secs_f64(value.as_f64()?).ok()?.as_secs())
-}
-
-/// Use a future reset in Unix seconds, or fall back to a fixed wait.
-fn deadline(reset: Option<u64>, now: u64) -> u64 {
-    // Add slack for clock skew and bound the wait when the reset is unknown.
-    const MARGIN: u64 = 120;
-    const FALLBACK: u64 = 1800;
-    match reset {
-        Some(time) if time > now && u32::try_from(time).is_ok() => time + MARGIN,
-        _ => now + FALLBACK,
+/// Read a turn result from a control event. Ordinary transcript events yield
+/// no outcome.
+///
+/// # Panics
+///
+/// Panics if the built-in reset timestamp expression is invalid.
+pub fn decision(event: &Value, now: u64) -> Option<Outcome> {
+    match event["type"].as_str()? {
+        "rate_limit_event" => {
+            let info = &event["rate_limit_info"];
+            (info["status"] == "rejected")
+                .then(|| Outcome::Limited(deadline(seconds(&info["resetsAt"]), now)))
+        }
+        "turn.completed" => Some(Outcome::Success),
+        "result" if event["is_error"] != true => Some(Outcome::Success),
+        "error" | "turn.failed" | "result" => {
+            let error = event.get("error").filter(|v| !v.is_null()).unwrap_or(event);
+            let message = format!(
+                "{} {} {}",
+                error["code"].as_str().unwrap_or_default(),
+                error
+                    .as_str()
+                    .or_else(|| error["message"].as_str())
+                    .unwrap_or_default(),
+                event["result"].as_str().unwrap_or_default()
+            );
+            let reset = error.get("resets_at").or_else(|| event.get("resets_at"));
+            Some(classify(&message, reset, now))
+        }
+        _ => None,
     }
 }
 
@@ -92,36 +109,19 @@ pub fn classify(message: &str, reset: Option<&Value>, now: u64) -> Outcome {
     Outcome::Failed
 }
 
-/// Read a turn result from a control event. Ordinary transcript events yield
-/// no outcome.
-///
-/// # Panics
-///
-/// Panics if the built-in reset timestamp expression is invalid.
-pub fn decision(event: &Value, now: u64) -> Option<Outcome> {
-    match event["type"].as_str()? {
-        "rate_limit_event" => {
-            let info = &event["rate_limit_info"];
-            (info["status"] == "rejected")
-                .then(|| Outcome::Limited(deadline(seconds(&info["resetsAt"]), now)))
-        }
-        "turn.completed" => Some(Outcome::Success),
-        "result" if event["is_error"] != true => Some(Outcome::Success),
-        "error" | "turn.failed" | "result" => {
-            let error = event.get("error").filter(|v| !v.is_null()).unwrap_or(event);
-            let message = format!(
-                "{} {} {}",
-                error["code"].as_str().unwrap_or_default(),
-                error
-                    .as_str()
-                    .or_else(|| error["message"].as_str())
-                    .unwrap_or_default(),
-                event["result"].as_str().unwrap_or_default()
-            );
-            let reset = error.get("resets_at").or_else(|| event.get("resets_at"));
-            Some(classify(&message, reset, now))
-        }
-        _ => None,
+/// Convert provider timestamps to whole Unix seconds.
+fn seconds(value: &Value) -> Option<u64> {
+    Some(Duration::try_from_secs_f64(value.as_f64()?).ok()?.as_secs())
+}
+
+/// Use a future reset in Unix seconds, or fall back to a fixed wait.
+fn deadline(reset: Option<u64>, now: u64) -> u64 {
+    // Add slack for clock skew and bound the wait when the reset is unknown.
+    const MARGIN: u64 = 120;
+    const FALLBACK: u64 = 1800;
+    match reset {
+        Some(time) if time > now && u32::try_from(time).is_ok() => time + MARGIN,
+        _ => now + FALLBACK,
     }
 }
 
