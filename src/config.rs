@@ -16,6 +16,8 @@ struct Manifest {
     // Keep the supplied name for the diagnostic when the provider is unknown.
     agent: String,
     image: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
     #[serde(default)]
     workspace: WorkspaceManifest,
     #[serde(default)]
@@ -98,6 +100,10 @@ pub enum ConfigError {
     Agent(String),
     #[error("image must be a nonempty Docker image name without whitespace or a leading dash")]
     Image,
+    #[error("model must be a nonempty model name without whitespace or a leading dash")]
+    Model,
+    #[error("effort must be a nonempty lowercase level, such as 'high'")]
+    Effort,
     #[error("invalid reference name {0:?}, use letters, digits, hyphens or underscores")]
     Name(String),
     #[error("reference {0:?} is not an accessible directory: {1}")]
@@ -149,6 +155,10 @@ pub struct Config {
     pub agent: Agent,
     /// Local image containing the run's tools.
     pub image: String,
+    /// Optional model name passed to the selected provider CLI.
+    pub model: Option<String>,
+    /// Optional reasoning effort passed to the selected provider CLI.
+    pub effort: Option<String>,
     /// The project directory, storage mode and read-only references.
     pub workspace: Workspace,
     /// Task instructions in the task directory.
@@ -287,6 +297,19 @@ impl Config {
         {
             return Err(ConfigError::Image);
         }
+        if config.model.as_deref().is_some_and(|model| {
+            model.is_empty()
+                || model.starts_with('-')
+                || model.contains(char::is_whitespace)
+                || model.contains(char::is_control)
+        }) {
+            return Err(ConfigError::Model);
+        }
+        if config.effort.as_deref().is_some_and(|effort| {
+            effort.is_empty() || !effort.bytes().all(|byte| byte.is_ascii_lowercase())
+        }) {
+            return Err(ConfigError::Effort);
+        }
 
         let workspace = config.workspace.resolve(task_dir)?;
 
@@ -304,6 +327,8 @@ impl Config {
             output_dir,
             agent,
             image,
+            model: config.model,
+            effort: config.effort,
             workspace,
             prompt,
             recovery: config.recovery,
@@ -563,6 +588,24 @@ mod tests {
         for image in ["", "--privileged", "a b", r"a\u007f"] {
             let error = rejected(task_dir, &format!("image = \"{image}\"\n{VALID}"));
             assert!(matches!(error, ConfigError::Image), "{image:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn check_invalid_model_names() {
+        let run = task_dir();
+        for model in ["", "--help", "a b", r"a\u007f"] {
+            let error = rejected(run.path(), &format!("model = \"{model}\"\n{VALID}"));
+            assert!(matches!(error, ConfigError::Model), "{model:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn check_invalid_effort_names() {
+        let run = task_dir();
+        for effort in ["", "High", "a b", "--help"] {
+            let error = rejected(run.path(), &format!("effort = '{effort}'\n{VALID}"));
+            assert!(matches!(error, ConfigError::Effort), "{effort:?}: {error}");
         }
     }
 

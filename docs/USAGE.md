@@ -1,4 +1,4 @@
-# Using [Agentbox](README.md)
+# Using [Agentbox](../README.md)
 
 Give each task a **task directory** beside your project. It holds the
 instructions and results. The agent runs in Docker. It works in a
@@ -16,18 +16,24 @@ Diagnostics go to stderr at `info` level by default. Set `RUST_LOG=warn`
 to hide informational messages such as the workspace volume name and
 dashboard address. Set `RUST_LOG=debug` for additional diagnostics.
 
-Create the **task directory** (`my-task/`) beside the **workspace
-directory** (`myproject/`). Commands take the task directory. Set the
-workspace directory with `workspace.path` in `run.toml`.
+Create a **task directory** (`my-task/`) and copy the example files into
+it. Commands take the task directory.
 
-**`my-task/run.toml`**
-
-```toml
-agent = "claude" # or "codex"
-
-[workspace]
-path = "../myproject"
+```sh
+mkdir -p my-task
+cp docs/example/run.toml docs/example/PROMPT.md my-task/
 ```
+
+The [sample configuration](example/run.toml) lists every setting.
+Edit `run.toml` to select the agent and workspace, and replace the
+task in [PROMPT.md](example/PROMPT.md) with your own instructions.
+
+Set `model` and `effort` at the top level of `run.toml` to choose the
+lead agent's model and reasoning effort, for example `model = "sonnet"`
+and `effort = "high"` for Claude. Use values supported by your agent,
+model, and account. Both settings apply to new and resumed turns. Omit
+either setting to let the CLI choose it. To change these settings for
+an existing run, remove the stopped container and use `start` again.
 
 For a scan, omit `workspace.path` to start with an empty private
 workspace. Ask the agent to clone a public Git repo over HTTPS and
@@ -47,16 +53,6 @@ the checkout, its Git history, references, and the output directory.
 Use rootless Docker with an image that runs as container root to keep
 new files owned by your host user. Use a separate checkout for each
 concurrent task. [Docker UID and GID mapping](https://docs.docker.com/engine/security/rootless/uid-gid-mapping/)
-
-In **`my-task/PROMPT.md`**, describe the task and when to mark it complete.
-
-```text
-Fix the failing tests and run the suite.
-Record progress in $AGENTBOX_OUT/PROGRESS.md.
-Record active blockers and what would clear them in $AGENTBOX_OUT/BLOCKERS.md.
-Remove resolved blockers from that file.
-Create $AGENTBOX_OUT/DONE only when all tests pass.
-```
 
 ```sh
 cargo run -- check ./my-task
@@ -91,7 +87,7 @@ Agentbox only uses local images. Use a trusted image with the selected
 CLI, your project's tools, and `/bin/sh`. Seeded copy mode also needs
 `cp -RP`, `mktemp` and `mv -T`. Include Git for project builds that commit.
 
-To build the [workbench](images/workbench/Dockerfile) with
+To build the [workbench](../images/workbench/Dockerfile) with
 Git and both agents, put standalone Linux binaries for your architecture
 in `~/.local/bin` and run this with GNU tar. Wrapper scripts won't work.
 Rebuild after upgrading either CLI.
@@ -229,35 +225,9 @@ cargo run -- logs ./my-task > my-task/session.log 2>&1
 
 ## Optional settings
 
-Append any of these tables to `run.toml`.
-
-```toml
-[workspace.references]
-docs = "../project-docs" # read-only at /refs/docs
-
-[limits]
-memory_gib = 16
-swap_gib = 0
-cpus = 6
-pids = 4096
-
-[recovery]
-attempts = 8
-timeout_seconds = 3600
-resume_session = true
-```
-
-- **References** accept ASCII letters, digits, hyphens and underscores
-  in names.
-- **Limits** apply to sandboxes where Docker supports them.
-  Each is optional. Use positive integers for RAM, CPUs and processes
-  (including threads). Swap is extra GiB, requires a RAM limit and
-  defaults to zero with that limit.
-- **Recovery** defaults to eight attempts, a one-hour timeout per
-  attempt, and session resumption. If you supply a recovery table,
-  set positive integers for `attempts` and `timeout_seconds` and set
-  `resume_session = true` to keep using the same conversation. Each
-  start or resume gets a fresh attempt budget.
+See the [sample configuration](example/run.toml) for reference
+mounts, resource limits, and recovery settings. Each start or resume
+gets a fresh attempt budget.
 
 Recovery uses a read-only mount of the Agentbox executable. A resume
 uses the command stored in the existing container, so keep a compatible

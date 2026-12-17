@@ -30,4 +30,4 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/taplo"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - run: ./check.sh
+      - run: ./scripts/check.sh

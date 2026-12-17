@@ -186,6 +186,14 @@ impl Sandbox {
             &format!("--label=agentbox.isolation={SUBSCRIPTION_POLICY}"),
             "--tmpfs=/tmp:nosuid,nodev",
             "--env=AGENTBOX_OUT=/workspace/out",
+            &format!(
+                "--env=AGENTBOX_MODEL={}",
+                self.config.model.as_deref().unwrap_or_default()
+            ),
+            &format!(
+                "--env=AGENTBOX_EFFORT={}",
+                self.config.effort.as_deref().unwrap_or_default()
+            ),
             "--env=IS_SANDBOX=1",
             "--env=GIT_AUTHOR_NAME=Agentbox",
             "--env=GIT_AUTHOR_EMAIL=agentbox@localhost",

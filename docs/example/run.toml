@@ -1,0 +1,60 @@
+# Copy this file and PROMPT.md to a task directory, then edit them.
+# Paths are relative to the task directory. Absolute paths and ~/ also work.
+
+# Required. Choose "claude" or "codex".
+agent = "claude"
+
+# Optional model name or alias accepted by the selected CLI and your account.
+# Omit this to let the CLI choose. This example is a Claude model alias.
+# model = "claude-opus-5-5"
+
+# Optional reasoning effort for the lead agent. Supported levels depend on
+# the provider and model. Omit this to let the CLI choose.
+# effort = "high"
+
+# Local image with the selected agent CLI and the tools needed for the task.
+# Defaults to "alpine:3.23". Use the workbench image built in the usage guide.
+# image = "agentbox-workbench:local"
+
+# [workspace]
+# Omit path for an empty private workspace, or set it to seed a copy.
+# A path is required in host mode.
+# path = "../myproject"
+
+# "copy" (default) stores edits in Docker. "host" writes to a dedicated,
+# standalone Git checkout on the host.
+# mode = "copy"
+
+# [workspace.references]
+# Mount each directory read-only at /refs/<name>. Names can use ASCII letters,
+# digits, hyphens, and underscores.
+# docs = "../project-docs"
+
+# [limits]
+# All limits are optional. Use positive values where noted.
+
+# Physical memory in GiB (positive integer).
+# memory_gib = 16
+
+# Extra swap in GiB. Requires memory_gib and defaults to zero when RAM is set.
+# swap_gib = 0
+
+# CPU budget in whole cores (positive integer).
+# cpus = 6
+
+# Process and thread limit (positive integer).
+# pids = 4096
+
+# [recovery]
+# If this table is omitted, the three values below are used. If it is present,
+# attempts and timeout_seconds are required and must be positive integers.
+
+# Attempt budget per start or manual resume. Quota waits do not use attempts.
+# attempts = 8
+
+# Wall-clock time limit for one invocation, in seconds.
+# timeout_seconds = 3600
+
+# Continue the saved conversation. If this table is present and this key is
+# omitted, each turn starts a new conversation.
+# resume_session = true

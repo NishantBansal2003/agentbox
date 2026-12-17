@@ -6,6 +6,25 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 
 #[test]
+fn start_forwards_model_and_effort_to_supervisor() {
+    let home = setup();
+    record_docker(home.path());
+    fs::write(
+        home.path().join("run/run.toml"),
+        format!("model = 'fixture-model'\neffort = 'high'\n{VALID}"),
+    )
+    .unwrap();
+    let output = run(&home, &["start", "run"]);
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    let args = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        args.lines()
+            .any(|arg| arg == "--env=AGENTBOX_MODEL=fixture-model")
+    );
+    assert!(args.lines().any(|arg| arg == "--env=AGENTBOX_EFFORT=high"));
+}
+
+#[test]
 fn start_agent_invocation() {
     // The prompt is data on stdin, never part of the command line.
     let home = setup();

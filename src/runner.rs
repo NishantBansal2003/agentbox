@@ -58,6 +58,8 @@ impl SessionMode {
 struct Runner {
     agent: Agent,
     args: Vec<String>,
+    model: Option<String>,
+    effort: Option<String>,
     prompt: PathBuf,
     output_dir: PathBuf,
     attempts: NonZeroU16,
@@ -130,6 +132,12 @@ impl Runner {
         Ok(Self {
             agent,
             args: flags.iter().map(|s| String::from(*s)).collect(),
+            model: env::var("AGENTBOX_MODEL")
+                .ok()
+                .filter(|model| !model.is_empty()),
+            effort: env::var("AGENTBOX_EFFORT")
+                .ok()
+                .filter(|effort| !effort.is_empty()),
             prompt: prompt.into(),
             output_dir: output_dir.into(),
             attempts,
@@ -185,6 +193,12 @@ impl Runner {
                 _ => {
                     command.args(&self.args);
                 }
+            }
+            if let Some(model) = &self.model {
+                command.arg(format!("--model={model}"));
+            }
+            if let Some(effort) = &self.effort {
+                self.agent.apply_effort(&mut command, effort);
             }
             command.stdin(File::open(&self.prompt)?);
             let outcome = process::invoke(
@@ -291,6 +305,8 @@ mod tests {
             let runner = Runner {
                 agent,
                 args: args.iter().map(|s| String::from(*s)).collect(),
+                model: None,
+                effort: None,
                 prompt,
                 output_dir,
                 attempts: attempts.try_into().unwrap(),

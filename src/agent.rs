@@ -86,6 +86,16 @@ impl Agent {
         }
     }
 
+    /// Apply a reasoning effort override using the provider's CLI option.
+    pub fn apply_effort(self, command: &mut Command, effort: &str) {
+        match self {
+            Self::Claude => command.arg(format!("--effort={effort}")),
+            Self::Codex => command
+                .arg("-c")
+                .arg(format!("model_reasoning_effort={effort}")),
+        };
+    }
+
     /// Add the arguments to continue a validated provider session.
     ///
     /// Claude adds a flag to its normal start options. Codex uses a separate

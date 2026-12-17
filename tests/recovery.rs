@@ -9,6 +9,69 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[test]
+fn supervise_applies_optional_model_and_effort() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("prompt"), "test\n").unwrap();
+    for (agent, flags, effort_arg) in [
+        ("claude", &["-p"][..], "--effort=high"),
+        (
+            "codex",
+            &["exec", "--json", "-"][..],
+            "-c model_reasoning_effort=high",
+        ),
+    ] {
+        let executable = dir.join(agent);
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+for arg do
+    case "$arg" in
+        --model=*|--effort=*) printf '%s\n' "$arg" >&2;;
+        model_reasoning_effort=*) printf '%s %s\n' "$previous" "$arg" >&2;;
+    esac
+    previous=$arg
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = json!({"session": "b0043530-ee60-4cd2-9d06-871d2be1b637"}).to_string();
+        fs::write(dir.join(format!(".{agent}-state.json")), state).unwrap();
+        for (mode, model, effort) in [
+            ("fresh", "fixture-model", "high"),
+            ("resume", "fixture-model", "high"),
+            ("fresh", "fixture-model", ""),
+            ("fresh", "", "high"),
+            ("fresh", "", ""),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
+                .env_remove("RUST_LOG")
+                .current_dir(dir)
+                .env("HOME", dir)
+                .env("PATH", dir)
+                .env("AGENTBOX_OUT", dir.join("out"))
+                .env("AGENTBOX_MODEL", model)
+                .env("AGENTBOX_EFFORT", effort)
+                .args(["__supervise", "1", "5", mode, "prompt", agent])
+                .args(flags)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(75), "{agent} {mode}: {output:?}");
+            let mut expected = String::new();
+            if !model.is_empty() {
+                expected.push_str("--model=fixture-model\n");
+            }
+            if !effort.is_empty() {
+                expected.push_str(effort_arg);
+                expected.push('\n');
+            }
+            assert_eq!(output.stderr, expected.as_bytes(), "{agent} {mode}");
+        }
+    }
+}
+
+#[test]
 fn supervise_recovers_session_from_checkpoint() {
     // Reuse a saved session, but start fresh after interrupted checkpoint
     // writes.
@@ -41,6 +104,8 @@ echo '{broken'
         fs::write(dir.join(".claude-state.json"), state).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
             .env_remove("RUST_LOG")
+            .env_remove("AGENTBOX_MODEL")
+            .env_remove("AGENTBOX_EFFORT")
             .current_dir(dir)
             .env("HOME", dir.join("home"))
             .env("PATH", dir)
@@ -115,6 +180,8 @@ fn supervise_incomplete_run() {
     fs::write(dir.join("prompt"), "task").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
         .env_remove("RUST_LOG")
+        .env_remove("AGENTBOX_MODEL")
+        .env_remove("AGENTBOX_EFFORT")
         .current_dir(dir)
         .env("HOME", dir)
         .env("PATH", dir)
@@ -142,6 +209,8 @@ fn supervise_reports_turn_timeout() {
     fs::write(dir.join("prompt"), "task").unwrap();
     let started = Instant::now();
     let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
+        .env_remove("AGENTBOX_MODEL")
+        .env_remove("AGENTBOX_EFFORT")
         .current_dir(dir)
         .env("HOME", dir)
         .env("PATH", dir)
