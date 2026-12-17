@@ -1,41 +1,43 @@
-//! Dashboard snapshots from retained Docker runs.
+//! Live dashboards backed by fake Docker runs.
 
-use super::{failure, run, setup};
+use super::{agentbox_command, assert_command_failure, run_agentbox, setup};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
+use std::process::{Child, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+const ADDRESS: &str = "127.0.0.1:8765";
+
+/// Own the dashboard process so it releases its listener if a test panics.
+struct DashboardServer(Child);
 
 #[test]
 fn dashboard_missing_run() {
     // Resolve a run filter before invoking Docker, preserving the failed path.
     let home = setup();
-    let output = run(&home, &["dashboard", "--once", "missing"]);
+    let output = run_agentbox(&home, &["dashboard", "missing"]);
     let error = fs::canonicalize(home.path().join("missing")).unwrap_err();
     assert_eq!(
-        failure(&output),
+        assert_command_failure(&output),
         format!("cannot resolve missing: {error}\n")
     );
 }
 
 #[test]
-fn dashboard_docker_missing() {
-    // A snapshot reports which Docker operation failed when Docker is
-    // unavailable.
-    let home = setup();
-    let output = run(&home, &["dashboard", "--once"]);
-    let error = std::process::Command::new(home.path().join("docker"))
-        .output()
-        .expect_err("the test directory must not contain Docker");
-    assert_eq!(
-        failure(&output),
-        format!("cannot list Docker runs: {error}\n")
-    );
-}
-
-#[test]
 fn dashboard_retained_runs() {
-    // Only owned runs belong in the snapshot. State and title can both contain
-    // pipes.
+    // Use one listener at a time because the CLI uses a fixed port.
     let home = setup();
+    let mut server = DashboardServer::start(&home, &["dashboard"]);
+    assert!(
+        server
+            .fetch_dashboard_body()
+            .starts_with("cannot list Docker runs: ")
+    );
+
     let docker = home.path().join("docker");
     fs::write(
         &docker,
@@ -72,12 +74,9 @@ esac
     )
     .unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
-    let output = run(&home, &["dashboard", "--once"]);
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    let html = String::from_utf8(output.stdout).unwrap();
-    assert!(html.contains("Retained logs · Snapshot"));
-    assert!(!html.contains("http-equiv"));
+    let html = server.fetch_dashboard_body();
+    assert!(html.contains("Retained logs · Refreshes every 15 seconds"));
+    assert!(html.contains(r#"<meta http-equiv="refresh" content="15">"#));
     assert_eq!(html.matches("<article>").count(), 2);
     assert!(html.contains("&lt;project&gt;|Refreshes every 15 seconds</h2><b>done</b>"));
     assert!(html.contains("Container <code>one</code>"));
@@ -89,15 +88,69 @@ esac
     assert!(html.contains("<td>42</td>"));
     assert!(html.contains("agentbox-old"));
     assert!(html.contains("logs unavailable"));
-    let empty = run(&home, &["dashboard", "--once", "run"]);
-    assert!(
-        String::from_utf8(empty.stdout)
-            .unwrap()
-            .contains("No retained runs")
-    );
+    drop(server);
+
+    let mut server = DashboardServer::start(&home, &["dashboard", "run"]);
+    assert!(server.fetch_dashboard_body().contains("No retained runs"));
     fs::write(docker, "#!/bin/sh\nexit 1\n").unwrap();
-    assert_eq!(
-        failure(&run(&home, &["dashboard", "--once"])),
-        "cannot list Docker runs\n"
-    );
+    assert_eq!(server.fetch_dashboard_body(), "cannot list Docker runs");
+}
+
+impl DashboardServer {
+    /// Bound startup and HTTP I/O for the local fixture.
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn start(home: &TempDir, args: &[&str]) -> Self {
+        // Wait for this child to report binding before sending any requests.
+        const POLL: Duration = Duration::from_millis(10);
+        let path = home.path().join("dashboard.log");
+        let mut server = Self(
+            agentbox_command(home, args)
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&path).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let startup_started_at = Instant::now();
+        let ready = format!("Agentbox dashboard at http://{ADDRESS}/");
+        loop {
+            let log = fs::read_to_string(&path).unwrap();
+            if log.contains(&ready) {
+                return server;
+            }
+            assert!(
+                server.0.try_wait().unwrap().is_none()
+                    && startup_started_at.elapsed() < Self::TIMEOUT,
+                "dashboard failed to start: {log}"
+            );
+            thread::sleep(POLL);
+        }
+    }
+
+    fn fetch_dashboard_body(&mut self) -> String {
+        assert!(
+            self.0.try_wait().unwrap().is_none(),
+            "dashboard exited before the request"
+        );
+        let mut socket = TcpStream::connect_timeout(&ADDRESS.parse().unwrap(), Self::TIMEOUT)
+            .expect("connect to the dashboard");
+        socket.set_read_timeout(Some(Self::TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(Self::TIMEOUT)).unwrap();
+        write!(socket, "GET / HTTP/1.0\r\nHost: {ADDRESS}\r\n\r\n").unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.lines().next().unwrap().contains(" 200 "),
+            "{response}"
+        );
+        body.to_owned()
+    }
+}
+
+impl Drop for DashboardServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }

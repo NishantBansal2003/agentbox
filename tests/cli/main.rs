@@ -22,6 +22,7 @@ fn usage_invalid_arguments() {
         (&["check", "run", "extra"], "unexpected argument 'extra'"),
         (&["other", "run"], "unrecognized subcommand 'other'"),
         (&["dashboard", "--bad"], "unexpected argument '--bad'"),
+        (&["dashboard", "--once"], "unexpected argument '--once'"),
         (
             &["dashboard", "--bad", "run"],
             "unexpected argument '--bad'",
@@ -38,7 +39,7 @@ fn usage_invalid_arguments() {
         (&["check", "--copy", "run"], "unexpected argument '--copy'"),
         (&["shell", "run"], "unrecognized subcommand 'shell'"),
     ] {
-        let output = run(&home, args);
+        let output = run_agentbox(&home, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert_eq!(output.stdout, b"");
         let error = String::from_utf8(output.stderr).unwrap();
@@ -84,7 +85,7 @@ fn help_public_commands() {
         ),
         (&["logs", "-h"], "-f, --follow"),
     ] {
-        let output = run(&home, args);
+        let output = run_agentbox(&home, args);
         assert!(output.status.success(), "{output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
         assert!(help.contains(expected), "{help}");
@@ -97,7 +98,7 @@ fn version_package_metadata() {
     // Both flags report the Cargo package version without requiring a run.
     let home = tempfile::tempdir().unwrap();
     for flag in ["-V", "--version"] {
-        let output = run(&home, &[flag]);
+        let output = run_agentbox(&home, &[flag]);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             output.stdout,
@@ -110,13 +111,16 @@ fn version_package_metadata() {
 #[test]
 fn check_from_outside_task_directory() {
     let home = setup();
-    let output = check(&home, "agent = 'codex'\nworkspace.path = '~/run/project'");
+    let output = check_manifest(&home, "agent = 'codex'\nworkspace.path = '~/run/project'");
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"run configuration is valid\n");
     assert_eq!(output.stderr, b"");
 
-    let output = check(&home, "agent = 'claude'\nworkspace.path = ''");
-    assert_eq!(failure(&output), "workspace.path must not be empty\n");
+    let output = check_manifest(&home, "agent = 'claude'\nworkspace.path = ''");
+    assert_eq!(
+        assert_command_failure(&output),
+        "workspace.path must not be empty\n"
+    );
 }
 
 /// Create task inputs and leave manifest and Docker setup to each test.
@@ -128,25 +132,30 @@ fn setup() -> TempDir {
     home
 }
 
-fn check(home: &TempDir, manifest: &str) -> Output {
+fn check_manifest(home: &TempDir, manifest: &str) -> Output {
     fs::write(home.path().join("run/run.toml"), manifest).unwrap();
-    run(home, &["check", "run"])
+    run_agentbox(home, &["check", "run"])
 }
 
 /// Run from outside the task with a private home and no host Docker on PATH.
-fn run(home: &TempDir, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_agentbox"))
+fn run_agentbox(home: &TempDir, args: &[&str]) -> Output {
+    agentbox_command(home, args).output().unwrap()
+}
+
+/// Build a CLI invocation with the test directory as its home and PATH.
+fn agentbox_command(home: &TempDir, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentbox"));
+    command
         .env_remove("RUST_LOG")
         .current_dir(home.path())
         .env("HOME", home.path())
         .env("PATH", home.path())
-        .args(args)
-        .output()
-        .unwrap()
+        .args(args);
+    command
 }
 
 /// Assert the CLI's runtime error contract and return the logged message.
-fn failure(output: &Output) -> &str {
+fn assert_command_failure(output: &Output) -> &str {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(output.stdout, b"");
     std::str::from_utf8(&output.stderr)

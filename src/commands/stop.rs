@@ -19,6 +19,6 @@ impl StopArgs {
     ///
     /// Returns an error if lookup fails or Docker cannot start.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Ok(ContainerInfo::for_task(&self.task_dir)?.stop()?)
+        Ok(ContainerInfo::inspect_task(&self.task_dir)?.stop()?)
     }
 }

@@ -1,7 +1,10 @@
 //! Interpret provider control events and failed-process diagnostics.
 
 use regex::Regex;
-use serde_json::Value;
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::sync::LazyLock;
 use std::time::Duration;
 use uuid::Uuid;
@@ -21,55 +24,358 @@ pub enum Outcome {
     Limited(u64),
 }
 
-/// Extract a UUID from a session initialization event for later resume.
-pub fn session(event: &Value) -> Option<Uuid> {
-    let id = match event["type"].as_str()? {
-        "thread.started" => &event["thread_id"],
-        "system" if event["subtype"] == "init" => &event["session_id"],
-        _ => return None,
-    };
-    id.as_str()?.parse().ok()
+/// One structured line from the supervisor or a provider's stdout.
+#[derive(Deserialize)]
+pub struct LogEvent {
+    agentbox: Option<Decoded<String>>,
+    /// Retry deadline supplied by the supervisor.
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    pub until: Option<u64>,
+    /// Provider event name.
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_optional_field"
+    )]
+    pub event_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    subtype: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    thread_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    session_id: Option<String>,
+    /// Model reported for the session or completed turn.
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    pub model: Option<String>,
+    /// Usage for a turn that reports a single aggregate.
+    #[serde(default, deserialize_with = "deserialize_optional_object")]
+    pub usage: Option<TokenUsage>,
+    #[serde(
+        rename = "modelUsage",
+        default,
+        deserialize_with = "deserialize_optional_field"
+    )]
+    model_usage: Option<BTreeMap<String, Decoded<Object<TokenUsage>>>>,
+    /// Quota window information from the provider.
+    #[serde(default, deserialize_with = "deserialize_optional_object")]
+    pub rate_limit_info: Option<RateLimit>,
+    #[serde(default, deserialize_with = "deserialize_optional_object")]
+    item: Option<ProviderItem>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    is_error: Option<bool>,
+    error: Option<ProviderError>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    code: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    message: Option<Message>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    result: Option<String>,
+    #[serde(default)]
+    resets_at: ResetTime,
 }
 
-/// Read a turn result from a control event. Ordinary transcript events yield
-/// no outcome.
-///
-/// # Panics
-///
-/// Panics if the built-in reset timestamp expression is invalid.
-pub fn decision(event: &Value, now: u64) -> Option<Outcome> {
-    match event["type"].as_str()? {
-        "rate_limit_event" => {
-            let info = &event["rate_limit_info"];
-            (info["status"] == "rejected")
-                .then(|| Outcome::Limited(deadline(seconds(&info["resetsAt"]), now)))
+/// Agentbox's own newline-delimited status output.
+#[derive(Default, Serialize)]
+pub struct SupervisorEvent {
+    /// Phase name used by retained-log readers.
+    pub agentbox: &'static str,
+    /// Provider name on a turn start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<&'static str>,
+    /// Invocation number when the event applies to one turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u16>,
+    /// Retry deadline in Unix seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+}
+
+/// Token counts in the field spellings used by supported providers.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct TokenUsage {
+    #[serde(deserialize_with = "deserialize_optional_field")]
+    input_tokens: Option<u64>,
+    #[serde(
+        rename = "inputTokens",
+        deserialize_with = "deserialize_optional_field"
+    )]
+    input_tokens_camel: Option<u64>,
+    #[serde(deserialize_with = "deserialize_optional_field")]
+    output_tokens: Option<u64>,
+    #[serde(
+        rename = "outputTokens",
+        deserialize_with = "deserialize_optional_field"
+    )]
+    output_tokens_camel: Option<u64>,
+    #[serde(deserialize_with = "deserialize_optional_field")]
+    cached_input_tokens: Option<u64>,
+    #[serde(deserialize_with = "deserialize_optional_field")]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(
+        rename = "cacheReadInputTokens",
+        deserialize_with = "deserialize_optional_field"
+    )]
+    cache_read_input_tokens_camel: Option<u64>,
+}
+
+/// A rate limit event can report a rejected turn or a quota window update.
+#[derive(Deserialize)]
+pub struct RateLimit {
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    status: Option<String>,
+    /// Name of the provider's quota window.
+    #[serde(
+        rename = "rateLimitType",
+        default,
+        deserialize_with = "deserialize_optional_field"
+    )]
+    pub window: Option<String>,
+    #[serde(rename = "resetsAt", default)]
+    reset: ResetTime,
+}
+
+/// Ignore a malformed optional field while keeping the rest of the event.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Decoded<T> {
+    Valid(T),
+    Invalid(IgnoredAny),
+}
+
+/// Require named fields even though Serde structs can also read sequences.
+#[derive(Deserialize)]
+struct Object<T> {
+    #[serde(flatten)]
+    fields: T,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProviderError {
+    Text(String),
+    Details(Object<ErrorDetails>),
+    Other(IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct ErrorDetails {
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    code: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    message: Option<String>,
+    #[serde(default)]
+    resets_at: ResetTime,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Message {
+    Text(String),
+    Assistant {
+        #[serde(default)]
+        content: Vec<Decoded<Object<ProviderItem>>>,
+    },
+}
+
+#[derive(Deserialize)]
+struct ProviderItem {
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_optional_field"
+    )]
+    item_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    name: Option<String>,
+}
+
+/// Preserve the difference between a missing reset and an invalid value.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(untagged)]
+enum ResetTime {
+    #[default]
+    #[serde(skip_deserializing)]
+    Missing,
+    Integer(u64),
+    Fractional(f64),
+    Null,
+    Invalid(IgnoredAny),
+}
+
+impl LogEvent {
+    /// Decode a JSON log object and ignore plain text or malformed lines.
+    pub fn parse(line: &[u8]) -> Option<Self> {
+        // Serde structs also accept sequences. Provider records use named fields.
+        if !line.trim_ascii_start().starts_with(b"{") {
+            return None;
         }
-        "turn.completed" => Some(Outcome::Success),
-        "result" if event["is_error"] != true => Some(Outcome::Success),
-        "error" | "turn.failed" | "result" => {
-            let error = event.get("error").filter(|v| !v.is_null()).unwrap_or(event);
-            let message = format!(
-                "{} {} {}",
-                error["code"].as_str().unwrap_or_default(),
-                error
-                    .as_str()
-                    .or_else(|| error["message"].as_str())
-                    .unwrap_or_default(),
-                event["result"].as_str().unwrap_or_default()
-            );
-            let reset = error.get("resets_at").or_else(|| event.get("resets_at"));
-            Some(classify(&message, reset, now))
+        serde_json::from_slice(line).ok()
+    }
+
+    /// Extract a validated UUID from a session initialization event.
+    pub fn resume_session_id(&self) -> Option<Uuid> {
+        let id = match self.event_type.as_deref()? {
+            "thread.started" => &self.thread_id,
+            "system" if self.subtype.as_deref() == Some("init") => &self.session_id,
+            _ => return None,
+        };
+        id.as_deref()?.parse().ok()
+    }
+
+    /// Read a turn result from a control event.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the built-in reset timestamp expression is invalid.
+    pub fn turn_outcome(&self, now: u64) -> Option<Outcome> {
+        match self.event_type.as_deref()? {
+            "rate_limit_event" => {
+                let info = self.rate_limit_info.as_ref()?;
+                (info.status.as_deref() == Some("rejected"))
+                    .then(|| Outcome::Limited(retry_deadline(info.reset.seconds(), now)))
+            }
+            "turn.completed" => Some(Outcome::Success),
+            "result" if self.is_error != Some(true) => Some(Outcome::Success),
+            "error" | "turn.failed" | "result" => {
+                let (code, message, reset) = match &self.error {
+                    Some(ProviderError::Details(error)) => (
+                        error.fields.code.as_deref(),
+                        error.fields.message.as_deref(),
+                        error.fields.resets_at,
+                    ),
+                    Some(ProviderError::Text(message)) => {
+                        (None, Some(message.as_str()), ResetTime::Missing)
+                    }
+                    Some(ProviderError::Other(_)) => (None, None, ResetTime::Missing),
+                    None => (
+                        self.code.as_deref(),
+                        match &self.message {
+                            Some(Message::Text(text)) => Some(text.as_str()),
+                            _ => None,
+                        },
+                        ResetTime::Missing,
+                    ),
+                };
+                let message = format!(
+                    "{} {} {}",
+                    code.unwrap_or_default(),
+                    message.unwrap_or_default(),
+                    self.result.as_deref().unwrap_or_default()
+                );
+                let reset = if matches!(reset, ResetTime::Missing) {
+                    self.resets_at
+                } else {
+                    reset
+                };
+                Some(classify_provider_error(&message, reset, now))
+            }
+            _ => None,
         }
-        _ => None,
+    }
+
+    /// Return the supervisor phase when the line supplies a phase name.
+    pub fn supervisor_phase(&self) -> Option<&str> {
+        self.agentbox.as_ref()?.value().map(String::as_str)
+    }
+
+    /// Identify provider events for log activity timestamps.
+    pub fn is_provider_event(&self) -> bool {
+        self.agentbox.is_none() && self.event_type.is_some()
+    }
+
+    /// Return per-model usage when the provider supplied it.
+    pub fn usage_by_model(&self) -> impl Iterator<Item = (&str, Option<&TokenUsage>)> {
+        self.model_usage
+            .iter()
+            .flatten()
+            .map(|(name, usage)| (name.as_str(), usage.value().map(|usage| &usage.fields)))
+    }
+
+    /// Return the provider item type used to show current activity.
+    pub fn item_type(&self) -> Option<&str> {
+        self.item.as_ref()?.item_type.as_deref()
+    }
+
+    /// Return the first assistant content item's tool name, when available.
+    pub fn assistant_tool(&self) -> Option<&str> {
+        let Message::Assistant { content } = self.message.as_ref()? else {
+            return None;
+        };
+        content.first()?.value()?.fields.name.as_deref()
     }
 }
 
-/// Detect login and quota failures in provider errors or the tail of stderr.
+impl SupervisorEvent {
+    /// Serialize one status line to the supervisor's output stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the event cannot be serialized or written.
+    pub fn write(&self, mut writer: impl Write) -> io::Result<()> {
+        serde_json::to_writer(&mut writer, self)?;
+        writeln!(writer)
+    }
+}
+
+impl TokenUsage {
+    /// Return input, output and cached-read counts in provider preference order.
+    pub fn counts(&self) -> (u64, u64, u64) {
+        (
+            self.input_tokens.or(self.input_tokens_camel).unwrap_or(0),
+            self.output_tokens.or(self.output_tokens_camel).unwrap_or(0),
+            self.cached_input_tokens
+                .or(self.cache_read_input_tokens)
+                .or(self.cache_read_input_tokens_camel)
+                .unwrap_or(0),
+        )
+    }
+}
+
+impl RateLimit {
+    /// Return the integral reset timestamp shown by the dashboard.
+    pub fn reset_timestamp(&self) -> Option<u64> {
+        match self.reset {
+            ResetTime::Integer(seconds) => Some(seconds),
+            _ => None,
+        }
+    }
+}
+
+impl<T> Decoded<T> {
+    fn value(&self) -> Option<&T> {
+        match self {
+            Self::Valid(value) => Some(value),
+            Self::Invalid(_) => None,
+        }
+    }
+}
+
+impl ResetTime {
+    fn seconds(self) -> Option<u64> {
+        match self {
+            Self::Integer(seconds) => Some(seconds),
+            Self::Fractional(seconds) => Some(Duration::try_from_secs_f64(seconds).ok()?.as_secs()),
+            _ => None,
+        }
+    }
+}
+
+/// Detect login and quota errors from the tail of provider stderr.
 ///
 /// # Panics
 ///
 /// Panics if the built-in reset timestamp expression is invalid.
-pub fn classify(message: &str, reset: Option<&Value>, now: u64) -> Outcome {
+pub fn classify_stderr(message: &str, now: u64) -> Outcome {
+    classify_provider_error(message, ResetTime::Missing, now)
+}
+
+/// Classify a structured or text error, using the reported reset if supplied.
+///
+/// # Panics
+///
+/// Panics if the built-in reset timestamp expression is invalid.
+fn classify_provider_error(message: &str, reset: ResetTime, now: u64) -> Outcome {
     // Some providers embed the reset timestamp in the error message.
     static RESET: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:limit reached\||resets_at[=: ]+)([0-9]{10})\b")
@@ -101,21 +407,18 @@ pub fn classify(message: &str, reset: Option<&Value>, now: u64) -> Outcome {
         "out of extra usage",
     ]) {
         let time = match reset {
-            None | Some(Value::Null) => RESET.captures(message).and_then(|m| m[1].parse().ok()),
-            Some(value) => seconds(value),
+            ResetTime::Missing | ResetTime::Null => RESET
+                .captures(message)
+                .and_then(|captures| captures[1].parse().ok()),
+            value => value.seconds(),
         };
-        return Outcome::Limited(deadline(time, now));
+        return Outcome::Limited(retry_deadline(time, now));
     }
     Outcome::Failed
 }
 
-/// Convert provider timestamps to whole Unix seconds.
-fn seconds(value: &Value) -> Option<u64> {
-    Some(Duration::try_from_secs_f64(value.as_f64()?).ok()?.as_secs())
-}
-
 /// Use a future reset in Unix seconds, or fall back to a fixed wait.
-fn deadline(reset: Option<u64>, now: u64) -> u64 {
+fn retry_deadline(reset: Option<u64>, now: u64) -> u64 {
     // Add slack for clock skew and bound the wait when the reset is unknown.
     const MARGIN: u64 = 120;
     const FALLBACK: u64 = 1800;
@@ -125,21 +428,136 @@ fn deadline(reset: Option<u64>, now: u64) -> u64 {
     }
 }
 
+/// Treat malformed optional fields like absent fields.
+///
+/// # Errors
+///
+/// Returns an error when the input cannot be deserialized.
+fn deserialize_optional_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    match Decoded::deserialize(deserializer)? {
+        Decoded::Valid(value) => Ok(Some(value)),
+        Decoded::Invalid(_) => Ok(None),
+    }
+}
+
+/// Decode an optional provider object, discarding values of other shapes.
+///
+/// # Errors
+///
+/// Returns an error when the input cannot be deserialized.
+fn deserialize_optional_object<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(deserialize_optional_field::<_, Object<T>>(deserializer)?.map(|object| object.fields))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn decision_requests_login_when_claude_session_expires() {
-        let event = json!({"type":"result", "is_error":true, "result":"Login expired"});
-        assert_eq!(decision(&event, 1000), Some(Outcome::Login));
+    fn parse_requires_a_complete_object() {
+        for line in [
+            r#"["running",60,"turn.completed"]"#,
+            r#"{"type":"result""#,
+            "plain text",
+        ] {
+            assert!(LogEvent::parse(line.as_bytes()).is_none(), "{line}");
+        }
+        assert!(LogEvent::parse(b"  {\"type\":\"result\"}\n").is_some());
     }
 
     #[test]
-    fn classify_requests_login_when_claude_reaches_sign_in_time_limit() {
+    fn turn_outcome_requests_login_when_claude_session_expires() {
+        let event: LogEvent =
+            serde_json::from_str(r#"{"type":"result","is_error":true,"result":"Login expired"}"#)
+                .unwrap();
+        assert_eq!(event.turn_outcome(1000), Some(Outcome::Login));
+    }
+
+    #[test]
+    fn turn_outcome_uses_provider_errors_with_optional_malformed_fields() {
+        for line in [
+            r#"{"type":"error","message":"invalid_api_key","usage":"unknown"}"#,
+            r#"{"type":"turn.failed","error":"invalid_api_key","model":[]}"#,
+            r#"{"type":"turn.failed","error":{"code":"invalid_api_key","message":19}}"#,
+        ] {
+            let event = LogEvent::parse(line.as_bytes()).unwrap();
+            assert_eq!(event.turn_outcome(1000), Some(Outcome::Login), "{line}");
+        }
+    }
+
+    #[test]
+    fn turn_outcome_distinguishes_nested_reset_values() {
+        const NOW: u64 = 1000;
+        for (line, expected) in [
+            (
+                r#"{"type":"error","error":{"message":"rate limit"},"resets_at":1200}"#,
+                1320,
+            ),
+            (
+                r#"{"type":"error","error":{"message":"rate limit","resets_at":1250},"resets_at":1200}"#,
+                1370,
+            ),
+            (
+                r#"{"type":"error","error":{"message":"limit reached|1900000000","resets_at":null},"resets_at":1200}"#,
+                1_900_000_120,
+            ),
+            (
+                r#"{"type":"error","error":{"message":"limit reached|1900000000","resets_at":false},"resets_at":1200}"#,
+                2800,
+            ),
+        ] {
+            let event = LogEvent::parse(line.as_bytes()).unwrap();
+            assert_eq!(
+                event.turn_outcome(NOW),
+                Some(Outcome::Limited(expected)),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_outcome_ignores_positional_provider_fields() {
+        let event = LogEvent::parse(
+            br#"{"type":"rate_limit_event","rate_limit_info":["rejected","weekly",1200]}"#,
+        )
+        .unwrap();
+        assert_eq!(event.turn_outcome(1000), None);
+
+        let event =
+            LogEvent::parse(br#"{"type":"turn.failed","error":["invalid_api_key",null,null]}"#)
+                .unwrap();
+        assert_eq!(event.turn_outcome(1000), Some(Outcome::Failed));
+    }
+
+    #[test]
+    fn is_provider_event_requires_an_event_name_and_no_supervisor_phase() {
+        for (line, expected) in [
+            (r#"{"type":"new.provider.event"}"#, true),
+            (r#"{"type":"new.provider.event","agentbox":null}"#, true),
+            (
+                r#"{"type":"new.provider.event","agentbox":"running"}"#,
+                false,
+            ),
+            (r#"{"type":"new.provider.event","agentbox":42}"#, false),
+            (r#"{"type":42}"#, false),
+        ] {
+            let event = LogEvent::parse(line.as_bytes()).unwrap();
+            assert_eq!(event.is_provider_event(), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn classify_stderr_requests_login_when_claude_reaches_sign_in_time_limit() {
         assert_eq!(
-            classify("Login reached its time limit", None, 1000),
+            classify_stderr("Login reached its time limit", 1000),
             Outcome::Login
         );
     }

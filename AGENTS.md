@@ -23,12 +23,18 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Group values that travel together in a struct. Use methods for
   behavior that depends on the type's data or rules. Keep stateless
   utilities and short orchestration steps as free functions.
+- Name functions for their action and variables for the values they carry.
+  Use distinct names when a function and a value appear in the same scope.
+- Keep short, single-use steps in their caller when that makes the flow
+  easier to follow. Extract helpers for shared logic or distinct operations.
 - Use named error enums for runtime failures. Avoid `Box` and
   ownership workarounds that add complexity without a demonstrated need.
   Keep each command’s arguments and handler in `src/commands/<command>.rs`.
 - Deny warnings and Clippy pedantic lints. Scope any justified lint
   exception to the item that requires it and explain why.
 - Keep consecutive imports together without blank lines.
+- Decode JSON into typed Serde structures. Build Rust values before
+  serializing JSON at the output boundary.
 - After imports and module declarations, group module-level constants and
   statics at the top, then declare structs, enums and other types. Group
   each type's impl blocks together and keep the types in that same order.

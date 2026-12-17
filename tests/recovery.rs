@@ -1,12 +1,54 @@
 //! Exercise the container entry point without Docker or provider credentials.
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+
+#[derive(Serialize)]
+struct SavedSession {
+    session: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct StatusEvent {
+    agentbox: String,
+    turn: u16,
+    agent: Option<String>,
+}
+
+#[test]
+fn check_claude_auth_accepts_subscription() {
+    let output = run_claude_auth(r#"{"authMethod":"claude.ai","loggedIn":true}"#);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"");
+}
+
+#[test]
+fn check_claude_auth_reports_invalid_status() {
+    for status_json in [
+        r#"{"authMethod":"api_key"}"#,
+        r#"{"authMethod":null}"#,
+        r#"{"note":"claude.ai"}"#,
+        r#"["claude.ai"]"#,
+        r#"{"authMethod":"claude.ai""#,
+        "",
+    ] {
+        let output = run_claude_auth(status_json);
+        assert_eq!(output.status.code(), Some(77), "{status_json}: {output:?}");
+        assert_eq!(
+            output.stdout, b"{\"agentbox\":\"login_required\"}\n",
+            "{status_json}"
+        );
+    }
+}
 
 #[test]
 fn supervise_invalid_arguments() {
@@ -78,7 +120,11 @@ done
         )
         .unwrap();
         fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let state = json!({"session": "b0043530-ee60-4cd2-9d06-871d2be1b637"}).to_string();
+        let state = serde_json::to_vec(&SavedSession {
+            session: "b0043530-ee60-4cd2-9d06-871d2be1b637",
+            reset: None,
+        })
+        .unwrap();
         fs::write(dir.join(format!(".{agent}-state.json")), state).unwrap();
         for (mode, model, effort) in [
             ("fresh", "fixture-model", "high"),
@@ -136,7 +182,11 @@ echo '{broken'
     fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(dir.join("prompt"), "literal $HOME\n").unwrap();
     let session = "b0043530-ee60-4cd2-9d06-871d2be1b637";
-    let saved = json!({"session": session, "reset": 1}).to_string();
+    let saved = serde_json::to_string(&SavedSession {
+        session,
+        reset: Some(1),
+    })
+    .unwrap();
     for (state, args) in [
         (saved.as_str(), format!("--resume {session}")),
         ("[]", String::new()),
@@ -163,8 +213,12 @@ echo '{broken'
         let lines: Vec<_> = stdout.lines().collect();
         assert_eq!(lines.len(), 3);
         assert_eq!(
-            serde_json::from_str::<Value>(lines[0]).unwrap(),
-            json!({"agentbox":"running","turn":1,"agent":"claude"})
+            serde_json::from_str::<StatusEvent>(lines[0]).unwrap(),
+            StatusEvent {
+                agentbox: "running".into(),
+                turn: 1,
+                agent: Some("claude".into()),
+            }
         );
         assert_eq!(lines[1], "{broken");
         assert_eq!(lines[2], r#"{"agentbox":"done"}"#);
@@ -199,8 +253,15 @@ fn supervise_reports_turn_timeout() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let event: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
-    assert_eq!(event, json!({"agentbox": "turn_timeout", "turn": 1}));
+    let event: StatusEvent = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        event,
+        StatusEvent {
+            agentbox: "turn_timeout".into(),
+            turn: 1,
+            agent: None,
+        }
+    );
     assert!(started.elapsed() < Duration::from_secs(8));
 }
 
@@ -233,4 +294,20 @@ fn supervise_incomplete_run() {
         .unwrap();
     assert_eq!(output.status.code(), Some(75), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+fn run_claude_auth(status_json: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agentbox"))
+        .arg("__check-claude-auth")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(status_json.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
 }

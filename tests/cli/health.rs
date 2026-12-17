@@ -1,16 +1,38 @@
 //! Sandbox health reports backed by a fake Docker executable.
 
-use super::{failure, run, setup};
-use serde_json::Value;
+use super::{assert_command_failure, run_agentbox, setup};
+use serde::Deserialize;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use tempfile::TempDir;
 
+#[derive(Debug, Deserialize)]
+struct HealthReport {
+    phase: String,
+    blockers: Option<String>,
+    resources: Option<Resources>,
+    findings: Vec<Finding>,
+    retry_at_unix_seconds: Option<u64>,
+    progress_modified_unix_seconds: Option<u64>,
+    last_agent_output_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Resources {
+    memory_percent: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Finding {
+    kind: String,
+    detail: String,
+}
+
 #[test]
 fn health_missing_container_is_an_error() {
     let home = setup();
-    let output = run(&home, &["health", "run"]);
-    assert!(failure(&output).contains("cannot inspect run"));
+    let output = run_agentbox(&home, &["health", "run"]);
+    assert!(assert_command_failure(&output).contains("cannot inspect run"));
 }
 
 #[test]
@@ -19,19 +41,20 @@ fn health_reports_docker_state_error() {
         r#"{"Status":"exited","ExitCode":1,"Error":"cannot mount workspace"}"#,
         "logs) exit 0 ;;",
     );
-    let data = report(&home);
-    assert!(has(&data, "docker-error"));
-    let text = run(&home, &["health", "run"]);
+    let report = read_health_report(&home);
+    assert!(has_finding(&report, "docker-error"));
+    let text = run_agentbox(&home, &["health", "run"]);
     assert!(String::from_utf8_lossy(&text.stdout).contains("Docker error cannot mount workspace"));
 }
 
 #[test]
 fn health_maps_exited_task_phase() {
-    for (exit_code, phase) in [(1, "failed"), (75, "incomplete")] {
-        let state = format!(r#"{{"Status":"exited","ExitCode":{exit_code}}}"#);
-        let home = fixture(&state, "logs) exit 0 ;;");
-        let data = report(&home);
-        assert_eq!(data["phase"], phase, "{exit_code}");
+    for (state, phase) in [
+        (r#"{"Status":"exited","ExitCode":1}"#, "failed"),
+        (r#"{"Status":"exited","ExitCode":75}"#, "incomplete"),
+    ] {
+        let home = fixture(state, "logs) exit 0 ;;");
+        assert_eq!(read_health_report(&home).phase, phase, "{state}");
     }
 }
 
@@ -45,12 +68,12 @@ fn health_reports_active_blocker() {
         "Nested sandbox: namespace permission denied.\n",
     )
     .unwrap();
-    let data = report(&home);
+    let report = read_health_report(&home);
     assert_eq!(
-        data["blockers"],
-        "Nested sandbox: namespace permission denied."
+        report.blockers.as_deref(),
+        Some("Nested sandbox: namespace permission denied.")
     );
-    assert!(has(&data, "task-blocker"));
+    assert!(has_finding(&report, "task-blocker"));
 }
 
 #[test]
@@ -59,9 +82,9 @@ fn health_rejects_symlinked_blocker() {
     let out = home.path().join("run/out");
     fs::create_dir(&out).unwrap();
     symlink("../PROMPT.md", out.join("BLOCKERS.md")).unwrap();
-    let data = report(&home);
-    assert!(data["blockers"].is_null());
-    assert!(has(&data, "evidence-unavailable"));
+    let report = read_health_report(&home);
+    assert!(report.blockers.is_none());
+    assert!(has_finding(&report, "evidence-unavailable"));
 }
 
 #[test]
@@ -74,9 +97,9 @@ fn health_rejects_symlinked_output_directory() {
     )
     .unwrap();
     symlink("project", dir.join("out")).unwrap();
-    let data = report(&home);
-    assert!(data["blockers"].is_null());
-    assert!(has(&data, "evidence-unavailable"));
+    let report = read_health_report(&home);
+    assert!(report.blockers.is_none());
+    assert!(has_finding(&report, "evidence-unavailable"));
 }
 
 #[test]
@@ -86,8 +109,8 @@ fn health_samples_resources_only_while_running() {
         r#"logs) exit 0 ;;
         stats) echo '{"CPUPerc":"1%","MemPerc":"20%","MemUsage":"2GiB / 10GiB","PIDs":"3"}' ;;"#,
     );
-    let data = report(&home);
-    assert!(data["resources"].is_null(), "{data}");
+    let report = read_health_report(&home);
+    assert!(report.resources.is_none(), "{report:?}");
 }
 
 #[test]
@@ -97,9 +120,9 @@ fn health_memory_pressure() {
         r#"logs) exit 0 ;;
         stats) echo '{"CPUPerc":"1.0%","MemPerc":"95%","MemUsage":"950MiB / 1GiB","PIDs":"3"}' ;;"#,
     );
-    let data = report(&home);
-    assert_eq!(data["resources"]["memory_percent"], "95%");
-    assert!(has(&data, "memory-pressure"));
+    let report = read_health_report(&home);
+    assert_eq!(report.resources.as_ref().unwrap().memory_percent, "95%");
+    assert!(has_finding(&report, "memory-pressure"));
 }
 
 #[test]
@@ -108,14 +131,13 @@ fn health_bounds_oversized_resource_output() {
         r#"{"Status":"running"}"#,
         "logs) exit 0 ;;\n        stats) printf '%*s' 1048577 '' ;;",
     );
-    let data = report(&home);
-    assert!(data["resources"].is_null());
+    let report = read_health_report(&home);
+    assert!(report.resources.is_none());
     assert!(
-        data["findings"].as_array().unwrap().iter().any(|finding| {
-            finding["detail"]
-                == "Resource sample unavailable (Docker probe output exceeded the limit)"
+        report.findings.iter().any(|finding| {
+            finding.detail == "Resource sample unavailable (Docker probe output exceeded the limit)"
         }),
-        "{data}"
+        "{report:?}"
     );
 }
 
@@ -128,11 +150,11 @@ fn health_waits_through_active_quota() {
         fi ;;
         stats) echo '{"CPUPerc":"0%","MemPerc":"20%","MemUsage":"2GiB / 10GiB","PIDs":"3"}' ;;"#,
     );
-    let data = report(&home);
-    assert_eq!(data["retry_at_unix_seconds"], 4_000_000_000u64);
-    assert!(has(&data, "quota"));
-    assert!(!has(&data, "possible-stall"));
-    let text = run(&home, &["health", "run"]);
+    let report = read_health_report(&home);
+    assert_eq!(report.retry_at_unix_seconds, Some(4_000_000_000));
+    assert!(has_finding(&report, "quota"));
+    assert!(!has_finding(&report, "possible-stall"));
+    let text = run_agentbox(&home, &["health", "run"]);
     assert!(String::from_utf8_lossy(&text.stdout).contains("Retry in "));
 }
 
@@ -148,9 +170,9 @@ fn health_recent_progress_suppresses_stall_warning() {
     let out = home.path().join("run/out");
     fs::create_dir(&out).unwrap();
     fs::write(out.join("PROGRESS.md"), "Build is still running.").unwrap();
-    let data = report(&home);
-    assert!(data["progress_modified_unix_seconds"].is_u64());
-    assert!(!has(&data, "possible-stall"));
+    let report = read_health_report(&home);
+    assert!(report.progress_modified_unix_seconds.is_some());
+    assert!(!has_finding(&report, "possible-stall"));
 }
 
 #[test]
@@ -163,9 +185,12 @@ fn health_warns_about_log_and_progress_silence() {
         fi ;;
         stats) echo '{"CPUPerc":"0%","MemPerc":"20%","MemUsage":"2GiB / 10GiB","PIDs":"3"}' ;;"#,
     );
-    let data = report(&home);
-    assert_eq!(data["last_agent_output_at"], "2026-01-01T00:00:00Z");
-    assert!(has(&data, "possible-stall"));
+    let report = read_health_report(&home);
+    assert_eq!(
+        report.last_agent_output_at.as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    assert!(has_finding(&report, "possible-stall"));
 }
 
 #[test]
@@ -179,7 +204,7 @@ fn health_recent_stderr_suppresses_stall_warning() {
         fi ;;
         stats) echo '{"CPUPerc":"0%","MemPerc":"20%","MemUsage":"2GiB / 10GiB","PIDs":"3"}' ;;"#,
     );
-    assert!(!has(&report(&home), "possible-stall"));
+    assert!(!has_finding(&read_health_report(&home), "possible-stall"));
 }
 
 #[test]
@@ -193,9 +218,9 @@ fn health_failed_recent_log_probe_is_not_stall_evidence() {
         fi ;;
         stats) echo '{"CPUPerc":"0%","MemPerc":"20%","MemUsage":"2GiB / 10GiB","PIDs":"3"}' ;;"#,
     );
-    let data = report(&home);
-    assert!(has(&data, "evidence-unavailable"));
-    assert!(!has(&data, "possible-stall"));
+    let report = read_health_report(&home);
+    assert!(has_finding(&report, "evidence-unavailable"));
+    assert!(!has_finding(&report, "possible-stall"));
 }
 
 #[test]
@@ -207,9 +232,9 @@ fn health_uses_stderr_only_history_as_activity_evidence() {
         fi ;;
         stats) echo '{"CPUPerc":"0%","MemPerc":"20%","MemUsage":"2GiB / 10GiB","PIDs":"3"}' ;;"#,
     );
-    let data = report(&home);
-    assert!(has(&data, "possible-stall"));
-    assert!(!has(&data, "activity-unavailable"));
+    let report = read_health_report(&home);
+    assert!(has_finding(&report, "possible-stall"));
+    assert!(!has_finding(&report, "activity-unavailable"));
 }
 
 #[test]
@@ -218,9 +243,9 @@ fn health_confirmed_oom() {
         r#"{"Status":"exited","ExitCode":137,"OOMKilled":true}"#,
         "logs) exit 0 ;;",
     );
-    let data = report(&home);
-    assert_eq!(data["phase"], "out-of-memory");
-    assert!(has(&data, "out-of-memory"));
+    let report = read_health_report(&home);
+    assert_eq!(report.phase, "out-of-memory");
+    assert!(has_finding(&report, "out-of-memory"));
 }
 
 #[test]
@@ -231,29 +256,29 @@ fn health_running_with_oom_event() {
         stats) echo '{"CPUPerc":"1.0%","MemPerc":"20%","MemUsage":"2GiB / 10GiB","PIDs":"3"}' ;;
         events) [ "$6" = '--filter' ] && [ "$7" = 'container=run-id' ] && [ "$9" = 'event=oom' ] && [ "$5" -gt 1000000000 ] && echo 'oom' ;;"#,
     );
-    let data = report(&home);
-    assert_eq!(data["phase"], "running");
-    assert!(has(&data, "out-of-memory"), "{data}");
+    let report = read_health_report(&home);
+    assert_eq!(report.phase, "running");
+    assert!(has_finding(&report, "out-of-memory"), "{report:?}");
 }
 
 #[test]
 fn health_sigkill_without_oom_evidence() {
     let home = fixture(r#"{"Status":"exited","ExitCode":137}"#, "logs) exit 0 ;;");
-    let data = report(&home);
-    assert_eq!(data["phase"], "interrupted");
-    assert!(!has(&data, "out-of-memory"));
+    let report = read_health_report(&home);
+    assert_eq!(report.phase, "interrupted");
+    assert!(!has_finding(&report, "out-of-memory"));
 }
 
 #[test]
 fn health_reports_login_from_exit_code_without_logs() {
     let home = fixture(r#"{"Status":"exited","ExitCode":77}"#, "logs) exit 0 ;;");
-    assert!(has(&report(&home), "login-required"));
+    assert!(has_finding(&read_health_report(&home), "login-required"));
 }
 
 #[test]
 fn health_reports_quota_from_exit_code_without_logs() {
     let home = fixture(r#"{"Status":"exited","ExitCode":76}"#, "logs) exit 0 ;;");
-    assert!(has(&report(&home), "quota"));
+    assert!(has_finding(&read_health_report(&home), "quota"));
 }
 
 #[test]
@@ -264,7 +289,7 @@ fn health_keeps_timeout_reason() {
             echo '2026-01-01T00:00:00Z {"agentbox":"turn_timeout"}'
             echo '2026-01-01T00:01:00Z {"agentbox":"retry","until":1767225800}' ;;"#,
     );
-    assert!(has(&report(&home), "turn-timeout"));
+    assert!(has_finding(&read_health_report(&home), "turn-timeout"));
 }
 
 /// Fake a matching container inspection and let each test define its probes.
@@ -286,16 +311,12 @@ esac
 }
 
 /// Require successful health output before checking its findings.
-fn report(home: &TempDir) -> Value {
-    let output = run(home, &["health", "run", "--json"]);
+fn read_health_report(home: &TempDir) -> HealthReport {
+    let output = run_agentbox(home, &["health", "run", "--json"]);
     assert!(output.status.success(), "{output:?}");
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn has(report: &Value, kind: &str) -> bool {
-    report["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|finding| finding["kind"] == kind)
+fn has_finding(report: &HealthReport, kind: &str) -> bool {
+    report.findings.iter().any(|finding| finding.kind == kind)
 }

@@ -1,6 +1,6 @@
 //! Agent login, startup and retained run management.
 
-use super::{VALID, check, failure, record_docker, run, setup};
+use super::{VALID, assert_command_failure, check_manifest, record_docker, run_agentbox, setup};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -22,7 +22,7 @@ fn login_uses_subscription_without_host_bind_mounts() {
         )
         .unwrap();
         let options = |command| {
-            let output = run(&home, &[command, "run"]);
+            let output = run_agentbox(&home, &[command, "run"]);
             assert_eq!(output.status.code(), Some(17), "{output:?}");
             String::from_utf8(output.stdout).unwrap()
         };
@@ -64,7 +64,7 @@ fn start_empty_workspace_uses_bridge_network_without_a_proxy() {
     let home = setup();
     record_docker(home.path());
     fs::write(home.path().join("run/run.toml"), "agent = 'claude'").unwrap();
-    let output = run(&home, &["start", "run"]);
+    let output = run_agentbox(&home, &["start", "run"]);
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     let args = String::from_utf8(output.stdout).unwrap();
     assert!(args.contains("--network=bridge\n"));
@@ -82,11 +82,11 @@ fn start_output_directory() {
     let home = setup();
     let dir = home.path().canonicalize().unwrap().join("run");
     record_docker(home.path());
-    assert!(check(&home, VALID).status.success());
+    assert!(check_manifest(&home, VALID).status.success());
     let out = dir.join("out");
     assert!(!out.exists());
     let args = |args: &[&str]| {
-        let result = run(&home, args);
+        let result = run_agentbox(&home, args);
         assert_eq!(result.status.code(), Some(17), "{result:?}");
         String::from_utf8(result.stdout).unwrap()
     };
@@ -107,7 +107,7 @@ fn start_rejects_a_socket_in_shared_input() {
     let socket = home.path().join("run/project/host.sock");
     let _listener = UnixListener::bind(&socket).unwrap();
     assert_eq!(
-        failure(&run(&home, &["start", "run"])),
+        assert_command_failure(&run_agentbox(&home, &["start", "run"])),
         format!(
             "sandbox input contains a special file: {}\n",
             socket.strip_prefix(home.path()).unwrap().display()
@@ -132,7 +132,7 @@ fn start_agent_invocation() {
         ),
     ] {
         fs::write(dir.join("run/run.toml"), VALID.replace("claude", agent)).unwrap();
-        let output = run(&home, &["start", "run"]);
+        let output = run_agentbox(&home, &["start", "run"]);
         assert_eq!(output.status.code(), Some(17), "{output:?}");
         let args = String::from_utf8(output.stdout).unwrap();
         let (options, script) = args.split_once("\n-ec\n").unwrap();
@@ -148,6 +148,10 @@ fn start_agent_invocation() {
             "\nagentbox\n8\n3600\nresume\n/PROMPT.md\n{command}"
         )));
         assert!(script.contains("exec /agentbox __supervise \"$@\""));
+        assert_eq!(
+            script.contains("claude auth status --json) | /agentbox __check-claude-auth"),
+            agent == "claude",
+        );
         assert!(!args.contains("Run the tests."));
     }
 }
@@ -161,7 +165,7 @@ fn start_forwards_model_and_effort_to_supervisor() {
         format!("model = 'fixture-model'\neffort = 'high'\n{VALID}"),
     )
     .unwrap();
-    let output = run(&home, &["start", "run"]);
+    let output = run_agentbox(&home, &["start", "run"]);
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     let args = String::from_utf8(output.stdout).unwrap();
     assert!(
@@ -179,7 +183,7 @@ fn start_recovery() {
     for (setting, mode) in [("", "fresh"), ("resume_session = true", "resume")] {
         let manifest = format!("{VALID}\n[recovery]\nattempts = 1\ntimeout_seconds = 5\n{setting}");
         fs::write(home.path().join("run/run.toml"), manifest).unwrap();
-        let output = run(&home, &["start", "run"]);
+        let output = run_agentbox(&home, &["start", "run"]);
         let args = String::from_utf8(output.stdout).unwrap();
         assert!(args.contains(",dst=/agentbox,readonly,bind-recursive=disabled"));
         assert!(args.contains("exec /agentbox __supervise \"$@\""));
@@ -192,16 +196,16 @@ fn manage_unknown_container() {
     // Never stop an unrelated container, including one with the expected name.
     let home = setup();
     let docker = home.path().join("docker");
-    let stop = || run(&home, &["stop", "run"]);
-    assert!(failure(&stop()).contains("cannot inspect run"));
+    let stop = || run_agentbox(&home, &["stop", "run"]);
+    assert!(assert_command_failure(&stop()).contains("cannot inspect run"));
     record_docker(home.path());
-    assert!(failure(&stop()).contains("docker inspect failed"));
+    assert!(assert_command_failure(&stop()).contains("docker inspect failed"));
     for response in [
         "invalid",
         r#"{"id":"run-id","owner":"other","agent":"claude","title":"","state":{"Status":"running"}}"#,
     ] {
         fs::write(&docker, format!("#!/bin/sh\necho '{response}'\n")).unwrap();
-        assert!(failure(&stop()).contains("unexpected Docker run metadata"));
+        assert!(assert_command_failure(&stop()).contains("unexpected Docker run metadata"));
     }
 }
 
@@ -217,8 +221,11 @@ printf '{"id":"run-id","owner":"%s","agent":"claude","title":"","state":{"Status
     )
     .unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
-    let output = run(&home, &["stop", "run"]);
-    assert_eq!(failure(&output), "unexpected Docker run metadata\n");
+    let output = run_agentbox(&home, &["stop", "run"]);
+    assert_eq!(
+        assert_command_failure(&output),
+        "unexpected Docker run metadata\n"
+    );
 }
 
 #[test]
@@ -252,10 +259,10 @@ fi
         ("exited 77", "login-required"),
     ] {
         fs::write(dir.join("status"), format!("{state}\n")).unwrap();
-        let resume = run(&home, &["resume", "run"]);
+        let resume = run_agentbox(&home, &["resume", "run"]);
         if matches!(status, "running" | "done") {
             assert_eq!(
-                failure(&resume),
+                assert_command_failure(&resume),
                 format!("cannot resume a run in state {status}\n")
             );
         } else {
@@ -263,11 +270,11 @@ fi
         }
     }
     for option in ["-f", "--follow"] {
-        let output = run(&home, &["logs", option, "run"]);
+        let output = run_agentbox(&home, &["logs", option, "run"]);
         assert_eq!(output.stdout, b"logs --follow run-id\n");
     }
     for action in ["stop", "logs"] {
-        let output = run(&home, &[action, "run"]);
+        let output = run_agentbox(&home, &[action, "run"]);
         assert_eq!(output.stdout, format!("{action} run-id\n").as_bytes());
     }
 }

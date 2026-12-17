@@ -1,6 +1,6 @@
 //! Workspace mounts, resource limits and isolated project copies.
 
-use super::{VALID, check, failure, record_docker, run, setup};
+use super::{VALID, assert_command_failure, check_manifest, record_docker, run_agentbox, setup};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -11,8 +11,8 @@ fn start_invalid_inputs() {
     // Invalid runs and paths must fail before Docker is launched.
     let home = setup();
     let dir = home.path().join("run");
-    let start = || run(&home, &["start", "run"]);
-    assert!(failure(&start()).contains("cannot read run/run.toml"));
+    let start = || run_agentbox(&home, &["start", "run"]);
+    assert!(assert_command_failure(&start()).contains("cannot read run/run.toml"));
     for name in ["a,b", "a\"b", "a\nb", "a\rb"] {
         fs::create_dir(dir.join(name)).unwrap();
         fs::write(
@@ -20,7 +20,7 @@ fn start_invalid_inputs() {
             format!("agent = 'codex'\nworkspace.path = {name:?}"),
         )
         .unwrap();
-        assert!(failure(&start()).contains("Docker mount requires"));
+        assert!(assert_command_failure(&start()).contains("Docker mount requires"));
     }
 }
 
@@ -36,7 +36,7 @@ fn start_persistent_volume_identity() {
             VALID.replace("project", project),
         )
         .unwrap();
-        let output = run(&home, &["start", dir_name]);
+        let output = run_agentbox(&home, &["start", dir_name]);
         assert_eq!(output.status.code(), Some(17), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
         let name = stderr
@@ -104,7 +104,7 @@ fn start_resource_limits() {
             format!("{VALID}\n[limits]\n{limits}"),
         )
         .unwrap();
-        let output = run(&home, &["start", "run"]);
+        let output = run_agentbox(&home, &["start", "run"]);
         assert_eq!(output.status.code(), Some(17), "{output:?}");
         let args = String::from_utf8(output.stdout).unwrap();
         let flags = args
@@ -126,7 +126,7 @@ fn start_persistent_copy_recovery() {
     let dir = home.path();
     record_docker(dir);
     fs::write(dir.join("run/run.toml"), VALID).unwrap();
-    let output = run(&home, &["start", "run"]);
+    let output = run_agentbox(&home, &["start", "run"]);
     let args = String::from_utf8(output.stdout).unwrap();
     let (_, script) = args.split_once("\n-ec\n").unwrap();
     let (prepare, _) = script.split_once("\ncd project\n").unwrap();
@@ -169,7 +169,7 @@ fn start_host_checkout_mounts_work_and_git_metadata() {
     )
     .unwrap();
     fs::write(dir.join("run/run.toml"), format!("{VALID}\nmode = 'host'")).unwrap();
-    let output = run(&home, &["start", "run"]);
+    let output = run_agentbox(&home, &["start", "run"]);
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     let args = String::from_utf8(output.stdout).unwrap();
     let path = checkout.display();
@@ -191,9 +191,10 @@ fn start_host_checkout_rejects_linked_worktree_metadata() {
     let dir = home.path().join("run");
     fs::write(dir.join("project/.git"), "gitdir: ../git-metadata").unwrap();
     fs::write(dir.join("run.toml"), format!("{VALID}\nmode = 'host'")).unwrap();
-    let output = run(&home, &["start", "run"]);
+    let output = run_agentbox(&home, &["start", "run"]);
     assert!(
-        failure(&output).starts_with("workspace.mode = 'host' requires a standalone Git checkout")
+        assert_command_failure(&output)
+            .starts_with("workspace.mode = 'host' requires a standalone Git checkout")
     );
 }
 
@@ -204,9 +205,10 @@ fn start_host_checkout_rejects_symlinked_git_config() {
     fs::create_dir_all(dir.join("project/.git/hooks")).unwrap();
     symlink("../../PROMPT.md", dir.join("project/.git/config")).unwrap();
     fs::write(dir.join("run.toml"), format!("{VALID}\nmode = 'host'")).unwrap();
-    let output = run(&home, &["start", "run"]);
+    let output = run_agentbox(&home, &["start", "run"]);
     assert!(
-        failure(&output).starts_with("workspace.mode = 'host' requires a standalone Git checkout")
+        assert_command_failure(&output)
+            .starts_with("workspace.mode = 'host' requires a standalone Git checkout")
     );
 }
 
@@ -218,9 +220,10 @@ fn start_host_checkout_rejects_symlinked_git_hooks() {
     fs::write(dir.join("project/.git/config"), "").unwrap();
     symlink("../..", dir.join("project/.git/hooks")).unwrap();
     fs::write(dir.join("run.toml"), format!("{VALID}\nmode = 'host'")).unwrap();
-    let output = run(&home, &["start", "run"]);
+    let output = run_agentbox(&home, &["start", "run"]);
     assert!(
-        failure(&output).starts_with("workspace.mode = 'host' requires a standalone Git checkout")
+        assert_command_failure(&output)
+            .starts_with("workspace.mode = 'host' requires a standalone Git checkout")
     );
 }
 
@@ -236,9 +239,9 @@ fn start_host_checkout_rejects_read_only_reference_inside_checkout() {
         format!("{VALID}\nmode = 'host'\nreferences.docs = 'project/docs'"),
     )
     .unwrap();
-    let output = run(&home, &["start", "run"]);
+    let output = run_agentbox(&home, &["start", "run"]);
     assert_eq!(
-        failure(&output),
+        assert_command_failure(&output),
         "reference \"docs\" overlaps the writable host checkout\n"
     );
 }
@@ -255,9 +258,9 @@ fn start_host_checkout_rejects_read_only_reference_containing_checkout() {
         "agent = 'claude'\n[workspace]\npath = 'sources/project'\nmode = 'host'\nreferences.docs = 'sources'",
     )
     .unwrap();
-    let output = run(&home, &["start", "run"]);
+    let output = run_agentbox(&home, &["start", "run"]);
     assert_eq!(
-        failure(&output),
+        assert_command_failure(&output),
         "reference \"docs\" overlaps the writable host checkout\n"
     );
 }
@@ -275,7 +278,7 @@ fn start_read_only_inputs() {
     )
     .unwrap();
     let base = dir.display();
-    let output = run(&home, &["start", "run"]);
+    let output = run_agentbox(&home, &["start", "run"]);
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     let args = String::from_utf8(output.stdout).unwrap();
     assert!(args.contains(&format!(
@@ -298,7 +301,7 @@ fn start_local_image_and_references() {
         "image = 'tools:1'\n{VALID}\n[workspace.references]\napi_v1 = '../my docs'\napi-2 = '~/my docs'"
     );
     fs::write(base.join("run/run.toml"), manifest).unwrap();
-    let output = run(&home, &["start", "run"]);
+    let output = run_agentbox(&home, &["start", "run"]);
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     let args = String::from_utf8(output.stdout).unwrap();
     assert!(args.contains("--entrypoint=/bin/sh\ntools:1\n"));
@@ -316,7 +319,7 @@ fn start_missing_docker() {
     // At warn level the missing Docker error is visible but the volume message
     // is hidden.
     let home = setup();
-    assert!(check(&home, VALID).status.success());
+    assert!(check_manifest(&home, VALID).status.success());
     let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
         .current_dir(home.path())
         .env("PATH", home.path())
@@ -324,5 +327,5 @@ fn start_missing_docker() {
         .args(["start", "run"])
         .output()
         .unwrap();
-    assert!(failure(&output).starts_with("cannot start docker: "));
+    assert!(assert_command_failure(&output).starts_with("cannot start docker: "));
 }

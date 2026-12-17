@@ -1,8 +1,8 @@
 //! Command-line entry point for agentbox runs.
 
 use crate::commands::{
-    CheckArgs, CommandError, DashboardArgs, HealthArgs, LoginArgs, LogsArgs, ResumeArgs, StartArgs,
-    StopArgs, SuperviseArgs,
+    CHECK_AUTH_COMMAND, CheckArgs, CheckAuthArgs, CommandError, DashboardArgs, HealthArgs,
+    LoginArgs, LogsArgs, ResumeArgs, StartArgs, StopArgs, SuperviseArgs,
 };
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -48,6 +48,8 @@ enum Commands {
     Dashboard(DashboardArgs),
     #[command(name = runner::SUPERVISE_COMMAND, hide = true, disable_help_flag = true)]
     Supervise(SuperviseArgs),
+    #[command(name = CHECK_AUTH_COMMAND, hide = true, disable_help_flag = true)]
+    CheckAuth(CheckAuthArgs),
 }
 
 /// Initialize logging and report runtime failures once at the CLI boundary.
@@ -88,6 +90,7 @@ impl Commands {
             Self::Logs(args) => args.execute()?,
             Self::Dashboard(args) => args.execute()?,
             Self::Supervise(args) => return args.execute().map(ExitCode::from),
+            Self::CheckAuth(args) => return args.execute().map(ExitCode::from),
         }
         Ok(ExitCode::SUCCESS)
     }

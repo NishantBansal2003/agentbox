@@ -1,10 +1,9 @@
 //! Collect read-only evidence about a sandbox and its task.
 
-use crate::runner::{self, Outcome};
+use crate::runner::{LogEvent, Outcome};
 use crate::sandbox::{self, ContainerInfo};
 use rustix::fs::{Mode, OFlags, open, openat};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
@@ -27,7 +26,7 @@ pub enum HealthError {
 
 /// One health snapshot used for both human-readable and JSON output.
 #[derive(Serialize)]
-struct Report {
+struct HealthReport {
     container_id: String,
     phase: String,
     state: sandbox::ContainerState,
@@ -63,7 +62,7 @@ struct Finding {
 
 /// Recent event evidence and whether either stream has output this invocation.
 #[derive(Default)]
-struct Recent {
+struct RecentLogs {
     evidence: Evidence,
     last_agent_output_at: Option<String>,
     has_output: bool,
@@ -98,18 +97,18 @@ enum Problem {
 ///
 /// Panics if the provider reset timestamp expression is invalid.
 pub fn health(task_dir: &Path, json: bool, writer: impl Write) -> Result<(), HealthError> {
-    let report = Report::collect(task_dir, ContainerInfo::for_task(task_dir)?);
+    let report = HealthReport::collect(task_dir, ContainerInfo::inspect_task(task_dir)?);
     Ok(report.write(json, writer)?)
 }
 
-impl Report {
+impl HealthReport {
     /// Collect available evidence and record failed probes as findings.
     ///
     /// # Panics
     ///
     /// Panics if the provider reset timestamp expression is invalid.
     fn collect(task_dir: &Path, info: ContainerInfo) -> Self {
-        let log = Recent::load(&info);
+        let log_probe = RecentLogs::from_container_logs(&info);
         let mut report = Self {
             container_id: info.id,
             phase: info.state.phase().to_owned(),
@@ -134,15 +133,15 @@ impl Report {
             });
         }
 
-        let log = log
+        let recent_logs = log_probe
             .map_err(|error| report.unavailable("Container logs", &error))
             .ok();
         report.record_task_files(task_dir);
 
-        let current_time = now();
+        let current_time = unix_time_seconds();
         if report.state.is_running() {
             report.sample_resources();
-            report.check_silence(current_time, log.as_ref());
+            report.check_silence(current_time, recent_logs.as_ref());
         }
         if report.state.oom_killed || report.saw_oom(current_time) {
             report.findings.push(Finding {
@@ -151,7 +150,7 @@ impl Report {
                 next: "Review memory limits and the last tool activity in the logs.",
             });
         }
-        report.record_outcome(log);
+        report.record_outcome(recent_logs);
         report
     }
 
@@ -186,7 +185,7 @@ impl Report {
         if let Some(at) = &self.last_agent_output_at {
             writeln!(writer, "Last agent output {at}")?;
         }
-        let current_time = now();
+        let current_time = unix_time_seconds();
         if let Some(at) = self.progress_modified_unix_seconds {
             writeln!(
                 writer,
@@ -218,7 +217,7 @@ impl Report {
 
     /// Check the task's blocker note and use progress file mtime as activity.
     fn record_task_files(&mut self, task_dir: &Path) {
-        self.blockers = blockers(task_dir)
+        self.blockers = read_blocker_note(task_dir)
             .map_err(|error| self.unavailable("Blocker note", &error))
             .ok()
             .flatten();
@@ -229,7 +228,7 @@ impl Report {
                 next: "Read the active blocker note below.",
             });
         }
-        self.progress_modified_unix_seconds = task_file(task_dir, "PROGRESS.md")
+        self.progress_modified_unix_seconds = open_task_file(task_dir, "PROGRESS.md")
             .and_then(|file| file.map(|file| file.metadata()?.modified()).transpose())
             .map_err(|error| self.unavailable("Progress timestamp", &error))
             .ok()
@@ -242,7 +241,7 @@ impl Report {
     fn sample_resources(&mut self) {
         // Flag pressure before the configured memory limit is reached.
         const PRESSURE_PERCENT: f64 = 90.0;
-        self.resources = output(&[
+        self.resources = read_docker_stdout(&[
             "stats",
             "--no-stream",
             "--format",
@@ -272,18 +271,18 @@ impl Report {
 
     /// Look for an idle period after prior output, excluding waits and recent
     /// progress.
-    fn check_silence(&mut self, current_time: u64, log: Option<&Recent>) {
-        let Some(log) = log else {
+    fn check_silence(&mut self, current_time: u64, recent_logs: Option<&RecentLogs>) {
+        let Some(recent_logs) = recent_logs else {
             return;
         };
-        if log.evidence.waiting(current_time)
+        if recent_logs.evidence.is_waiting(current_time)
             || self
                 .progress_modified_unix_seconds
                 .is_some_and(|at| current_time.saturating_sub(at) < QUIET_SECONDS)
         {
             return;
         }
-        if !log.has_output {
+        if !recent_logs.has_output {
             self.findings.push(Finding {
                 kind: "activity-unavailable",
                 detail: "The sandbox is running without retained agent output or recent progress"
@@ -294,7 +293,8 @@ impl Report {
         }
         // Any recent output counts, including stderr and non-JSON lines.
         let since = current_time.saturating_sub(QUIET_SECONDS).to_string();
-        match sandbox::probe(&["logs", "--since", &since, "--tail", "1", &self.container_id]) {
+        match sandbox::probe_docker(&["logs", "--since", &since, "--tail", "1", &self.container_id])
+        {
             Ok(result) if !result.status.success() => self.unavailable(
                 "Recent activity check",
                 &io::Error::other("Docker logs unavailable"),
@@ -320,7 +320,7 @@ impl Report {
         };
         let until = now.to_string();
         let filter = format!("container={}", self.container_id);
-        match output(&[
+        match read_docker_stdout(&[
             "events",
             "--since",
             start,
@@ -342,15 +342,15 @@ impl Report {
     }
 
     /// Prefer the log outcome and fall back to exit codes for login and quota.
-    fn record_outcome(&mut self, log: Option<Recent>) {
-        let problem =
-            log.as_ref()
-                .and_then(|log| log.evidence.last_problem)
-                .or(match self.phase.as_str() {
-                    "login-required" => Some(Problem::Login),
-                    "limited" => Some(Problem::Quota),
-                    _ => None,
-                });
+    fn record_outcome(&mut self, recent_logs: Option<RecentLogs>) {
+        let problem = recent_logs
+            .as_ref()
+            .and_then(|logs| logs.evidence.last_problem)
+            .or(match self.phase.as_str() {
+                "login-required" => Some(Problem::Login),
+                "limited" => Some(Problem::Quota),
+                _ => None,
+            });
         if let Some(problem) = problem {
             self.findings.push(problem.finding());
         }
@@ -361,9 +361,9 @@ impl Report {
                 next: "Review agentbox logs and resume the task if appropriate.",
             });
         }
-        if let Some(log) = log {
-            self.retry_at_unix_seconds = log.evidence.until;
-            self.last_agent_output_at = log.last_agent_output_at;
+        if let Some(recent_logs) = recent_logs {
+            self.retry_at_unix_seconds = recent_logs.evidence.until;
+            self.last_agent_output_at = recent_logs.last_agent_output_at;
         }
     }
 
@@ -377,7 +377,7 @@ impl Report {
     }
 }
 
-impl Recent {
+impl RecentLogs {
     /// Read a bounded log tail, scoped to the current start time if available.
     ///
     /// # Errors
@@ -387,7 +387,7 @@ impl Recent {
     /// # Panics
     ///
     /// Panics if the provider reset timestamp expression is invalid.
-    fn load(info: &ContainerInfo) -> io::Result<Self> {
+    fn from_container_logs(info: &ContainerInfo) -> io::Result<Self> {
         // Retain enough events for context without reading the full transcript.
         const LOG_LINES: &str = "200";
         let mut args = vec!["logs", "--timestamps", "--tail", LOG_LINES];
@@ -395,7 +395,7 @@ impl Recent {
             args.extend(["--since", start]);
         }
         args.push(&info.id);
-        let result = sandbox::probe(&args)?;
+        let result = sandbox::probe_docker(&args)?;
         if !result.status.success() {
             return Err(io::Error::other("Docker logs unavailable"));
         }
@@ -411,14 +411,14 @@ impl Recent {
                 continue;
             };
             recent.has_output = true;
-            let Ok(event) = serde_json::from_str::<Value>(text) else {
+            let Some(log_event) = LogEvent::parse(text.as_bytes()) else {
                 continue;
             };
             // Only provider events update the provider activity timestamp.
-            if event["agentbox"].is_null() && event["type"].is_string() {
+            if log_event.is_provider_event() {
                 recent.last_agent_output_at = Some(timestamp.into());
             }
-            recent.evidence.observe(&event);
+            recent.evidence.record_log_event(&log_event);
         }
         Ok(recent)
     }
@@ -430,10 +430,10 @@ impl Evidence {
     /// # Panics
     ///
     /// Panics if the provider reset timestamp expression is invalid.
-    pub fn observe(&mut self, event: &Value) {
-        if let Some(phase) = event["agentbox"].as_str() {
+    pub fn record_log_event(&mut self, log_event: &LogEvent) {
+        if let Some(phase) = log_event.supervisor_phase() {
             self.phase = Some(phase.into());
-            self.until = event["until"].as_u64();
+            self.until = log_event.until;
             self.last_problem = match phase {
                 "login_required" => Some(Problem::Login),
                 "limited" | "waiting_for_limit" => Some(Problem::Quota),
@@ -446,7 +446,7 @@ impl Evidence {
             return;
         }
         // Keep login and quota evidence across generic provider failures.
-        self.last_problem = match runner::decision(event, now()) {
+        self.last_problem = match log_event.turn_outcome(unix_time_seconds()) {
             Some(Outcome::Login) => Some(Problem::Login),
             Some(Outcome::Limited(until)) => {
                 self.until = Some(until);
@@ -468,7 +468,7 @@ impl Evidence {
     }
 
     /// Detect a scheduled wait that should suppress the stall check.
-    fn waiting(&self, now: u64) -> bool {
+    fn is_waiting(&self, now: u64) -> bool {
         self.until.is_some_and(|until| until > now)
             && matches!(
                 self.phase.as_deref(),
@@ -520,10 +520,10 @@ impl Problem {
 /// # Errors
 ///
 /// Returns an error if the note exists and cannot be safely read.
-fn blockers(task_dir: &Path) -> io::Result<Option<String>> {
+fn read_blocker_note(task_dir: &Path) -> io::Result<Option<String>> {
     // Bound the preview and use one extra byte to detect truncation.
     const MAX_NOTE_BYTES: usize = 16_384;
-    let Some(file) = task_file(task_dir, "BLOCKERS.md")? else {
+    let Some(file) = open_task_file(task_dir, "BLOCKERS.md")? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
@@ -547,7 +547,7 @@ fn blockers(task_dir: &Path) -> io::Result<Option<String>> {
 /// # Errors
 ///
 /// Returns an error for symlinks, special files or other inaccessible paths.
-fn task_file(task_dir: &Path, name: &str) -> io::Result<Option<File>> {
+fn open_task_file(task_dir: &Path, name: &str) -> io::Result<Option<File>> {
     let output_dir = match open(
         task_dir.join("out"),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -580,8 +580,8 @@ fn task_file(task_dir: &Path, name: &str) -> io::Result<Option<File>> {
 /// # Errors
 ///
 /// Returns an error if Docker fails or reports non-UTF-8 output.
-fn output(args: &[&str]) -> io::Result<String> {
-    let result = sandbox::probe(args)?;
+fn read_docker_stdout(args: &[&str]) -> io::Result<String> {
+    let result = sandbox::probe_docker(args)?;
     if !result.status.success() {
         return Err(io::Error::other("Docker returned an error"));
     }
@@ -589,22 +589,21 @@ fn output(args: &[&str]) -> io::Result<String> {
 }
 
 /// Return the current Unix time in seconds for log and quota comparisons.
-fn now() -> u64 {
+fn unix_time_seconds() -> u64 {
     UNIX_EPOCH.elapsed().unwrap_or_default().as_secs()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn check_silence_checks_progress_at_quiet_cutoff() {
         let current_time = QUIET_SECONDS * 2;
-        let mut report = Report {
+        let mut report = HealthReport {
             container_id: "run-id".into(),
             phase: "running".into(),
-            state: serde_json::from_value(json!({"Status": "running"})).unwrap(),
+            state: serde_json::from_str(r#"{"Status":"running"}"#).unwrap(),
             resources: None,
             last_agent_output_at: None,
             progress_modified_unix_seconds: Some(current_time - QUIET_SECONDS),
@@ -613,22 +612,22 @@ mod tests {
             findings: Vec::new(),
         };
 
-        report.check_silence(current_time, Some(&Recent::default()));
+        report.check_silence(current_time, Some(&RecentLogs::default()));
 
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].kind, "activity-unavailable");
     }
 
     #[test]
-    fn observe_supervisor_problems() {
+    fn record_log_event_supervisor_problems() {
         for (phase, expected) in [
-            ("login_required", "login-required"),
-            ("waiting_for_limit", "quota"),
-            ("limited", "quota"),
-            ("turn_failed", "turn-failed"),
+            (r#"{"agentbox":"login_required"}"#, "login-required"),
+            (r#"{"agentbox":"waiting_for_limit"}"#, "quota"),
+            (r#"{"agentbox":"limited"}"#, "quota"),
+            (r#"{"agentbox":"turn_failed"}"#, "turn-failed"),
         ] {
             let mut evidence = Evidence::default();
-            evidence.observe(&json!({"agentbox":phase}));
+            evidence.record_log_event(&serde_json::from_str(phase).unwrap());
             assert_eq!(
                 evidence.last_problem.unwrap().finding().kind,
                 expected,
@@ -638,9 +637,12 @@ mod tests {
     }
 
     #[test]
-    fn observe_provider_login() {
+    fn record_log_event_provider_login() {
         let mut evidence = Evidence::default();
-        evidence.observe(&json!({"type":"turn.failed","error":{"code":"invalid_api_key"}}));
+        evidence.record_log_event(
+            &serde_json::from_str(r#"{"type":"turn.failed","error":{"code":"invalid_api_key"}}"#)
+                .unwrap(),
+        );
         assert_eq!(
             evidence.last_problem.unwrap().finding().kind,
             "login-required"
@@ -648,25 +650,34 @@ mod tests {
     }
 
     #[test]
-    fn observe_provider_quota() {
+    fn record_log_event_provider_quota() {
         let mut evidence = Evidence::default();
-        evidence.observe(&json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":4_000_000_000u64}}));
+        evidence.record_log_event(&serde_json::from_str(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":4000000000}}"#).unwrap());
         assert_eq!(evidence.last_problem.unwrap().finding().kind, "quota");
-        assert!(evidence.until.unwrap() > now());
+        assert!(evidence.until.unwrap() > unix_time_seconds());
     }
 
     #[test]
-    fn observe_provider_failure() {
+    fn record_log_event_provider_failure() {
         let mut evidence = Evidence::default();
-        evidence.observe(&json!({"type":"turn.failed","error":{"message":"build failed"}}));
+        evidence.record_log_event(
+            &serde_json::from_str(r#"{"type":"turn.failed","error":{"message":"build failed"}}"#)
+                .unwrap(),
+        );
         assert_eq!(evidence.last_problem.unwrap().finding().kind, "turn-failed");
     }
 
     #[test]
-    fn observe_generic_failure_preserves_login_reason() {
+    fn record_log_event_generic_failure_preserves_login_reason() {
         let mut evidence = Evidence::default();
-        evidence.observe(&json!({"type":"turn.failed","error":{"code":"invalid_api_key"}}));
-        evidence.observe(&json!({"type":"turn.failed","error":{"message":"build failed"}}));
+        evidence.record_log_event(
+            &serde_json::from_str(r#"{"type":"turn.failed","error":{"code":"invalid_api_key"}}"#)
+                .unwrap(),
+        );
+        evidence.record_log_event(
+            &serde_json::from_str(r#"{"type":"turn.failed","error":{"message":"build failed"}}"#)
+                .unwrap(),
+        );
         assert_eq!(
             evidence.last_problem.unwrap().finding().kind,
             "login-required"
@@ -674,47 +685,51 @@ mod tests {
     }
 
     #[test]
-    fn observe_success_clears_problem() {
-        for success in [json!({"agentbox":"done"}), json!({"type":"turn.completed"})] {
+    fn record_log_event_success_clears_problem() {
+        for success in [r#"{"agentbox":"done"}"#, r#"{"type":"turn.completed"}"#] {
             let mut evidence = Evidence::default();
-            evidence.observe(&json!({"agentbox":"turn_timeout"}));
-            evidence.observe(&success);
+            evidence
+                .record_log_event(&serde_json::from_str(r#"{"agentbox":"turn_timeout"}"#).unwrap());
+            evidence.record_log_event(&serde_json::from_str(success).unwrap());
             assert!(evidence.last_problem().is_none(), "{success}");
         }
     }
 
     #[test]
-    fn waiting_ends_at_deadline() {
+    fn is_waiting_ends_at_deadline() {
         let mut evidence = Evidence::default();
-        evidence.observe(&json!({"agentbox":"retry","until":60}));
-        assert!(evidence.waiting(59));
-        assert!(!evidence.waiting(60));
+        evidence
+            .record_log_event(&serde_json::from_str(r#"{"agentbox":"retry","until":60}"#).unwrap());
+        assert!(evidence.is_waiting(59));
+        assert!(!evidence.is_waiting(60));
     }
 
     #[test]
-    fn waiting_requires_a_waiting_phase() {
+    fn is_waiting_requires_a_waiting_phase() {
         let mut evidence = Evidence::default();
-        evidence.observe(&json!({"agentbox":"running","until":60}));
-        assert!(!evidence.waiting(59));
+        evidence.record_log_event(
+            &serde_json::from_str(r#"{"agentbox":"running","until":60}"#).unwrap(),
+        );
+        assert!(!evidence.is_waiting(59));
     }
 
     #[test]
-    fn blockers_keeps_note_at_limit() {
+    fn read_blocker_note_keeps_note_at_limit() {
         let root = tempfile::tempdir().unwrap();
         let out = root.path().join("out");
         std::fs::create_dir(&out).unwrap();
         let expected = "x".repeat(16_384);
         std::fs::write(out.join("BLOCKERS.md"), &expected).unwrap();
-        assert_eq!(blockers(root.path()).unwrap().unwrap(), expected);
+        assert_eq!(read_blocker_note(root.path()).unwrap().unwrap(), expected);
     }
 
     #[test]
-    fn blockers_truncates_oversized_note() {
+    fn read_blocker_note_truncates_oversized_note() {
         let root = tempfile::tempdir().unwrap();
         let out = root.path().join("out");
         std::fs::create_dir(&out).unwrap();
         std::fs::write(out.join("BLOCKERS.md"), "x".repeat(16_385)).unwrap();
-        let note = blockers(root.path()).unwrap().unwrap();
+        let note = read_blocker_note(root.path()).unwrap().unwrap();
         assert_eq!(
             note,
             format!("{}\n[Blocker note truncated]", "x".repeat(16_384))
@@ -722,31 +737,31 @@ mod tests {
     }
 
     #[test]
-    fn task_file_sets_close_on_exec() {
+    fn open_task_file_sets_close_on_exec() {
         let task = tempfile::tempdir().unwrap();
         let out = task.path().join("out");
         std::fs::create_dir(&out).unwrap();
         std::fs::write(out.join("BLOCKERS.md"), "blocked").unwrap();
-        let file = task_file(task.path(), "BLOCKERS.md").unwrap().unwrap();
+        let file = open_task_file(task.path(), "BLOCKERS.md").unwrap().unwrap();
         let flags = rustix::io::fcntl_getfd(&file).unwrap();
         assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
     }
 
     #[test]
-    fn task_file_rejects_fifo_without_a_writer() {
+    fn open_task_file_rejects_fifo_without_a_writer() {
         let task = tempfile::tempdir().unwrap();
         let out = task.path().join("out");
         std::fs::create_dir(&out).unwrap();
         rustix::fs::mkfifoat(rustix::fs::CWD, out.join("BLOCKERS.md"), Mode::RUSR).unwrap();
-        let error = task_file(task.path(), "BLOCKERS.md").unwrap_err();
+        let error = open_task_file(task.path(), "BLOCKERS.md").unwrap_err();
         assert_eq!(error.to_string(), "expected a regular file");
     }
 
     #[test]
-    fn task_file_rejects_fifo_in_place_of_output_directory() {
+    fn open_task_file_rejects_fifo_in_place_of_output_directory() {
         let task = tempfile::tempdir().unwrap();
         rustix::fs::mkfifoat(rustix::fs::CWD, task.path().join("out"), Mode::RUSR).unwrap();
-        let error = task_file(task.path(), "BLOCKERS.md").unwrap_err();
+        let error = open_task_file(task.path(), "BLOCKERS.md").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
     }
 }

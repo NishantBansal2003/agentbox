@@ -20,6 +20,6 @@ impl ResumeArgs {
     /// Returns an error if the run is missing, cannot resume or Docker fails
     /// to start.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Ok(ContainerInfo::for_task(&self.task_dir)?.resume()?)
+        Ok(ContainerInfo::inspect_task(&self.task_dir)?.resume()?)
     }
 }

@@ -208,19 +208,19 @@ impl Config {
             return Err(ConfigError::Effort);
         }
 
-        let workspace = config.workspace.resolve(task_dir)?;
+        let workspace = config.workspace.resolve_workspace(task_dir)?;
 
         let prompt = task_dir.join("PROMPT.md");
         if !prompt.is_file() {
             return Err(ConfigError::Prompt(prompt));
         }
-        let task_dir = canonical_path(task_dir)?;
-        let output_dir = workspace.output_directory(&task_dir, &prompt)?;
+        let resolved_task_dir = canonical_path(task_dir)?;
+        let output_dir = workspace.output_directory(&resolved_task_dir, &prompt)?;
         if matches!(workspace.mode, WorkspaceMode::Host) {
             workspace.validate_host_checkout()?;
         }
         Ok(Self {
-            task_dir,
+            task_dir: resolved_task_dir,
             output_dir,
             agent,
             image,
@@ -234,7 +234,7 @@ impl Config {
     }
 
     /// Canonical directory containing the task's settings and output.
-    pub fn task_dir(&self) -> &Path {
+    pub fn canonical_task_dir(&self) -> &Path {
         &self.task_dir
     }
 }
@@ -245,7 +245,7 @@ impl WorkspaceManifest {
     /// # Errors
     ///
     /// Returns an error if a path or reference name is invalid.
-    fn resolve(self, task_dir: &Path) -> Result<Workspace, ConfigError> {
+    fn resolve_workspace(self, task_dir: &Path) -> Result<Workspace, ConfigError> {
         let references = resolve_references(task_dir, self.references)?;
         let directory = self
             .path
@@ -253,7 +253,7 @@ impl WorkspaceManifest {
                 if path.as_os_str().is_empty() {
                     return Err(ConfigError::EmptyPath);
                 }
-                let directory = resolve(task_dir, &path)?;
+                let directory = resolve_manifest_path(task_dir, &path)?;
                 if !directory.is_dir() {
                     return Err(ConfigError::Workspace(directory));
                 }
@@ -357,14 +357,14 @@ fn resolve_references(
         if name.is_empty()
             || !name
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         {
             return Err(ConfigError::Name(name));
         }
         if path.as_os_str().is_empty() {
             return Err(ConfigError::Reference(name, path));
         }
-        let reference_dir = resolve(task_dir, &path)?;
+        let reference_dir = resolve_manifest_path(task_dir, &path)?;
         if !reference_dir.is_dir() {
             return Err(ConfigError::Reference(name, reference_dir));
         }
@@ -381,7 +381,7 @@ fn resolve_references(
 /// # Errors
 ///
 /// Returns an error if the home directory cannot be found for a tilde path.
-fn resolve(task_dir: &Path, path: &Path) -> Result<PathBuf, ConfigError> {
+fn resolve_manifest_path(task_dir: &Path, path: &Path) -> Result<PathBuf, ConfigError> {
     match path.strip_prefix("~") {
         Ok(rest) => Ok(env::home_dir().ok_or(ConfigError::NoHome)?.join(rest)),
         Err(_) => Ok(task_dir.join(path)),
@@ -410,8 +410,8 @@ mod tests {
 
     #[test]
     fn check_requires_run_manifest() {
-        let run = task_dir();
-        let task_dir = run.path();
+        let task_fixture = create_task_fixture();
+        let task_dir = task_fixture.path();
         fs::write(task_dir.join("job.toml"), VALID).unwrap();
         assert!(matches!(
             Config::load(task_dir),
@@ -422,33 +422,37 @@ mod tests {
 
     #[test]
     fn check_truncated_manifest() {
-        let run = task_dir();
-        assert_parse_error(run.path(), "agent = ", "expected literal string");
+        let task_fixture = create_task_fixture();
+        assert_parse_error(task_fixture.path(), "agent = ", "expected literal string");
     }
 
     #[test]
     fn check_missing_manifest_fields() {
-        let run = task_dir();
-        assert_parse_error(run.path(), "workspace.path = '.'", "missing field `agent`");
+        let task_fixture = create_task_fixture();
+        assert_parse_error(
+            task_fixture.path(),
+            "workspace.path = '.'",
+            "missing field `agent`",
+        );
     }
 
     #[test]
     fn check_unknown_manifest_fields() {
-        let run = task_dir();
+        let task_fixture = create_task_fixture();
         for manifest in [
             format!("extra = true\n{VALID}"),
             format!("{VALID}\nextra = true"),
             format!("{VALID}\n[limits]\nextra = 1"),
             format!("{VALID}\n[recovery]\nattempts = 1\ntimeout_seconds = 5\nextra = true"),
         ] {
-            assert_parse_error(run.path(), &manifest, "unknown field `extra`");
+            assert_parse_error(task_fixture.path(), &manifest, "unknown field `extra`");
         }
     }
 
     #[test]
     fn check_invalid_limits() {
-        let run = task_dir();
-        let task_dir = run.path();
+        let task_fixture = create_task_fixture();
+        let task_dir = task_fixture.path();
         for limits in [
             "cpus = 0",
             "cpus = 1.5",
@@ -456,7 +460,7 @@ mod tests {
             "memory_gib = 0",
             "memory_gib = 1\nswap_gib = -1",
         ] {
-            let error = rejected(task_dir, &format!("{VALID}\n[limits]\n{limits}"));
+            let error = manifest_error(task_dir, &format!("{VALID}\n[limits]\n{limits}"));
             assert!(
                 matches!(error, ConfigError::Parse { .. }),
                 "{limits:?}: {error}"
@@ -466,11 +470,11 @@ mod tests {
 
     #[test]
     fn check_invalid_recovery_bounds() {
-        let run = task_dir();
+        let task_fixture = create_task_fixture();
         for (attempts, timeout) in [(0, 5), (1, 0)] {
             let manifest =
                 format!("{VALID}\n[recovery]\nattempts = {attempts}\ntimeout_seconds = {timeout}");
-            let error = rejected(run.path(), &manifest);
+            let error = manifest_error(task_fixture.path(), &manifest);
             assert!(
                 matches!(error, ConfigError::Parse { .. }),
                 "{manifest:?}: {error}"
@@ -480,8 +484,8 @@ mod tests {
 
     #[test]
     fn check_unknown_agent() {
-        let run = task_dir();
-        let error = rejected(run.path(), "agent = 'other'\nworkspace.path = '.'");
+        let task_fixture = create_task_fixture();
+        let error = manifest_error(task_fixture.path(), "agent = 'other'\nworkspace.path = '.'");
         assert_eq!(
             error.to_string(),
             "expected agent to be 'claude' or 'codex', got \"other\""
@@ -490,44 +494,56 @@ mod tests {
 
     #[test]
     fn check_swap_without_memory() {
-        let run = task_dir();
-        let error = rejected(run.path(), &format!("{VALID}\n[limits]\nswap_gib = 0"));
+        let task_fixture = create_task_fixture();
+        let error = manifest_error(
+            task_fixture.path(),
+            &format!("{VALID}\n[limits]\nswap_gib = 0"),
+        );
         assert!(matches!(error, ConfigError::SwapWithoutMemory));
     }
 
     #[test]
     fn check_invalid_images() {
-        let run = task_dir();
-        let task_dir = run.path();
+        let task_fixture = create_task_fixture();
+        let task_dir = task_fixture.path();
         for image in ["", "--privileged", "a b", r"a\u007f"] {
-            let error = rejected(task_dir, &format!("image = \"{image}\"\n{VALID}"));
+            let error = manifest_error(task_dir, &format!("image = \"{image}\"\n{VALID}"));
             assert!(matches!(error, ConfigError::Image), "{image:?}: {error}");
         }
     }
 
     #[test]
     fn check_invalid_model_names() {
-        let run = task_dir();
+        let task_fixture = create_task_fixture();
         for model in ["", "--help", "a b", r"a\u007f"] {
-            let error = rejected(run.path(), &format!("model = \"{model}\"\n{VALID}"));
+            let error = manifest_error(
+                task_fixture.path(),
+                &format!("model = \"{model}\"\n{VALID}"),
+            );
             assert!(matches!(error, ConfigError::Model), "{model:?}: {error}");
         }
     }
 
     #[test]
     fn check_invalid_effort_names() {
-        let run = task_dir();
+        let task_fixture = create_task_fixture();
         for effort in ["", "High", "a b", "--help"] {
-            let error = rejected(run.path(), &format!("effort = '{effort}'\n{VALID}"));
+            let error = manifest_error(
+                task_fixture.path(),
+                &format!("effort = '{effort}'\n{VALID}"),
+            );
             assert!(matches!(error, ConfigError::Effort), "{effort:?}: {error}");
         }
     }
 
     #[test]
     fn check_invalid_reference_names() {
-        let run = task_dir();
+        let task_fixture = create_task_fixture();
         for name in ["", "../project", "a,b", "docs/x"] {
-            let error = rejected(run.path(), &format!("{VALID}\nreferences.'{name}' = '.'"));
+            let error = manifest_error(
+                task_fixture.path(),
+                &format!("{VALID}\nreferences.'{name}' = '.'"),
+            );
             assert!(
                 matches!(&error, ConfigError::Name(found) if found == name),
                 "{name:?}: {error}"
@@ -537,14 +553,14 @@ mod tests {
 
     #[test]
     fn check_invalid_reference_paths() {
-        let run = task_dir();
-        let task_dir = run.path();
+        let task_fixture = create_task_fixture();
+        let task_dir = task_fixture.path();
         for (path, expected) in [
             ("", PathBuf::new()),
             ("missing", task_dir.join("missing")),
             ("PROMPT.md", task_dir.join("PROMPT.md")),
         ] {
-            let error = rejected(task_dir, &format!("{VALID}\nreferences.docs = '{path}'"));
+            let error = manifest_error(task_dir, &format!("{VALID}\nreferences.docs = '{path}'"));
             assert!(
                 matches!(&error, ConfigError::Reference(name, found) if name == "docs" && found == &expected),
                 "{path:?}: {error}"
@@ -554,8 +570,8 @@ mod tests {
 
     #[test]
     fn check_relative_workspace_path() {
-        let run = task_dir();
-        let task_dir = run.path();
+        let task_fixture = create_task_fixture();
+        let task_dir = task_fixture.path();
         assert_eq!(
             check_manifest(task_dir, VALID)
                 .unwrap()
@@ -568,11 +584,11 @@ mod tests {
 
     #[test]
     fn check_absolute_workspace_path() {
-        let run = task_dir();
-        let project = run.path().join("project");
+        let task_fixture = create_task_fixture();
+        let project = task_fixture.path().join("project");
         let absolute = format!("agent = 'claude'\nworkspace.path = '{}'", project.display());
         assert_eq!(
-            check_manifest(run.path(), &absolute)
+            check_manifest(task_fixture.path(), &absolute)
                 .unwrap()
                 .workspace
                 .directory
@@ -583,17 +599,17 @@ mod tests {
 
     #[test]
     fn check_empty_workspace_path() {
-        let run = task_dir();
-        let error = rejected(run.path(), "agent = 'codex'\nworkspace.path = ''");
+        let task_fixture = create_task_fixture();
+        let error = manifest_error(task_fixture.path(), "agent = 'codex'\nworkspace.path = ''");
         assert!(matches!(error, ConfigError::EmptyPath));
     }
 
     #[test]
     fn check_workspace_is_not_a_directory() {
-        let run = task_dir();
-        let task_dir = run.path();
+        let task_fixture = create_task_fixture();
+        let task_dir = task_fixture.path();
         for path in ["absent", "PROMPT.md"] {
-            let error = rejected(task_dir, &VALID.replace("project", path));
+            let error = manifest_error(task_dir, &VALID.replace("project", path));
             assert!(
                 matches!(&error, ConfigError::Workspace(found) if found == &task_dir.join(path)),
                 "{path:?}: {error}"
@@ -603,52 +619,58 @@ mod tests {
 
     #[test]
     fn check_missing_prompt() {
-        let run = task_dir();
-        let prompt = run.path().join("PROMPT.md");
+        let task_fixture = create_task_fixture();
+        let prompt = task_fixture.path().join("PROMPT.md");
         fs::remove_file(&prompt).unwrap();
         assert!(
-            matches!(rejected(run.path(), VALID), ConfigError::Prompt(found) if found == prompt)
+            matches!(manifest_error(task_fixture.path(), VALID), ConfigError::Prompt(found) if found == prompt)
         );
     }
 
     #[test]
     fn check_prompt_is_a_directory() {
-        let run = task_dir();
-        let prompt = run.path().join("PROMPT.md");
+        let task_fixture = create_task_fixture();
+        let prompt = task_fixture.path().join("PROMPT.md");
         fs::remove_file(&prompt).unwrap();
         fs::create_dir(&prompt).unwrap();
         assert!(
-            matches!(rejected(run.path(), VALID), ConfigError::Prompt(found) if found == prompt)
+            matches!(manifest_error(task_fixture.path(), VALID), ConfigError::Prompt(found) if found == prompt)
         );
     }
 
     #[test]
     fn check_output_inside_workspace() {
-        let run = task_dir();
-        let error = rejected(run.path(), &VALID.replace("project", "."));
+        let task_fixture = create_task_fixture();
+        let error = manifest_error(task_fixture.path(), &VALID.replace("project", "."));
         assert!(matches!(error, ConfigError::Output));
     }
 
     #[test]
     fn check_output_is_symlink() {
-        let run = task_dir();
-        symlink("project", run.path().join("out")).unwrap();
-        assert!(matches!(rejected(run.path(), VALID), ConfigError::Output));
+        let task_fixture = create_task_fixture();
+        symlink("project", task_fixture.path().join("out")).unwrap();
+        assert!(matches!(
+            manifest_error(task_fixture.path(), VALID),
+            ConfigError::Output
+        ));
     }
 
     #[test]
     fn check_output_is_file() {
-        let run = task_dir();
-        fs::write(run.path().join("out"), "").unwrap();
-        assert!(matches!(rejected(run.path(), VALID), ConfigError::Output));
+        let task_fixture = create_task_fixture();
+        fs::write(task_fixture.path().join("out"), "").unwrap();
+        assert!(matches!(
+            manifest_error(task_fixture.path(), VALID),
+            ConfigError::Output
+        ));
     }
 
     #[test]
     fn check_reference_inside_output() {
-        let run = task_dir();
-        fs::create_dir_all(run.path().join("out/docs")).unwrap();
-        let error = rejected(
-            run.path(),
+        let task_fixture = create_task_fixture();
+        fs::create_dir_all(task_fixture.path().join("out/docs")).unwrap();
+        let error = manifest_error(
+            task_fixture.path(),
             &format!("{VALID}\nreferences.docs = 'out/docs'"),
         );
         assert!(matches!(error, ConfigError::Output));
@@ -656,25 +678,28 @@ mod tests {
 
     #[test]
     fn check_prompt_symlink_into_output() {
-        let run = task_dir();
-        let prompt = run.path().join("PROMPT.md");
-        fs::create_dir(run.path().join("out")).unwrap();
-        fs::rename(&prompt, run.path().join("out/task.md")).unwrap();
+        let task_fixture = create_task_fixture();
+        let prompt = task_fixture.path().join("PROMPT.md");
+        fs::create_dir(task_fixture.path().join("out")).unwrap();
+        fs::rename(&prompt, task_fixture.path().join("out/task.md")).unwrap();
         symlink("out/task.md", prompt).unwrap();
-        assert!(matches!(rejected(run.path(), VALID), ConfigError::Output));
+        assert!(matches!(
+            manifest_error(task_fixture.path(), VALID),
+            ConfigError::Output
+        ));
     }
 
     #[test]
-    fn resolve_tilde_prefixed_directory_name() {
+    fn resolve_manifest_path_handles_tilde_prefixed_directory_name() {
         let task_dir = Path::new("/run");
         assert_eq!(
-            resolve(task_dir, Path::new("~cache/project")).unwrap(),
+            resolve_manifest_path(task_dir, Path::new("~cache/project")).unwrap(),
             task_dir.join("~cache/project")
         );
     }
 
     fn assert_parse_error(task_dir: &Path, manifest: &str, reason: &str) {
-        let error = rejected(task_dir, manifest);
+        let error = manifest_error(task_dir, manifest);
         assert!(
             matches!(&error, ConfigError::Parse { path, .. } if path == &task_dir.join("run.toml")),
             "{manifest:?}: {error}"
@@ -682,7 +707,7 @@ mod tests {
         assert!(error.to_string().contains(reason), "{manifest:?}: {error}");
     }
 
-    fn rejected(task_dir: &Path, manifest: &str) -> ConfigError {
+    fn manifest_error(task_dir: &Path, manifest: &str) -> ConfigError {
         check_manifest(task_dir, manifest)
             .err()
             .expect("the test manifest must be rejected")
@@ -693,7 +718,7 @@ mod tests {
         Config::load(task_dir)
     }
 
-    fn task_dir() -> TempDir {
+    fn create_task_fixture() -> TempDir {
         let task_dir = tempfile::tempdir().unwrap();
         fs::create_dir(task_dir.path().join("project")).unwrap();
         fs::write(task_dir.path().join("PROMPT.md"), "Run the tests.").unwrap();

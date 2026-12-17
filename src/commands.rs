@@ -5,6 +5,7 @@ use crate::runner::RunnerError;
 use crate::sandbox::SandboxError;
 
 mod check;
+mod check_auth;
 mod dashboard;
 mod health;
 mod login;
@@ -14,6 +15,7 @@ mod start;
 mod stop;
 mod supervise;
 pub use check::CheckArgs;
+pub use check_auth::{CHECK_AUTH_COMMAND, CheckAuthArgs};
 pub use dashboard::DashboardArgs;
 use dashboard::DashboardError;
 pub use health::HealthArgs;

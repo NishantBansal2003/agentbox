@@ -1,6 +1,7 @@
 //! Launch and manage Docker sandboxes for provider login and background tasks.
 
 use crate::agent::Agent;
+use crate::commands::CHECK_AUTH_COMMAND;
 use crate::config::{Config, WorkspaceMode};
 use crate::runner::{SUPERVISE_COMMAND, SessionMode};
 use serde::{Deserialize, Serialize};
@@ -118,7 +119,7 @@ impl Sandbox {
             .map(canonical_path)
             .transpose()?;
         let mut hash = Sha256::new();
-        for path in [config.task_dir()]
+        for path in [config.canonical_task_dir()]
             .into_iter()
             .chain(workspace_dir.as_deref())
         {
@@ -167,7 +168,7 @@ impl Sandbox {
     ///
     /// Panics if a validated host workspace has no project directory.
     pub fn start(&self) -> Result<(), SandboxError> {
-        let task_dir = self.config.task_dir();
+        let task_dir = self.config.canonical_task_dir();
         let name = container_name(task_dir);
         let title = task_dir.file_name().unwrap_or_default().to_string_lossy();
         let mut docker = Command::new("docker");
@@ -352,26 +353,21 @@ impl Sandbox {
     /// Prepare the workspace, check subscription mode and exec the supervisor
     /// with its settings followed by the provider arguments.
     fn append_start_args(&self, docker: &mut Command, prepare: &str) {
-        // Recheck Claude's auth method before every unattended run.
-        const CHECK_CLAUDE: &str = r#"if ! (cd /tmp && claude auth status --json) |
-    grep -Eq '"authMethod"[[:space:]]*:[[:space:]]*"claude[.]ai"'; then
-    printf '%s\n' '{"agentbox":"login_required"}'
-    exit 77
-fi
-"#;
         let policy = &self.config.recovery;
         let mode = if policy.resume_session {
             SessionMode::Resume
         } else {
             SessionMode::Fresh
         };
-        let check = match self.config.agent {
-            Agent::Claude => CHECK_CLAUDE,
-            Agent::Codex => "",
+        let claude_auth_check = match self.config.agent {
+            Agent::Claude => {
+                format!("(cd /tmp && claude auth status --json) | /agentbox {CHECK_AUTH_COMMAND}\n")
+            }
+            Agent::Codex => String::new(),
         };
         docker.args([
             "-ec",
-            &format!("{prepare}if [ -f \"$AGENTBOX_OUT/DONE\" ]; then exit 0; fi\n{SUBSCRIPTION_ENV}{check}exec /agentbox {SUPERVISE_COMMAND} \"$@\""),
+            &format!("{prepare}if [ -f \"$AGENTBOX_OUT/DONE\" ]; then exit 0; fi\n{SUBSCRIPTION_ENV}{claude_auth_check}exec /agentbox {SUPERVISE_COMMAND} \"$@\""),
             "agentbox",
             &policy.attempts.to_string(),
             &policy.timeout_seconds.to_string(),
@@ -391,7 +387,7 @@ impl ContainerInfo {
     ///
     /// Returns an error if Docker cannot find the run or the ownership label
     /// does not match.
-    pub fn for_task(task_dir: &Path) -> Result<Self, SandboxError> {
+    pub fn inspect_task(task_dir: &Path) -> Result<Self, SandboxError> {
         let name = run_name(task_dir)?;
         Self::inspect(&name, &name)
     }
@@ -410,14 +406,14 @@ impl ContainerInfo {
             r#""agent":{{json (index .Config.Labels "agentbox.agent")}},"#,
             r#""title":{{json (index .Config.Labels "agentbox.title")}},"state":{{json .State}}}"#,
         );
-        let output = probe(&["container", "inspect", "--format", TEMPLATE, target])?;
-        if !output.status.success() {
+        let inspection = probe_docker(&["container", "inspect", "--format", TEMPLATE, target])?;
+        if !inspection.status.success() {
             return Err(SandboxError::Docker(
-                String::from_utf8_lossy(&output.stderr).trim().into(),
+                String::from_utf8_lossy(&inspection.stderr).trim().into(),
             ));
         }
         let info: Self =
-            serde_json::from_slice(&output.stdout).map_err(|_| SandboxError::Metadata)?;
+            serde_json::from_slice(&inspection.stdout).map_err(|_| SandboxError::Metadata)?;
         if info.id.is_empty() || info.owner != owner {
             return Err(SandboxError::Metadata);
         }
@@ -437,7 +433,7 @@ impl ContainerInfo {
         if self.isolation.as_deref() != Some(SUBSCRIPTION_POLICY) {
             return Err(SandboxError::LegacyRun);
         }
-        self.exec(&["start"])
+        self.exec_action(&["start"])
     }
 
     /// Stop this container.
@@ -446,7 +442,7 @@ impl ContainerInfo {
     ///
     /// Returns an error if Docker cannot start.
     pub fn stop(self) -> Result<(), SandboxError> {
-        self.exec(&["stop"])
+        self.exec_action(&["stop"])
     }
 
     /// Print captured output and optionally stream new messages.
@@ -456,9 +452,9 @@ impl ContainerInfo {
     /// Returns an error if Docker cannot start.
     pub fn logs(self, follow: bool) -> Result<(), SandboxError> {
         if follow {
-            self.exec(&["logs", "--follow"])
+            self.exec_action(&["logs", "--follow"])
         } else {
-            self.exec(&["logs"])
+            self.exec_action(&["logs"])
         }
     }
 
@@ -467,7 +463,7 @@ impl ContainerInfo {
     /// # Errors
     ///
     /// Returns an error if Docker cannot start.
-    fn exec(self, args: &[&str]) -> Result<(), SandboxError> {
+    fn exec_action(self, args: &[&str]) -> Result<(), SandboxError> {
         let mut docker = Command::new("docker");
         // Use the ID in case the container name has been reused since inspect.
         docker.args(args).arg(self.id);
@@ -574,7 +570,7 @@ fn canonical_path(path: &Path) -> Result<PathBuf, SandboxError> {
 /// Rejects non-UTF-8 paths, quotes, commas and line breaks.
 fn mount_source(path: &Path) -> Result<&str, SandboxError> {
     path.to_str()
-        .filter(|s| !s.contains([',', '"', '\n', '\r']))
+        .filter(|source_path| !source_path.contains([',', '"', '\n', '\r']))
         .ok_or_else(|| SandboxError::Mount(path.into()))
 }
 
@@ -584,7 +580,7 @@ fn mount_source(path: &Path) -> Result<&str, SandboxError> {
 ///
 /// Returns an error if Docker cannot run, exceeds the time or output limit, or
 /// cannot be read. The caller interprets the Docker exit status.
-pub fn probe(args: &[&str]) -> io::Result<Output> {
+pub fn probe_docker(args: &[&str]) -> io::Result<Output> {
     // Keep read-only CLI commands responsive if the Docker daemon stalls.
     const TIMEOUT: Duration = Duration::from_secs(5);
     probe_command(Command::new("docker").args(args), TIMEOUT)
@@ -604,13 +600,13 @@ fn probe_command(command: &mut Command, timeout: Duration) -> io::Result<Output>
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .spawn()?;
-    let start = Instant::now();
+    let probe_started_at = Instant::now();
     let status = loop {
-        let result = child.try_wait();
-        match result {
+        let wait_result = child.try_wait();
+        match wait_result {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if let Some(delay) = probe_poll_delay(start.elapsed(), timeout) {
+                if let Some(delay) = probe_poll_delay(probe_started_at.elapsed(), timeout) {
                     thread::sleep(delay);
                     continue;
                 }
@@ -619,7 +615,7 @@ fn probe_command(command: &mut Command, timeout: Duration) -> io::Result<Output>
         }
         let _ = child.kill();
         let _ = child.wait();
-        return Err(result
+        return Err(wait_result
             .err()
             .unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Docker probe timed out")));
     };

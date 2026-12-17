@@ -170,8 +170,7 @@ state, container IDs, start and finish times, exit codes, activity,
 retry times, and token usage. The page refreshes every 15 seconds.
 Counts cover completed turns in retained logs. By default, `dashboard` shows
 all Agentbox sandboxes that still exist in Docker, including stopped
-ones. Pass a task directory to show only its sandbox, or save a snapshot with
-`cargo run -- dashboard --once ./my-task > my-task/dashboard.html`.
+ones. Pass a task directory to show only its sandbox.
 
 ### Diagnose a sandbox
 
