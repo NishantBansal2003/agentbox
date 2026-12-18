@@ -1,4 +1,4 @@
-//! Validate Claude's subscription status inside a run container.
+//! Validate Claude's subscription status inside the task VM.
 
 use super::CommandError;
 use crate::runner::{RunnerError, SupervisorEvent};
@@ -17,7 +17,9 @@ pub struct CheckAuthArgs {}
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum AuthStatus {
+    /// JSON object printed by Claude's auth status command.
     Report {
+        /// Provider authentication method. Subscription sign-in uses claude.ai.
         #[serde(rename = "authMethod")]
         method: String,
     },

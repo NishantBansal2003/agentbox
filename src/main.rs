@@ -21,11 +21,12 @@ mod sandbox;
     about = "Run coding agents in local Gondolin VMs"
 )]
 struct Cli {
+    // Selected public command or internal worker entry point.
     #[command(subcommand)]
     command: Commands,
 }
 
-// The binary handles host commands and the hidden container supervisor.
+// The binary handles host commands and the supervisor inside the guest.
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Validate run settings and paths.
@@ -47,10 +48,13 @@ enum Commands {
     /// Show the dashboard for a task directory or all existing Agentbox
     /// sandboxes.
     Dashboard(DashboardArgs),
+    // Guest entry point for provider turns and session recovery.
     #[command(name = runner::SUPERVISE_COMMAND, hide = true, disable_help_flag = true)]
     Supervise(SuperviseArgs),
+    // Guest preflight check for Claude subscription authentication.
     #[command(name = CHECK_AUTH_COMMAND, hide = true, disable_help_flag = true)]
     CheckAuth(CheckAuthArgs),
+    // Host entry point that owns the detached VM and its locks.
     #[command(name = "__vm-worker", hide = true)]
     VmWorker(VmWorkerArgs),
 }

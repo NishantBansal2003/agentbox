@@ -22,23 +22,34 @@ pub struct DashboardArgs {
 /// The dashboard could not be opened.
 #[derive(Debug, thiserror::Error)]
 pub enum DashboardError {
+    /// Underlying listener startup error, rendered as text by the HTTP server.
     #[error("cannot serve dashboard at {ADDRESS}: {0}")]
     Listen(String),
 }
 
+/// Model usage and latest activity reconstructed from a task's retained log.
 #[derive(Default)]
 struct RunSummary {
+    /// Cumulative token counts grouped by model name.
     usage_by_model: BTreeMap<String, TokenTotals>,
+    /// Session model used when a turn reports usage without naming a model.
     active_model: String,
+    /// Latest supervisor phase or provider activity rendered on the page.
     activity: String,
+    /// Next retry reported by the supervisor, in Unix seconds.
     retry_at: Option<u64>,
+    /// Latest reset time in Unix seconds, keyed by provider quota window.
     quota_resets: BTreeMap<String, u64>,
 }
 
+/// Provider-reported totals accumulated for one model.
 #[derive(Default)]
 struct TokenTotals {
+    /// Sum of input token counts across recorded turns.
     input: u64,
+    /// Sum of output token counts across recorded turns.
     output: u64,
+    /// Sum of cached input reads, shown as a separate column.
     cached: u64,
 }
 

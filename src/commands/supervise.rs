@@ -1,4 +1,4 @@
-//! Internal entry point for container recovery.
+//! Internal entry point for recovery in the task VM.
 
 use super::CommandError;
 use crate::runner;
@@ -8,13 +8,14 @@ use std::ffi::OsString;
 /// Forward provider flags verbatim to the recovery supervisor.
 #[derive(Debug, Args)]
 pub struct SuperviseArgs {
-    // The runner parses the fixed prefix. Clap leaves provider flags intact.
+    // The fixed prefix carries supervisor settings. The tail contains provider
+    // flags that Clap must leave intact.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<OsString>,
 }
 
 impl SuperviseArgs {
-    /// Return the task status code for the container exit.
+    /// Return the task status code to the host bridge.
     ///
     /// # Errors
     ///

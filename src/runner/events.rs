@@ -27,8 +27,9 @@ pub enum Outcome {
 /// One structured line from the supervisor or a provider's stdout.
 #[derive(Deserialize)]
 pub struct LogEvent {
+    /// Supervisor phase. Even a malformed value marks an Agentbox line.
     agentbox: Option<Decoded<String>>,
-    /// Retry deadline supplied by the supervisor.
+    /// Supervisor retry deadline in Unix seconds.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     pub until: Option<u64>,
     /// Provider event name.
@@ -38,10 +39,13 @@ pub struct LogEvent {
         deserialize_with = "deserialize_optional_field"
     )]
     pub event_type: Option<String>,
+    /// Claude event subtype. A system init event carries the session ID.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     subtype: Option<String>,
+    /// Codex conversation ID from a thread.started event.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     thread_id: Option<String>,
+    /// Claude conversation ID from a system init event.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     session_id: Option<String>,
     /// Model reported for the session or completed turn.
@@ -50,6 +54,7 @@ pub struct LogEvent {
     /// Usage for a turn that reports a single aggregate.
     #[serde(default, deserialize_with = "deserialize_optional_object")]
     pub usage: Option<TokenUsage>,
+    /// Claude's per-model totals, preferred to the turn-wide aggregate.
     #[serde(
         rename = "modelUsage",
         default,
@@ -59,17 +64,24 @@ pub struct LogEvent {
     /// Quota window information from the provider.
     #[serde(default, deserialize_with = "deserialize_optional_object")]
     pub rate_limit_info: Option<RateLimit>,
+    /// Codex item used to show the current activity.
     #[serde(default, deserialize_with = "deserialize_optional_object")]
     item: Option<ProviderItem>,
+    /// Claude result flag indicating that the turn ended in an error.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     is_error: Option<bool>,
+    /// Structured or text provider error used to classify the turn outcome.
     error: Option<ProviderError>,
+    /// Top-level provider error code used when there is no error object.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     code: Option<String>,
+    /// Error text or assistant content, depending on the event type.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     message: Option<Message>,
+    /// Claude result text, also checked for login and quota errors.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     result: Option<String>,
+    /// Top-level quota reset used when the error has no nested reset field.
     #[serde(default)]
     resets_at: ResetTime,
 }
@@ -94,24 +106,31 @@ pub struct SupervisorEvent {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct TokenUsage {
+    /// Reported input tokens, using the snake-case spelling.
     #[serde(deserialize_with = "deserialize_optional_field")]
     input_tokens: Option<u64>,
+    /// Input tokens in per-model usage that uses camel case.
     #[serde(
         rename = "inputTokens",
         deserialize_with = "deserialize_optional_field"
     )]
     input_tokens_camel: Option<u64>,
+    /// Reported output tokens, using the snake-case spelling.
     #[serde(deserialize_with = "deserialize_optional_field")]
     output_tokens: Option<u64>,
+    /// Output tokens in per-model usage that uses camel case.
     #[serde(
         rename = "outputTokens",
         deserialize_with = "deserialize_optional_field"
     )]
     output_tokens_camel: Option<u64>,
+    /// Cached input tokens reported under Codex's field name.
     #[serde(deserialize_with = "deserialize_optional_field")]
     cached_input_tokens: Option<u64>,
+    /// Cached input tokens reported under Claude's snake-case field name.
     #[serde(deserialize_with = "deserialize_optional_field")]
     cache_read_input_tokens: Option<u64>,
+    /// Cached input tokens in Claude's camel-case per-model usage.
     #[serde(
         rename = "cacheReadInputTokens",
         deserialize_with = "deserialize_optional_field"
@@ -122,6 +141,7 @@ pub struct TokenUsage {
 /// A rate limit event can report a rejected turn or a quota window update.
 #[derive(Deserialize)]
 pub struct RateLimit {
+    /// Provider outcome for this window. A rejected turn enters quota recovery.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     status: Option<String>,
     /// Name of the provider's quota window.
@@ -131,6 +151,7 @@ pub struct RateLimit {
         deserialize_with = "deserialize_optional_field"
     )]
     pub window: Option<String>,
+    /// Provider reset time used by recovery and displayed in the dashboard.
     #[serde(rename = "resetsAt", default)]
     reset: ResetTime,
 }
@@ -139,53 +160,71 @@ pub struct RateLimit {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Decoded<T> {
+    /// Value matched the type expected by the event parser.
     Valid(T),
+    /// Value was consumed so the rest of the event could still be decoded.
     Invalid(IgnoredAny),
 }
 
 /// Require named fields even though Serde structs can also read sequences.
 #[derive(Deserialize)]
 struct Object<T> {
+    /// Fields decoded from a JSON object with named keys.
     #[serde(flatten)]
     fields: T,
 }
 
+/// Shapes accepted for a provider's error field.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ProviderError {
+    /// Error reported directly as a string.
     Text(String),
+    /// Error object that can include a code and quota reset.
     Details(Object<ErrorDetails>),
+    /// Unsupported value kept distinct from an absent error field.
     Other(IgnoredAny),
 }
 
+/// Fields used to interpret a structured provider error.
 #[derive(Deserialize)]
 struct ErrorDetails {
+    /// Machine-readable error code.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     code: Option<String>,
+    /// Provider's explanation of the error.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     message: Option<String>,
+    /// Quota reset time associated with this error.
     #[serde(default)]
     resets_at: ResetTime,
 }
 
+/// Message shapes used for error classification and dashboard activity.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Message {
+    /// Plain text that may contain an error explanation.
     Text(String),
+    /// Assistant message with structured content blocks.
     Assistant {
+        /// Content in provider order. The dashboard inspects the first block.
         #[serde(default)]
         content: Vec<Decoded<Object<ProviderItem>>>,
     },
 }
 
+/// Fields shared by the item and assistant content shapes used in summaries.
 #[derive(Deserialize)]
 struct ProviderItem {
+    /// Provider item kind used as a short activity label.
     #[serde(
         rename = "type",
         default,
         deserialize_with = "deserialize_optional_field"
     )]
     item_type: Option<String>,
+    /// Tool name when an assistant content block represents a tool call.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     name: Option<String>,
 }
@@ -194,12 +233,17 @@ struct ProviderItem {
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(untagged)]
 enum ResetTime {
+    /// No field was sent. A nested error can fall back to the top-level value.
     #[default]
     #[serde(skip_deserializing)]
     Missing,
+    /// Reset timestamp given as whole Unix seconds.
     Integer(u64),
+    /// Reset timestamp given as Unix seconds with a decimal part.
     Fractional(f64),
+    /// Provider explicitly reported an empty reset time.
     Null,
+    /// Provider supplied a value with an unsupported JSON shape.
     Invalid(IgnoredAny),
 }
 

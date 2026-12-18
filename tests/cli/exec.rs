@@ -11,15 +11,24 @@ const ARGS: &[&str] = &[
     "exec", "--sdk", "sdk.mjs", "--image", "image", "run", "--", "printf", "a b",
 ];
 
+/// VM request fields captured by the fake Node process for exec tests.
 #[derive(Deserialize)]
 struct Request {
+    /// Guest executable and arguments, before any shell preparation.
     command: Vec<String>,
+    /// Host directory exported for results.
     output: PathBuf,
+    /// Read-only seed mount in copy mode.
     source: Option<PathBuf>,
+    /// Writable project mount in host mode.
     checkout: Option<PathBuf>,
+    /// Expected pairs of guest mount name and host path.
     references: Vec<(String, PathBuf)>,
+    /// RAM in GiB forwarded from the manifest.
     memory_gib: Option<u16>,
+    /// Virtual CPU count forwarded from the manifest.
     cpus: Option<u16>,
+    /// Host disk path present only when exec is asked to persist.
     disk: Option<PathBuf>,
 }
 
@@ -224,14 +233,22 @@ fn exec_requires_private_state_directory_metadata() {
 
 #[test]
 fn login_in_a_vm_uses_subscription_args_without_task_shares() {
+    /// VM request fields used to verify isolated subscription login.
     #[derive(Deserialize)]
     struct LoginRequest {
+        /// Provider login command with subscription arguments.
         command: Vec<String>,
+        /// Results share, expected to be absent during login.
         output: Option<PathBuf>,
+        /// Copy-mode workspace share, expected to be absent during login.
         source: Option<PathBuf>,
+        /// Host-mode workspace share, expected to be absent during login.
         checkout: Option<PathBuf>,
+        /// Reference shares, expected to be empty during login.
         references: Vec<(String, PathBuf)>,
+        /// Root disk used to retain credentials.
         disk: Option<PathBuf>,
+        /// Shell prelude selecting the subscription environment.
         login_environment: Option<String>,
     }
 

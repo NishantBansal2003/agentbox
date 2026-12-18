@@ -30,15 +30,22 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 /// Internal command that holds the VM and disk locks for one invocation.
 #[derive(Args, Debug)]
 pub struct VmWorkerArgs {
+    // Private host directory containing launch.json, worker locks, and output.
     state: PathBuf,
 }
 
+/// JSON snapshot emitted by the health command.
 #[derive(Serialize)]
 struct Status {
+    /// Run state derived from worker state, completion, and exit records.
     phase: &'static str,
+    /// Most recent recorded bridge exit code, if the worker wrote one.
     exit_code: Option<u8>,
+    /// Latest phase reported by the guest supervisor.
     activity: Option<String>,
+    /// Unix timestamp when the supervisor expects to try the next turn.
     retry_at: Option<u64>,
+    /// Sanitized excerpt from the task's BLOCKERS.md, when available.
     blocker: Option<String>,
 }
 

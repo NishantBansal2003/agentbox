@@ -9,8 +9,9 @@ use std::io;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 
-/// Settings and resolved paths shared by check, login and start.
+/// Task settings shared by validation and VM launch commands.
 pub struct Config {
+    /// Canonical host directory containing run.toml and the task's state.
     task_dir: PathBuf,
     /// Agent CLI selected for this run.
     pub agent: Agent,
@@ -28,7 +29,7 @@ pub struct Config {
     pub recovery: Recovery,
     /// Resource limits for the sandbox.
     pub limits: Limits,
-    /// Host devices explicitly allowed for task execution.
+    /// Optional guest capabilities that depend on the host.
     pub devices: Devices,
     /// Local Gondolin SDK and guest assets for this task, when selected.
     pub gondolin: Option<Gondolin>,
@@ -47,22 +48,29 @@ pub struct Gondolin {
     pub kernel_args: Vec<String>,
 }
 
-/// User-supplied TOML before paths and provider settings are validated.
+/// Values from run.toml before paths and provider settings are validated.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     // Keep the supplied name for the diagnostic when the provider is unknown.
     agent: String,
+    /// Model override as written by the user.
     model: Option<String>,
+    /// Reasoning effort override as written by the user.
     effort: Option<String>,
+    /// Project and reference paths before expansion.
     #[serde(default)]
     workspace: WorkspaceManifest,
+    /// Turn budget and session reuse settings.
     #[serde(default)]
     recovery: Recovery,
+    /// Resource requests checked against the selected command.
     #[serde(default)]
     limits: Limits,
+    /// Requested guest capabilities.
     #[serde(default)]
     devices: Devices,
+    /// SDK and image paths before expansion.
     gondolin: Option<Gondolin>,
 }
 
@@ -70,9 +78,12 @@ struct Manifest {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkspaceManifest {
+    /// Project path as written in the manifest. Optional in copy mode.
     path: Option<PathBuf>,
+    /// Whether edits go to the private guest workspace or the host checkout.
     #[serde(default)]
     mode: WorkspaceMode,
+    /// Mount names mapped to host paths before expansion.
     #[serde(default)]
     references: BTreeMap<String, PathBuf>,
 }
@@ -110,7 +121,7 @@ pub struct Reference {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recovery {
-    /// Maximum invocations per start or manual resume.
+    /// Turn budget per start or manual resume. Quota retries keep their turn.
     pub attempts: NonZeroU16,
     /// Wall-clock budget for each individual invocation.
     pub timeout_seconds: NonZeroU32,
@@ -123,21 +134,21 @@ pub struct Recovery {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
-    /// Physical memory allowance in GiB.
+    /// Guest RAM in GiB.
     pub memory_gib: Option<NonZeroU16>,
-    /// Additional swap space in GiB.
+    /// Requested swap space in GiB. Gondolin rejects nonzero values.
     pub swap_gib: Option<u16>,
-    /// CPU quota in whole cores.
+    /// Number of virtual CPUs assigned to the guest.
     pub cpus: Option<NonZeroU16>,
-    /// Maximum number of tasks, including threads.
+    /// Requested process and thread limit. Gondolin rejects this setting.
     pub pids: Option<NonZeroU32>,
 }
 
-/// Host devices a task can use.
+/// Guest capabilities that depend on the host VM backend.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Devices {
-    /// Allow the task to open the host KVM device.
+    /// Allow nested virtualization in a background guest where supported.
     #[serde(default)]
     pub kvm: bool,
 }
@@ -145,31 +156,50 @@ pub struct Devices {
 /// Settings or paths that prevent a task from being started safely.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    /// The manifest could not be read or a task path could not be resolved.
     #[error("cannot read {path}: {source}")]
-    Read { path: PathBuf, source: io::Error },
+    Read {
+        /// Host path that could not be accessed.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        source: io::Error,
+    },
+    /// The manifest TOML did not match the task schema.
     #[error("invalid {path}: {source}")]
     Parse {
+        /// Path to the manifest that was read.
         path: PathBuf,
+        /// TOML syntax or deserialization error.
         source: toml::de::Error,
     },
+    /// Unrecognized provider name from run.toml.
     #[error("expected agent to be {choices}, got {0:?}", choices = Agent::choices())]
     Agent(String),
+    /// Model override is unsuitable as a provider CLI argument.
     #[error("model must be a nonempty model name without whitespace or a leading dash")]
     Model,
+    /// Reasoning effort is empty or contains characters outside ASCII a–z.
     #[error("effort must be a nonempty lowercase level, such as 'high'")]
     Effort,
+    /// Reference name cannot be used as a single mount path component.
     #[error("invalid reference name {0:?}, use letters, digits, hyphens or underscores")]
     Name(String),
+    /// Reference name and path for a directory the task cannot share.
     #[error("reference {0:?} is not an accessible directory: {1}")]
     Reference(String, PathBuf),
+    /// The manifest sets swap without defining the guest memory size.
     #[error("limits.swap_gib requires limits.memory_gib")]
     SwapWithoutMemory,
+    /// Host workspace mode needs an explicit checkout path.
     #[error("workspace.mode = 'host' requires workspace.path")]
     MissingHostPath,
+    /// An explicit empty project path was supplied.
     #[error("workspace.path must not be empty")]
     EmptyPath,
+    /// A path starts with a tilde but the process has no home directory.
     #[error("cannot expand '~' without a home directory")]
     NoHome,
+    /// The resolved project path is unavailable as a directory.
     #[error("workspace is not an accessible directory: {0}")]
     Workspace(PathBuf),
     /// Git metadata cannot be mounted as a standalone host checkout.
@@ -180,8 +210,10 @@ pub enum ConfigError {
     /// A writable checkout and read-only reference share a path.
     #[error("reference {0:?} overlaps the writable host checkout")]
     HostReference(String),
+    /// The expected PROMPT.md is unavailable as a file.
     #[error("prompt is not an accessible file: {0}")]
     Prompt(PathBuf),
+    /// The output path has an unsafe type or overlaps task inputs.
     #[error("out must be a separate directory outside the project and references")]
     Output,
 }

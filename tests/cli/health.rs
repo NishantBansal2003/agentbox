@@ -4,12 +4,18 @@ use super::runs::{assert_success, fixture};
 use super::{assert_command_failure, run_agentbox, setup};
 use serde::Deserialize;
 
+/// Public JSON fields checked by the health command tests.
 #[derive(Deserialize)]
 struct Status {
+    /// Overall run state.
     phase: String,
+    /// Last recorded bridge exit code, if available.
     exit_code: Option<u8>,
+    /// Text read from the task's blocker file.
     blocker: Option<String>,
+    /// Most recent guest supervisor phase.
     activity: Option<String>,
+    /// Retry timestamp in Unix seconds.
     retry_at: Option<u64>,
 }
 

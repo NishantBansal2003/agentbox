@@ -13,10 +13,18 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ENABLE_CLAUDEAI_MCP_SERVERS=fa
 /// A task input cannot be shared safely.
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
+    /// A directory selected for sharing could not be opened for inspection.
     #[error("cannot resolve {path}: {source}")]
-    Resolve { path: PathBuf, source: io::Error },
+    Resolve {
+        /// Directory the walk was trying to open.
+        path: PathBuf,
+        /// Error returned when opening the directory.
+        source: io::Error,
+    },
+    /// Reading a directory entry or its type failed during the walk.
     #[error("cannot inspect sandbox input: {0}")]
     Inspect(#[from] io::Error),
+    /// Path to an unsupported entry, such as a socket, FIFO, or device.
     #[error("sandbox input contains a special file: {0}")]
     SpecialFile(PathBuf),
 }

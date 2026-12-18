@@ -1,4 +1,4 @@
-//! Supervise recovery turns inside a run container.
+//! Supervise agent turns and recovery inside the task VM.
 
 use self::checkpoint::Checkpoint;
 use crate::agent::Agent;
@@ -23,7 +23,7 @@ pub const SUPERVISE_COMMAND: &str = "__supervise";
 /// Failures that prevent the supervisor from returning a task exit status.
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
-    /// The container did not supply the required supervisor settings.
+    /// The guest invocation supplied invalid or incomplete supervisor settings.
     #[error("invalid recovery arguments")]
     Arguments,
     /// A run file, provider process or output stream failed.
@@ -31,17 +31,27 @@ pub enum RunnerError {
     Io(#[from] io::Error),
 }
 
-/// Settings for launching and retrying turns within one container invocation.
+/// Settings and clock for one invocation of the guest supervisor.
 struct Runner {
+    /// Provider CLI that runs each turn.
     agent: Agent,
+    /// Provider flags used when starting a fresh conversation.
     args: Vec<String>,
+    /// Optional provider model override.
     model: Option<String>,
+    /// Optional provider reasoning effort override.
     effort: Option<String>,
+    /// Guest prompt file opened as stdin for each turn.
     prompt: PathBuf,
+    /// Guest path for task artifacts and progress markers.
     output_dir: PathBuf,
+    /// Turn budget for this supervisor invocation.
     attempts: NonZeroU16,
+    /// Wall-clock limit applied to each provider process group.
     timeout: Duration,
+    /// Whether the next turn may reuse a saved conversation.
     mode: SessionMode,
+    /// Clock returning Unix seconds for retry and quota deadlines.
     now: fn() -> u64,
 }
 
@@ -57,11 +67,13 @@ pub enum SessionMode {
 /// Retry state for consecutive failures or short turns without progress.
 #[derive(Default)]
 struct Backoff {
+    /// Delay in seconds after the most recent consecutive failed turn.
     error_delay: u64,
+    /// Consecutive short successful turns without a progress update.
     fast_turns: u16,
 }
 
-/// Run the internal container command after workspace initialization.
+/// Run the guest supervisor after workspace initialization.
 ///
 /// # Errors
 ///

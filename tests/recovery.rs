@@ -9,18 +9,25 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+/// Checkpoint input written before starting the test supervisor.
 #[derive(Serialize)]
 struct SavedSession {
+    /// Provider session ID expected in the resume command.
     session: &'static str,
+    /// Optional quota-reset deadline in Unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     reset: Option<u64>,
 }
 
+/// Supervisor output fields checked by recovery tests.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct StatusEvent {
+    /// Supervisor phase reported for the turn.
     agentbox: String,
+    /// Number of the turn that emitted the event.
     turn: u16,
+    /// Provider name when the event includes it.
     agent: Option<String>,
 }
 

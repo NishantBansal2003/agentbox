@@ -34,7 +34,7 @@ pub enum CommandError {
     /// Invalid run settings or paths.
     #[error(transparent)]
     Config(#[from] ConfigError),
-    /// Container setup or management failed.
+    /// A directory selected for sharing failed guest input validation.
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
     /// The Gondolin command could not be run.

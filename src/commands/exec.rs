@@ -43,60 +43,108 @@ pub struct ExecArgs {
 /// Failures at the host side of the Gondolin bridge.
 #[derive(Debug, thiserror::Error)]
 pub enum GondolinError {
+    /// Canonicalizing a host path failed.
     #[error("cannot resolve Gondolin {kind} at {path}: {source}")]
     Path {
+        /// What the path is for, such as the SDK, image, or a guest share.
         kind: &'static str,
+        /// Host path supplied by the caller.
         path: PathBuf,
+        /// Filesystem error from path resolution.
         source: io::Error,
     },
+    /// A resolved host path has the wrong filesystem type.
     #[error("Gondolin {kind} has the wrong file type: {path}")]
-    FileType { kind: &'static str, path: PathBuf },
+    FileType {
+        /// What the path is expected to contain.
+        kind: &'static str,
+        /// Canonical path whose type failed validation.
+        path: PathBuf,
+    },
+    /// The selected command cannot apply one of the requested VM settings.
     #[error("Gondolin exec cannot apply configured swap, process limits or nested KVM")]
     UnsupportedSettings,
+    /// A filesystem operation on the private state or its artifacts failed.
     #[error("cannot create private Gondolin state: {0}")]
     State(#[source] io::Error),
+    /// The private state path overlaps a runtime asset or guest share.
     #[error("Gondolin state directory overlaps a guest mount: {0}")]
     StateOverlap(PathBuf),
+    /// The state path failed its directory, owner, or permissions check.
     #[error("Gondolin state must be a private directory owned by the current user: {0}")]
     StatePermissions(PathBuf),
+    /// The lock at this path is held by another invocation.
     #[error("another command is using this task's Gondolin disk: {0}")]
     StateBusy(PathBuf),
+    /// Creating the host directory for guest results failed.
     #[error("cannot create task output directory {path}: {source}")]
-    Output { path: PathBuf, source: io::Error },
+    Output {
+        /// Destination for guest results.
+        path: PathBuf,
+        /// Filesystem error from directory creation.
+        source: io::Error,
+    },
+    /// Encoding or decoding JSON for a run failed.
     #[error("cannot encode the Gondolin execution request: {0}")]
     Request(#[source] serde_json::Error),
+    /// Starting or waiting for a host process failed.
     #[error("cannot run the Gondolin SDK through Node.js: {0}")]
     Launch(#[source] io::Error),
+    /// The bridge returned a nonzero status during subscription sign-in.
     #[error("Gondolin subscription login exited with status {0}")]
     LoginExit(u8),
+    /// A run's state prevents the requested operation.
     #[error("cannot manage Gondolin run: {0}")]
     Lifecycle(String),
 }
 
+/// JSON sent to `scripts/gondolin-exec.mjs` as a Node argument.
+/// Background tasks save this same request in `launch.json` for resume.
 #[derive(Deserialize, Serialize)]
 struct Request {
+    /// Host path to the SDK module imported by the bridge.
     sdk: PathBuf,
+    /// Host directory containing the guest kernel, initramfs, and base disk.
     image: PathBuf,
+    /// Guest executable followed by its argument strings.
     command: Vec<String>,
+    /// Host results directory mounted writable at /data/out. Absent at login.
     output: Option<PathBuf>,
+    /// Read-only host seed at /data/source. Copy mode can also start empty.
     source: Option<PathBuf>,
+    /// Host-mode checkout mounted writable at /data/project.
     checkout: Option<PathBuf>,
+    /// Host path to the retained root disk. The bridge seeds it from the image
+    /// on first use. An absent path leaves Gondolin in charge of the root disk.
     disk: Option<PathBuf>,
+    /// Mount names and host paths for read-only shares under /data/refs.
     references: Vec<(String, PathBuf)>,
+    /// Guest RAM in GiB, or Gondolin's default when absent.
     memory_gib: Option<u16>,
+    /// Number of guest virtual CPUs, or Gondolin's default when absent.
     cpus: Option<u16>,
+    /// Shell prelude for subscription login. Its presence selects the login
+    /// workspace and allows terminal attachment when stdin and stdout are TTYs.
     login_environment: Option<String>,
+    /// Settings sent only for start and resume through the detached worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     background: Option<Background>,
 }
 
+/// Extra settings for running the Agentbox supervisor inside the guest.
 #[derive(Deserialize, Serialize)]
 struct Background {
+    /// Private host run directory where the bridge checks for the stop marker.
     state: PathBuf,
+    /// Host directory with the supervisor binary and prompt, mounted read-only.
     control: PathBuf,
+    /// Provider model override forwarded through `AGENTBOX_MODEL`.
     model: Option<String>,
+    /// Provider reasoning effort forwarded through `AGENTBOX_EFFORT`.
     effort: Option<String>,
+    /// Keep hardware virtualization available to the guest where supported.
     nested_kvm: bool,
+    /// Extra arguments appended to the guest Linux kernel command line.
     kernel_args: Vec<String>,
 }
 
@@ -398,7 +446,8 @@ fn resolve(path: &Path, kind: &'static str, directory: bool) -> Result<PathBuf, 
     Ok(resolved)
 }
 
-/// Start the SDK with private host-side state and preserve its exit status.
+/// Send the request to the Node bridge and return its process exit status.
+/// Node inherits stdout and stderr, which the worker redirects for saved runs.
 ///
 /// # Errors
 ///

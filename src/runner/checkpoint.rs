@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 /// Session and quota state that survives restarts of one run and provider.
 pub struct Checkpoint {
+    /// Guest path replaced atomically when the session or deadline changes.
     path: PathBuf,
+    /// In-memory contents of the saved checkpoint.
     fields: CheckpointFields,
 }
 
@@ -21,10 +23,13 @@ pub struct Checkpoint {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(from = "BTreeMap<String, Box<RawValue>>")]
 struct CheckpointFields {
+    /// Provider conversation ID as reported in the JSON log.
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<String>,
+    /// Quota deadline or explicit clear marker.
     #[serde(skip_serializing_if = "Option::is_none")]
     reset: Option<SavedReset>,
+    /// Original JSON for unknown keys and malformed known values.
     #[serde(flatten)]
     remaining: BTreeMap<String, Box<RawValue>>,
 }
@@ -33,7 +38,9 @@ struct CheckpointFields {
 #[derive(Deserialize, Serialize, PartialEq, Eq, Debug)]
 #[serde(untagged)]
 enum SavedReset {
+    /// Earliest time to retry, in Unix seconds.
     Until(u64),
+    /// JSON null recording that a previously saved deadline was cleared.
     Cleared,
 }
 
