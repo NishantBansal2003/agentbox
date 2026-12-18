@@ -1,6 +1,6 @@
 //! Validate run settings and paths.
 
-use super::CommandError;
+use super::{CommandError, exec};
 use crate::config::Config;
 use clap::Args;
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ pub struct CheckArgs {
 }
 
 impl CheckArgs {
-    /// Check the manifest and mount paths before any Docker operation.
+    /// Check the manifest and mount paths before launching a VM.
     ///
     /// # Errors
     ///
@@ -23,7 +23,11 @@ impl CheckArgs {
     ///
     /// Panics if stdout cannot be written.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Config::load(&self.task_dir)?;
+        let config = Config::load(&self.task_dir)?;
+        let assets = config.gondolin.as_ref().ok_or_else(|| {
+            exec::GondolinError::Lifecycle("set [gondolin] sdk and image in run.toml".into())
+        })?;
+        exec::validate_assets(assets)?;
         println!("run configuration is valid");
         Ok(())
     }

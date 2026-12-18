@@ -1,11 +1,11 @@
 //! Exercise run commands from outside the task directory.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
 mod dashboard;
+mod exec;
 mod health;
 mod runs;
 mod workspace;
@@ -60,7 +60,7 @@ fn usage_invalid_arguments() {
 
 #[test]
 fn help_public_commands() {
-    // Help must work without a run or Docker and omit the internal supervisor.
+    // Help must work without a run or VM and omit the internal supervisor.
     let home = tempfile::tempdir().unwrap();
     for (args, expected) in [
         (&["--help"][..], "agentbox <COMMAND>"),
@@ -111,7 +111,12 @@ fn version_package_metadata() {
 #[test]
 fn check_from_outside_task_directory() {
     let home = setup();
-    let output = check_manifest(&home, "agent = 'codex'\nworkspace.path = '~/run/project'");
+    fs::write(home.path().join("sdk.mjs"), "").unwrap();
+    fs::create_dir(home.path().join("image")).unwrap();
+    let output = check_manifest(
+        &home,
+        "agent = 'codex'\nworkspace.path = '~/run/project'\n[gondolin]\nsdk = '../sdk.mjs'\nimage = '../image'",
+    );
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"run configuration is valid\n");
     assert_eq!(output.stderr, b"");
@@ -123,7 +128,7 @@ fn check_from_outside_task_directory() {
     );
 }
 
-/// Create task inputs and leave manifest and Docker setup to each test.
+/// Create task inputs and leave manifest and VM setup to each test.
 fn setup() -> TempDir {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join("run");
@@ -137,7 +142,7 @@ fn check_manifest(home: &TempDir, manifest: &str) -> Output {
     run_agentbox(home, &["check", "run"])
 }
 
-/// Run from outside the task with a private home and no host Docker on PATH.
+/// Run from outside the task with a private home and no host tools on PATH.
 fn run_agentbox(home: &TempDir, args: &[&str]) -> Output {
     agentbox_command(home, args).output().unwrap()
 }
@@ -147,6 +152,7 @@ fn agentbox_command(home: &TempDir, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_agentbox"));
     command
         .env_remove("RUST_LOG")
+        .env("XDG_STATE_HOME", home.path().join("state"))
         .current_dir(home.path())
         .env("HOME", home.path())
         .env("PATH", home.path())
@@ -162,11 +168,4 @@ fn assert_command_failure(output: &Output) -> &str {
         .unwrap()
         .strip_prefix("ERROR [agentbox] ")
         .expect("runtime errors must be logged to stderr")
-}
-
-/// Install a Docker stand-in that exposes arguments and a known exit code.
-fn record_docker(dir: &std::path::Path) {
-    let docker = dir.join("docker");
-    fs::write(&docker, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 17\n").unwrap();
-    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
 }

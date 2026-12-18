@@ -1,7 +1,6 @@
 //! Stop the background sandbox for a task.
 
-use super::CommandError;
-use crate::sandbox::ContainerInfo;
+use super::{CommandError, exec};
 use clap::Args;
 use std::path::PathBuf;
 
@@ -13,12 +12,12 @@ pub struct StopArgs {
 }
 
 impl StopArgs {
-    /// Stop the task's container while retaining it for logs or resume.
+    /// Stop the task’s VM while retaining its disk for logs or resume.
     ///
     /// # Errors
     ///
-    /// Returns an error if lookup fails or Docker cannot start.
+    /// Returns an error if lookup fails or the VM cannot stop.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Ok(ContainerInfo::inspect_task(&self.task_dir)?.stop()?)
+        exec::stop(&self.task_dir)
     }
 }

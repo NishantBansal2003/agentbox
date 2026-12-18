@@ -1,7 +1,6 @@
 //! Diagnose a task's sandbox from retained evidence and live resource use.
 
-use super::CommandError;
-use crate::diagnostics;
+use super::{CommandError, exec};
 use clap::Args;
 use std::io;
 use std::path::PathBuf;
@@ -27,10 +26,6 @@ impl HealthArgs {
     ///
     /// Panics if the provider reset timestamp expression is invalid.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Ok(diagnostics::health(
-            &self.task_dir,
-            self.json,
-            io::stdout().lock(),
-        )?)
+        exec::health(&self.task_dir, self.json, io::stdout().lock())
     }
 }

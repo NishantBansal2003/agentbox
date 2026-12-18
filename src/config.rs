@@ -14,8 +14,6 @@ pub struct Config {
     task_dir: PathBuf,
     /// Agent CLI selected for this run.
     pub agent: Agent,
-    /// Docker image expected to be available locally with the run's tools.
-    pub image: String,
     /// Optional model name passed to the selected provider CLI.
     pub model: Option<String>,
     /// Optional reasoning effort passed to the selected provider CLI.
@@ -32,6 +30,21 @@ pub struct Config {
     pub limits: Limits,
     /// Host devices explicitly allowed for task execution.
     pub devices: Devices,
+    /// Local Gondolin SDK and guest assets for this task, when selected.
+    pub gondolin: Option<Gondolin>,
+}
+
+/// Operator-selected Gondolin runtime assets.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gondolin {
+    /// Path to the SDK JavaScript module.
+    pub sdk: PathBuf,
+    /// Path to the local guest asset directory.
+    pub image: PathBuf,
+    /// Additional arguments for the guest's Linux kernel.
+    #[serde(default)]
+    pub kernel_args: Vec<String>,
 }
 
 /// User-supplied TOML before paths and provider settings are validated.
@@ -40,7 +53,6 @@ pub struct Config {
 struct Manifest {
     // Keep the supplied name for the diagnostic when the provider is unknown.
     agent: String,
-    image: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     #[serde(default)]
@@ -51,6 +63,7 @@ struct Manifest {
     limits: Limits,
     #[serde(default)]
     devices: Devices,
+    gondolin: Option<Gondolin>,
 }
 
 /// Workspace paths as written in the manifest, with the project optional.
@@ -78,7 +91,7 @@ pub struct Workspace {
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkspaceMode {
-    /// Edit a copy in the run's Docker volume.
+    /// Edit a copy in the run's private disk.
     #[default]
     Copy,
     /// Edit the explicitly selected host checkout.
@@ -106,7 +119,7 @@ pub struct Recovery {
     pub resume_session: bool,
 }
 
-/// Optional Docker resource limits for a run.
+/// Optional task resource limits for a run.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -141,8 +154,6 @@ pub enum ConfigError {
     },
     #[error("expected agent to be {choices}, got {0:?}", choices = Agent::choices())]
     Agent(String),
-    #[error("image must be a nonempty Docker image name without whitespace or a leading dash")]
-    Image,
     #[error("model must be a nonempty model name without whitespace or a leading dash")]
     Model,
     #[error("effort must be a nonempty lowercase level, such as 'high'")]
@@ -193,20 +204,10 @@ impl Config {
         })?;
         let agent = Agent::parse(&config.agent).ok_or(ConfigError::Agent(config.agent))?;
 
-        // Docker needs a combined RAM and swap limit.
         if config.limits.swap_gib.is_some() && config.limits.memory_gib.is_none() {
             return Err(ConfigError::SwapWithoutMemory);
         }
 
-        let image = config.image.unwrap_or_else(|| "alpine:3.23".into());
-        // A leading dash would be parsed as a Docker option.
-        if image.is_empty()
-            || image.starts_with('-')
-            || image.contains(char::is_whitespace)
-            || image.contains(char::is_control)
-        {
-            return Err(ConfigError::Image);
-        }
         if config.model.as_deref().is_some_and(|model| {
             model.is_empty()
                 || model.starts_with('-')
@@ -222,6 +223,16 @@ impl Config {
         }
 
         let workspace = config.workspace.resolve_workspace(task_dir)?;
+        let gondolin = config
+            .gondolin
+            .map(|assets| {
+                Ok::<_, ConfigError>(Gondolin {
+                    sdk: resolve_manifest_path(task_dir, &assets.sdk)?,
+                    image: resolve_manifest_path(task_dir, &assets.image)?,
+                    kernel_args: assets.kernel_args,
+                })
+            })
+            .transpose()?;
 
         let prompt = task_dir.join("PROMPT.md");
         if !prompt.is_file() {
@@ -236,7 +247,6 @@ impl Config {
             task_dir: resolved_task_dir,
             output_dir,
             agent,
-            image,
             model: config.model,
             effort: config.effort,
             workspace,
@@ -244,6 +254,7 @@ impl Config {
             recovery: config.recovery,
             limits: config.limits,
             devices: config.devices,
+            gondolin,
         })
     }
 
@@ -515,16 +526,6 @@ mod tests {
             &format!("{VALID}\n[limits]\nswap_gib = 0"),
         );
         assert!(matches!(error, ConfigError::SwapWithoutMemory));
-    }
-
-    #[test]
-    fn check_invalid_images() {
-        let task_fixture = create_task_fixture();
-        let task_dir = task_fixture.path();
-        for image in ["", "--privileged", "a b", r"a\u007f"] {
-            let error = manifest_error(task_dir, &format!("image = \"{image}\"\n{VALID}"));
-            assert!(matches!(error, ConfigError::Image), "{image:?}: {error}");
-        }
     }
 
     #[test]

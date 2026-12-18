@@ -1,8 +1,8 @@
 //! Command-line entry point for agentbox runs.
 
 use crate::commands::{
-    CHECK_AUTH_COMMAND, CheckArgs, CheckAuthArgs, CommandError, DashboardArgs, HealthArgs,
-    LoginArgs, LogsArgs, ResumeArgs, StartArgs, StopArgs, SuperviseArgs,
+    CHECK_AUTH_COMMAND, CheckArgs, CheckAuthArgs, CommandError, DashboardArgs, ExecArgs,
+    HealthArgs, LoginArgs, LogsArgs, ResumeArgs, StartArgs, StopArgs, SuperviseArgs, VmWorkerArgs,
 };
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -10,7 +10,6 @@ use std::process::ExitCode;
 mod agent;
 mod commands;
 mod config;
-mod diagnostics;
 mod runner;
 mod sandbox;
 
@@ -19,7 +18,7 @@ mod sandbox;
 #[command(
     name = "agentbox",
     version,
-    about = "Run coding agents in local Docker containers"
+    about = "Run coding agents in local Gondolin VMs"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -31,6 +30,8 @@ struct Cli {
 enum Commands {
     /// Validate run settings and paths.
     Check(CheckArgs),
+    /// Run an operator-supplied command inside a Gondolin VM.
+    Exec(ExecArgs),
     /// Sign in to the agent subscription.
     Login(LoginArgs),
     /// Start work in a background sandbox.
@@ -50,6 +51,8 @@ enum Commands {
     Supervise(SuperviseArgs),
     #[command(name = CHECK_AUTH_COMMAND, hide = true, disable_help_flag = true)]
     CheckAuth(CheckAuthArgs),
+    #[command(name = "__vm-worker", hide = true)]
+    VmWorker(VmWorkerArgs),
 }
 
 /// Initialize logging and report runtime failures once at the CLI boundary.
@@ -82,6 +85,7 @@ impl Commands {
     fn execute(self) -> Result<ExitCode, CommandError> {
         match self {
             Self::Check(args) => args.execute()?,
+            Self::Exec(args) => return args.execute().map(ExitCode::from),
             Self::Login(args) => args.execute()?,
             Self::Start(args) => args.execute()?,
             Self::Stop(args) => args.execute()?,
@@ -91,6 +95,7 @@ impl Commands {
             Self::Dashboard(args) => args.execute()?,
             Self::Supervise(args) => return args.execute().map(ExitCode::from),
             Self::CheckAuth(args) => return args.execute().map(ExitCode::from),
+            Self::VmWorker(args) => return args.execute().map(ExitCode::from),
         }
         Ok(ExitCode::SUCCESS)
     }

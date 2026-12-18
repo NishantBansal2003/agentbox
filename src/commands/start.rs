@@ -1,8 +1,7 @@
 //! Start work in a background sandbox.
 
-use super::CommandError;
+use super::{CommandError, exec};
 use crate::config::Config;
-use crate::sandbox::Sandbox;
 use clap::Args;
 use std::path::PathBuf;
 
@@ -14,17 +13,17 @@ pub struct StartArgs {
 }
 
 impl StartArgs {
-    /// Validate the task, prepare its workspace mounts and launch Docker.
+    /// Validate the task, prepare its workspace mounts and launch Gondolin.
     ///
     /// # Errors
     ///
-    /// Returns an error if validation, container setup or Docker startup fails.
+    /// Returns an error if validation, VM setup or worker startup fails.
     ///
     /// # Panics
     ///
     /// Panics if a validated host workspace has no project directory.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
-        Ok(Sandbox::new(config)?.start()?)
+        exec::start(&config)
     }
 }

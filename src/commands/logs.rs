@@ -1,7 +1,6 @@
 //! Show captured output from the Agentbox sandbox.
 
-use super::CommandError;
-use crate::sandbox::ContainerInfo;
+use super::{CommandError, exec};
 use clap::Args;
 use std::path::PathBuf;
 
@@ -16,12 +15,12 @@ pub struct LogsArgs {
 }
 
 impl LogsArgs {
-    /// Stream the retained container's logs through Docker.
+    /// Stream the retained VM's logs.
     ///
     /// # Errors
     ///
-    /// Returns an error if lookup fails or Docker cannot start.
+    /// Returns an error if lookup fails or logs cannot be read.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Ok(ContainerInfo::inspect_task(&self.task_dir)?.logs(self.follow)?)
+        exec::logs(&self.task_dir, self.follow)
     }
 }

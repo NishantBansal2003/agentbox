@@ -1,4 +1,4 @@
-//! Exercise the container entry point without Docker or provider credentials.
+//! Exercise the guest entry point using fake providers.
 
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;

@@ -1,7 +1,6 @@
 //! Restart the sandbox to continue unfinished work.
 
-use super::CommandError;
-use crate::sandbox::ContainerInfo;
+use super::{CommandError, exec};
 use clap::Args;
 use std::path::PathBuf;
 
@@ -13,13 +12,12 @@ pub struct ResumeArgs {
 }
 
 impl ResumeArgs {
-    /// Restart the retained container with its existing mounts and settings.
+    /// Restart the retained VM with its existing mounts and settings.
     ///
     /// # Errors
     ///
-    /// Returns an error if the run is missing, cannot resume or Docker fails
-    /// to start.
+    /// Returns an error if the run is missing, or cannot resume.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Ok(ContainerInfo::inspect_task(&self.task_dir)?.resume()?)
+        exec::resume(&self.task_dir)
     }
 }

@@ -7,6 +7,7 @@ use crate::sandbox::SandboxError;
 mod check;
 mod check_auth;
 mod dashboard;
+mod exec;
 mod health;
 mod login;
 mod logs;
@@ -18,6 +19,7 @@ pub use check::CheckArgs;
 pub use check_auth::{CHECK_AUTH_COMMAND, CheckAuthArgs};
 pub use dashboard::DashboardArgs;
 use dashboard::DashboardError;
+pub use exec::{ExecArgs, VmWorkerArgs};
 pub use health::HealthArgs;
 pub use login::LoginArgs;
 pub use logs::LogsArgs;
@@ -35,13 +37,13 @@ pub enum CommandError {
     /// Container setup or management failed.
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
+    /// The Gondolin command could not be run.
+    #[error(transparent)]
+    Gondolin(#[from] exec::GondolinError),
     /// The recovery supervisor failed.
     #[error(transparent)]
     Runner(#[from] RunnerError),
     /// The dashboard could not be displayed.
     #[error(transparent)]
     Dashboard(#[from] DashboardError),
-    /// Sandbox diagnostics could not be collected.
-    #[error(transparent)]
-    Health(#[from] crate::diagnostics::HealthError),
 }

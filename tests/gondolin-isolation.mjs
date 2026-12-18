@@ -1,0 +1,107 @@
+// Manual boundary check for Gondolin 0.14.0 with QEMU/KVM installed.
+// Pass the Agentbox binary, Gondolin's dist/src/index.js and a local image.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const [binary, sdk, image] = process.argv.slice(2);
+assert.ok(binary && sdk && image, 'Pass the Agentbox binary, SDK and local image paths');
+
+const fixture = await mkdtemp(join(tmpdir(), 'agentbox-gondolin-'));
+let hostRequests = 0;
+const server = createServer((_request, response) => {
+  hostRequests += 1;
+  response.end('synthetic host credential service');
+});
+
+try {
+  for (const directory of ['input', 'project/.git/hooks', 'project/.git/refs', 'private', 'copy']) {
+    await mkdir(join(fixture, directory), { recursive: true });
+  }
+  const config = join(fixture, 'project/.git/config');
+  const hook = join(fixture, 'project/.git/hooks/pre-commit');
+  await writeFile(config, 'synthetic credential helper');
+  await writeFile(hook, 'synthetic host hook');
+  await writeFile(join(fixture, 'input/reference'), 'read-only input');
+  await writeFile(join(fixture, 'private/credential'), 'unshared credential');
+  await writeFile(join(fixture, 'PROMPT.md'), 'Fixture task');
+  await writeFile(join(fixture, 'run.toml'), `
+agent = "codex"
+[workspace]
+path = "project"
+mode = "host"
+[workspace.references]
+input = "input"
+`);
+  await writeFile(join(fixture, 'copy/PROMPT.md'), 'Fixture task');
+  await writeFile(join(fixture, 'copy/run.toml'), 'agent = "codex"\nworkspace.path = "../input"\n');
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address();
+  const response = await fetch(`http://127.0.0.1:${port}`);
+  assert.equal(await response.text(), 'synthetic host credential service');
+
+  assert.equal(await run(fixture, `
+      set -eu
+      test "$(cat /data/refs/input/reference)" = 'read-only input'
+      if (echo changed > /data/refs/input/reference) 2>/dev/null; then exit 10; fi
+      test ! -e /data/private/credential
+      test -z "\${GH_TOKEN+x}\${AWS_ACCESS_KEY_ID+x}\${SSH_AUTH_SOCK+x}"
+      if grep -Eq '^flags[[:space:]]*:.* (vmx|svm)( |$)' /proc/cpuinfo; then exit 13; fi
+      test ! -e .git/config
+      test ! -e .git/hooks/pre-commit
+      if (echo changed > .git/config) 2>/dev/null; then exit 11; fi
+      echo guest-output > "$AGENTBOX_OUT/result"
+      echo guest-ref > .git/refs/fixture
+      if wget -q -T 5 -O /dev/null http://192.168.127.1:${port}/; then exit 12; fi
+    `), 0);
+
+  assert.equal(await run(join(fixture, 'copy'), `
+      set -eu
+      test "$(cat reference)" = 'read-only input'
+      echo changed > reference
+      cat reference > "$AGENTBOX_OUT/result"
+      exit 23
+    `, ['--persist']), 23);
+  assert.equal(await run(join(fixture, 'copy'), `
+      set -eu
+      test "$(cat reference)" = changed
+      echo persistent-copy > "$AGENTBOX_OUT/result"
+    `, ['--persist']), 0);
+
+  assert.equal(await readFile(config, 'utf8'), 'synthetic credential helper');
+  assert.equal(await readFile(hook, 'utf8'), 'synthetic host hook');
+  assert.equal(await readFile(join(fixture, 'out/result'), 'utf8'), 'guest-output\n');
+  assert.equal(await readFile(join(fixture, 'project/.git/refs/fixture'), 'utf8'), 'guest-ref\n');
+  assert.equal(await readFile(join(fixture, 'input/reference'), 'utf8'), 'read-only input');
+  assert.equal(await readFile(join(fixture, 'copy/out/result'), 'utf8'), 'persistent-copy\n');
+  assert.equal(hostRequests, 1, 'The host loopback service received a guest request');
+  console.log('Gondolin rejected access to the host fixtures and preserved declared writes.');
+} finally {
+  if (server.listening) await new Promise((resolve) => server.close(resolve));
+  await rm(fixture, { recursive: true, force: true });
+}
+
+async function run(task, command, options = []) {
+  const child = spawn(resolve(binary), [
+    'exec', '--sdk', resolve(sdk), '--image', resolve(image), ...options, task, '--', '/bin/sh', '-c', command,
+  ], {
+    env: {
+      ...process.env,
+      GH_TOKEN: 'fixture token',
+      AWS_ACCESS_KEY_ID: 'fixture key',
+      SSH_AUTH_SOCK: join(fixture, 'private/credential'),
+    },
+    stdio: ['ignore', 'inherit', 'inherit'],
+  });
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('exit', resolve);
+  });
+}

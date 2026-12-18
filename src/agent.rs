@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 /// Use `ChatGPT` subscription auth for Codex login, start and resume.
 const CHATGPT_LOGIN: &str = "forced_login_method=chatgpt";
-/// Store Codex login in the Docker home volume for later containers.
+/// Store Codex login in the guest home for later invocations.
 const CODEX_STORE: &str = "cli_auth_credentials_store=file";
 
 /// Provider identity and CLI conventions shared by the manifest and supervisor.
@@ -108,7 +108,7 @@ impl Agent {
         };
     }
 
-    /// The executable name also identifies the provider in manifests, Docker
+    /// The executable name also identifies the provider in manifests, run
     /// metadata and checkpoints.
     pub fn name(self) -> &'static str {
         match self {
