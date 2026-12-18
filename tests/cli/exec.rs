@@ -16,6 +16,8 @@ struct Request {
     command: Vec<String>,
     output: PathBuf,
     source: Option<PathBuf>,
+    checkout: Option<PathBuf>,
+    references: Vec<(String, PathBuf)>,
     memory_gib: Option<u16>,
     cpus: Option<u16>,
     disk: Option<PathBuf>,
@@ -27,11 +29,10 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
     let root = home.path();
     fs::write(root.join("sdk.mjs"), "").unwrap();
     fs::create_dir(root.join("image")).unwrap();
-    fs::write(
-        root.join("run/run.toml"),
-        "agent = 'codex'\nworkspace.path = 'project'\n[limits]\nmemory_gib = 2\ncpus = 1\n",
-    )
-    .unwrap();
+    let project = root.join("run/project");
+    fs::create_dir_all(project.join(".git/hooks")).unwrap();
+    fs::write(project.join(".git/config"), "").unwrap();
+    fs::create_dir(root.join("docs")).unwrap();
     let node = root.join("node");
     fs::write(
         &node,
@@ -40,19 +41,37 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
     .unwrap();
     fs::set_permissions(&node, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let output = agentbox_command(&home, ARGS)
-        .env("GH_TOKEN", "synthetic-token")
-        .env("SSH_AUTH_SOCK", "synthetic-socket")
-        .output()
+    for (mode, source, checkout) in [
+        ("copy", Some(&project), None),
+        ("host", None, Some(&project)),
+    ] {
+        fs::write(
+            root.join("run/run.toml"),
+            format!(
+                "agent = 'codex'\n[workspace]\npath = 'project'\nmode = '{mode}'\nreferences.docs = '../docs'\n[limits]\nmemory_gib = 2\ncpus = 1\n"
+            ),
+        )
         .unwrap();
-    assert_eq!(output.status.code(), Some(23), "{output:?}");
-    let request: Request = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(request.command, ["printf", "a b"]);
-    assert_eq!(request.output, root.join("run/out"));
-    assert_eq!(request.source, Some(root.join("run/project")));
-    assert_eq!(request.memory_gib, Some(2));
-    assert_eq!(request.cpus, Some(1));
-    assert_eq!(request.disk, None);
+        let output = agentbox_command(&home, ARGS)
+            .env("GH_TOKEN", "synthetic-token")
+            .env("SSH_AUTH_SOCK", "synthetic-socket")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(23), "{mode}: {output:?}");
+        let request: Request = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(request.command, ["printf", "a b"], "{mode}");
+        assert_eq!(request.output, root.join("run/out"), "{mode}");
+        assert_eq!(request.source.as_ref(), source, "{mode}");
+        assert_eq!(request.checkout.as_ref(), checkout, "{mode}");
+        assert_eq!(
+            request.references,
+            [("docs".into(), root.join("docs"))],
+            "{mode}"
+        );
+        assert_eq!(request.memory_gib, Some(2), "{mode}");
+        assert_eq!(request.cpus, Some(1), "{mode}");
+        assert_eq!(request.disk, None, "{mode}");
+    }
 }
 
 #[test]
@@ -151,6 +170,34 @@ fn exec_refuses_to_persist_inside_a_guest_share() {
     assert!(
         assert_command_failure(&output).contains("Gondolin state directory overlaps a guest mount")
     );
+}
+
+#[test]
+fn exec_rejects_workspaces_inside_private_state() {
+    let home = setup();
+    let root = home.path();
+    fs::write(root.join("sdk.mjs"), "").unwrap();
+    fs::create_dir(root.join("image")).unwrap();
+    let state = root.join("run/.agentbox-gondolin");
+    let project = state.join("project");
+    fs::create_dir_all(project.join(".git/hooks")).unwrap();
+    fs::write(project.join(".git/config"), "").unwrap();
+    for mode in ["copy", "host"] {
+        fs::write(
+            root.join("run/run.toml"),
+            format!("agent = 'codex'\n[workspace]\nmode = '{mode}'\npath = '.agentbox-gondolin/project'\n"),
+        )
+        .unwrap();
+        let output = run_agentbox(&home, ARGS);
+        assert_eq!(
+            assert_command_failure(&output),
+            format!(
+                "Gondolin state directory overlaps a guest mount: {}\n",
+                state.display()
+            ),
+            "{mode}"
+        );
+    }
 }
 
 #[test]

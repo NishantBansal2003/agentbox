@@ -29,12 +29,7 @@ impl LoginArgs {
         if let Some((sdk, image)) = self.vm_sdk.as_deref().zip(self.vm_image.as_deref()) {
             return exec::login(&config, sdk, image);
         }
-        if let Some(assets) = &config.gondolin {
-            return exec::login(&config, &assets.sdk, &assets.image);
-        }
-        Err(
-            exec::GondolinError::Lifecycle("set [gondolin] sdk and image in run.toml".into())
-                .into(),
-        )
+        let assets = exec::task_assets(&config)?;
+        exec::login(&config, &assets.sdk, &assets.image)
     }
 }

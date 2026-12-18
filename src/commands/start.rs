@@ -18,10 +18,6 @@ impl StartArgs {
     /// # Errors
     ///
     /// Returns an error if validation, VM setup or worker startup fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a validated host workspace has no project directory.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
         exec::start(&config)

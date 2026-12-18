@@ -128,6 +128,38 @@ fn check_from_outside_task_directory() {
     );
 }
 
+#[test]
+fn check_requires_gondolin_settings() {
+    let home = setup();
+    assert_eq!(
+        assert_command_failure(&check_manifest(&home, VALID)),
+        "cannot manage Gondolin run: set [gondolin] sdk and image in run.toml\n"
+    );
+}
+
+#[test]
+fn check_rejects_incorrect_runtime_asset_types() {
+    let home = setup();
+    let file = home.path().join("sdk.mjs");
+    let image = home.path().join("image");
+    fs::write(&file, "").unwrap();
+    fs::create_dir(&image).unwrap();
+    for (kind, path, assets) in [
+        ("SDK", &image, "sdk = '../image'\nimage = '../image'"),
+        ("image", &file, "sdk = '../sdk.mjs'\nimage = '../sdk.mjs'"),
+    ] {
+        let manifest = format!("{VALID}\n[gondolin]\n{assets}");
+        let output = check_manifest(&home, &manifest);
+        assert_eq!(
+            assert_command_failure(&output),
+            format!(
+                "Gondolin {kind} has the wrong file type: {}\n",
+                path.display()
+            )
+        );
+    }
+}
+
 /// Create task inputs and leave manifest and VM setup to each test.
 fn setup() -> TempDir {
     let home = tempfile::tempdir().unwrap();

@@ -100,32 +100,26 @@ struct Background {
     kernel_args: Vec<String>,
 }
 
-impl ExecArgs {
-    /// Validate the task and run its command in a fresh VM.
+impl Request {
+    /// Resolve the workspace and references shared by foreground and background
+    /// task commands.
     ///
     /// # Errors
     ///
-    /// Reports invalid task settings, inaccessible assets and launch errors.
-    pub fn execute(&self) -> Result<u8, CommandError> {
-        let config = Config::load(&self.task_dir)?;
-        if config.limits.swap_gib.is_some_and(|swap| swap != 0)
-            || config.limits.pids.is_some()
-            || config.devices.kvm
-        {
-            return Err(GondolinError::UnsupportedSettings.into());
-        }
-        let sdk = resolve(&self.sdk, "SDK", false)?;
-        let image = resolve(&self.image, "image", true)?;
+    /// Reports inaccessible assets or directories that cannot be shared.
+    fn task(
+        config: &Config,
+        sdk: &Path,
+        image: &Path,
+        command: Vec<String>,
+    ) -> Result<Self, CommandError> {
+        let (sdk, image) = resolve_assets(sdk, image)?;
         let project = config
             .workspace
             .directory
             .as_deref()
             .map(|path| mount_path(path, "workspace"))
             .transpose()?;
-        let (source, checkout) = match config.workspace.mode {
-            WorkspaceMode::Copy => (project.as_deref(), None),
-            WorkspaceMode::Host => (None, project.as_deref()),
-        };
         let references = config
             .workspace
             .references
@@ -136,11 +130,50 @@ impl ExecArgs {
                     mount_path(&reference.directory, "reference")?,
                 ))
             })
-            .collect::<Result<Vec<_>, CommandError>>()?;
-        checked_state_path(&config, &image, project.as_deref(), &references)?;
+            .collect::<Result<_, CommandError>>()?;
+        let (source, checkout) = match config.workspace.mode {
+            WorkspaceMode::Copy => (project, None),
+            WorkspaceMode::Host => (None, project),
+        };
+        Ok(Self {
+            sdk,
+            image,
+            command,
+            output: Some(config.output_dir.clone()),
+            source,
+            checkout,
+            disk: None,
+            references,
+            memory_gib: config.limits.memory_gib.map(std::num::NonZeroU16::get),
+            cpus: config.limits.cpus.map(std::num::NonZeroU16::get),
+            login_environment: None,
+            background: None,
+        })
+    }
+
+    fn project(&self) -> Option<&Path> {
+        self.source.as_deref().or(self.checkout.as_deref())
+    }
+}
+
+impl ExecArgs {
+    /// Validate the task and run its command in a fresh VM.
+    ///
+    /// # Errors
+    ///
+    /// Reports invalid task settings, inaccessible assets and launch errors.
+    pub fn execute(&self) -> Result<u8, CommandError> {
+        let config = Config::load(&self.task_dir)?;
+        check_resource_limits(&config)?;
+        if config.devices.kvm {
+            return Err(GondolinError::UnsupportedSettings.into());
+        }
+        let mut request = Request::task(&config, &self.sdk, &self.image, self.command.clone())?;
+        let project = request.project();
+        let state = checked_state_path(&config, &request.image, project, &request.references)?;
         let storage = self
             .persist
-            .then(|| persistent_disk(&config, &image, project.as_deref(), &references, None))
+            .then(|| persistent_disk(&state, &config, &request.image, project, None))
             .transpose()?;
         fs::create_dir_all(&config.output_dir).map_err(|source| GondolinError::Output {
             path: config.output_dir.clone(),
@@ -148,31 +181,30 @@ impl ExecArgs {
         })?;
         check_tree(&config.output_dir)?;
 
-        let request = Request {
-            sdk,
-            image,
-            command: self.command.clone(),
-            output: Some(config.output_dir.clone()),
-            source: source.map(Path::to_owned),
-            checkout: checkout.map(Path::to_owned),
-            disk: storage.as_ref().map(|(disk, _lock)| disk.clone()),
-            references,
-            memory_gib: config.limits.memory_gib.map(std::num::NonZeroU16::get),
-            cpus: config.limits.cpus.map(std::num::NonZeroU16::get),
-            login_environment: None,
-            background: None,
-        };
+        request.disk = storage.as_ref().map(|(disk, _lock)| disk.clone());
         Ok(run(&request)?)
     }
+}
+
+/// Return the task's configured Gondolin SDK and image.
+///
+/// # Errors
+///
+/// Reports a missing Gondolin section.
+pub fn task_assets(config: &Config) -> Result<&Gondolin, GondolinError> {
+    config
+        .gondolin
+        .as_ref()
+        .ok_or_else(|| GondolinError::Lifecycle("set [gondolin] sdk and image in run.toml".into()))
 }
 
 /// Check the operator's SDK entry point and local VM assets.
 ///
 /// # Errors
-/// Reports missing or incorrectly typed runtime paths.
-pub fn validate_assets(assets: &Gondolin) -> Result<(), GondolinError> {
-    resolve(&assets.sdk, "SDK", false)?;
-    resolve(&assets.image, "image", true)?;
+/// Reports missing or incorrectly typed runtime paths or a missing section.
+pub fn validate_assets(config: &Config) -> Result<(), GondolinError> {
+    let assets = task_assets(config)?;
+    resolve_assets(&assets.sdk, &assets.image)?;
     Ok(())
 }
 
@@ -182,24 +214,18 @@ pub fn validate_assets(assets: &Gondolin) -> Result<(), GondolinError> {
 ///
 /// Reports incompatible settings, unsafe state or a failed login process.
 pub fn login(config: &Config, sdk: &Path, image: &Path) -> Result<(), CommandError> {
-    if config.limits.swap_gib.is_some_and(|swap| swap != 0) || config.limits.pids.is_some() {
-        return Err(GondolinError::UnsupportedSettings.into());
-    }
-    let sdk = resolve(sdk, "SDK", false)?;
-    let image = resolve(image, "image", true)?;
+    check_resource_limits(config)?;
+    let (sdk, image) = resolve_assets(sdk, image)?;
     let project = config
         .workspace
         .directory
         .as_deref()
         .map(|path| resolve(path, "workspace", true))
         .transpose()?;
-    let (disk, _lock) = persistent_disk(
-        config,
-        &image,
-        project.as_deref(),
-        &[],
-        Some(config.agent.name()),
-    )?;
+    let project = project.as_deref();
+    let state = checked_state_path(config, &image, project, &[])?;
+    let (disk, _lock) =
+        persistent_disk(&state, config, &image, project, Some(config.agent.name()))?;
     let command = std::iter::once(config.agent.name())
         .chain(config.agent.login_args().iter().copied())
         .map(str::to_owned)
@@ -225,20 +251,31 @@ pub fn login(config: &Config, sdk: &Path, image: &Path) -> Result<(), CommandErr
     Ok(())
 }
 
+/// Reject resource settings the Gondolin backend cannot apply.
+///
+/// # Errors
+///
+/// Reports a nonzero swap limit or a configured process limit.
+fn check_resource_limits(config: &Config) -> Result<(), GondolinError> {
+    if config.limits.swap_gib.is_some_and(|swap| swap != 0) || config.limits.pids.is_some() {
+        return Err(GondolinError::UnsupportedSettings);
+    }
+    Ok(())
+}
+
 /// Select and lock a private disk using the task, image and workspace identity.
 ///
 /// # Errors
 ///
-/// Reports overlapping shares, unsafe directory metadata and competing runs.
+/// Reports unsafe directory metadata and competing runs.
 fn persistent_disk(
+    state: &Path,
     config: &Config,
     image: &Path,
     project: Option<&Path>,
-    references: &[(String, PathBuf)],
     login_provider: Option<&str>,
 ) -> Result<(PathBuf, rustix::fd::OwnedFd), GondolinError> {
-    let state = checked_state_path(config, image, project, references)?;
-    ensure_private_directory(&state)?;
+    ensure_private_directory(state)?;
     let mut hash = Sha256::new();
     if let Some(provider) = login_provider {
         hash.update(b"login\0");
@@ -325,6 +362,15 @@ fn mount_path(path: &Path, kind: &'static str) -> Result<PathBuf, CommandError> 
     let path = resolve(path, kind, true)?;
     check_tree(&path)?;
     Ok(path)
+}
+
+/// Resolve the SDK file and guest image directory.
+///
+/// # Errors
+///
+/// Reports missing paths and mismatched file types.
+fn resolve_assets(sdk: &Path, image: &Path) -> Result<(PathBuf, PathBuf), GondolinError> {
+    Ok((resolve(sdk, "SDK", false)?, resolve(image, "image", true)?))
 }
 
 /// Resolve an operator-supplied SDK or image and confirm its type.

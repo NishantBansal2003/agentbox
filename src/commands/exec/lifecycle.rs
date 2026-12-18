@@ -1,12 +1,12 @@
 //! Persist Gondolin launch plans and manage detached VM workers.
 
 use super::{
-    Background, GondolinError, Request, checked_state_path, ensure_private_directory, lock_path,
-    mount_path, persistent_disk, resolve, run,
+    Background, GondolinError, Request, check_resource_limits, checked_state_path,
+    ensure_private_directory, lock_path, persistent_disk, resolve, run, task_assets,
 };
 use crate::agent::Agent;
 use crate::commands::{CHECK_AUTH_COMMAND, CommandError};
-use crate::config::{Config, WorkspaceMode};
+use crate::config::Config;
 use crate::runner::{LogEvent, SUPERVISE_COMMAND, SessionMode};
 use crate::sandbox::{SUBSCRIPTION_ENV, check_tree};
 use clap::Args;
@@ -47,35 +47,13 @@ struct Status {
 /// # Errors
 /// Reports invalid VM settings, insecure mounts and worker startup failures.
 pub fn start(config: &Config) -> Result<(), CommandError> {
-    if config.limits.swap_gib.is_some_and(|swap| swap != 0) || config.limits.pids.is_some() {
-        return Err(GondolinError::UnsupportedSettings.into());
-    }
-    let assets = config
-        .gondolin
-        .as_ref()
-        .ok_or_else(|| error("set [gondolin] sdk and image in run.toml"))?;
-    let sdk = resolve(&assets.sdk, "SDK", false)?;
-    let image = resolve(&assets.image, "image", true)?;
-    let project = config
-        .workspace
-        .directory
-        .as_deref()
-        .map(|path| mount_path(path, "workspace"))
-        .transpose()?;
-    let references = config
-        .workspace
-        .references
-        .iter()
-        .map(|reference| {
-            Ok((
-                reference.name.clone(),
-                mount_path(&reference.directory, "reference")?,
-            ))
-        })
-        .collect::<Result<Vec<_>, CommandError>>()?;
-    let state = checked_state_path(config, &image, project.as_deref(), &references)?;
-    ensure_private_directory(&state)?;
-    let state = state.join("run");
+    check_resource_limits(config)?;
+    let assets = task_assets(config)?;
+    let mut request = Request::task(config, &assets.sdk, &assets.image, supervisor_args(config))?;
+    let project = request.project();
+    let private_state = checked_state_path(config, &request.image, project, &request.references)?;
+    ensure_private_directory(&private_state)?;
+    let state = private_state.join("run");
     ensure_private_directory(&state)?;
     let _transition = lock_path(&state.join("transition.lock"))?;
     if active(&state)? {
@@ -85,10 +63,10 @@ pub fn start(config: &Config) -> Result<(), CommandError> {
         return Err(error("task already has a retained run; use resume").into());
     }
     let (disk, disk_lock) = persistent_disk(
+        &private_state,
         config,
-        &image,
-        project.as_deref(),
-        &references,
+        &request.image,
+        project,
         Some(config.agent.name()),
     )?;
     let control = state.join("control");
@@ -101,31 +79,15 @@ pub fn start(config: &Config) -> Result<(), CommandError> {
     fs::copy(&config.prompt, control.join("PROMPT.md")).map_err(GondolinError::State)?;
     fs::create_dir_all(&config.output_dir).map_err(GondolinError::State)?;
     check_tree(&config.output_dir)?;
-    let (source, checkout) = match config.workspace.mode {
-        WorkspaceMode::Copy => (project, None),
-        WorkspaceMode::Host => (None, project),
-    };
-    let request = Request {
-        sdk,
-        image,
-        command: supervisor_args(config),
-        output: Some(config.output_dir.clone()),
-        source,
-        checkout,
-        disk: Some(disk),
-        references,
-        memory_gib: config.limits.memory_gib.map(std::num::NonZeroU16::get),
-        cpus: config.limits.cpus.map(std::num::NonZeroU16::get),
-        login_environment: None,
-        background: Some(Background {
-            state: state.clone(),
-            control,
-            model: config.model.clone(),
-            effort: config.effort.clone(),
-            nested_kvm: config.devices.kvm,
-            kernel_args: assets.kernel_args.clone(),
-        }),
-    };
+    request.disk = Some(disk);
+    request.background = Some(Background {
+        state: state.clone(),
+        control,
+        model: config.model.clone(),
+        effort: config.effort.clone(),
+        nested_kvm: config.devices.kvm,
+        kernel_args: assets.kernel_args.clone(),
+    });
     write_json(&state.join("launch.json"), &request)?;
     register(config.canonical_task_dir())?;
     drop(disk_lock);

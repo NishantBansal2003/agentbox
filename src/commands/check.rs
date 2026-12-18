@@ -24,10 +24,7 @@ impl CheckArgs {
     /// Panics if stdout cannot be written.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
-        let assets = config.gondolin.as_ref().ok_or_else(|| {
-            exec::GondolinError::Lifecycle("set [gondolin] sdk and image in run.toml".into())
-        })?;
-        exec::validate_assets(assets)?;
+        exec::validate_assets(&config)?;
         println!("run configuration is valid");
         Ok(())
     }

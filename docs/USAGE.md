@@ -1,100 +1,90 @@
 # Using Agentbox
 
-Agentbox runs one Claude Code or Codex task in a local Gondolin VM.
-Keep its instructions in `PROMPT.md` and configure the VM and host
-shares in `run.toml`.
+## Setup
 
-## Install and prepare a guest
+You need Linux, Rust, Node.js, QEMU, and access to `/dev/kvm`. Run
+`cargo install --locked --path .` from the Agentbox checkout. In a tools
+directory, run `npm install @earendil-works/gondolin@0.14.0`.
 
-Install the Rust toolchain, Node.js, QEMU/KVM, and the Gondolin 0.14.0
-SDK on Linux. Build Agentbox with `cargo build --release --locked`.
-Install the SDK in a dedicated tools directory with
-`npm install @earendil-works/gondolin@0.14.0`.
+Prepare a Gondolin guest image with Claude Code or Codex, a shell, Git, and CA
+certificates. The image must support your Agentbox binary's architecture and
+libc. Install task tools in the image or let the agent install them.
+[Gondolin image guide](https://earendil-works.github.io/gondolin/custom-images/)
 
-Prepare local Gondolin guest assets with the agent CLI, Git, shell,
-CA certificates and any task tools installed. The assets include a
-kernel, initramfs and root filesystem. The guest must be compatible
-with the Agentbox binary because the supervisor runs inside the guest.
-Use a glibc guest with a compatible library version for a glibc build,
-or build Agentbox for Linux musl. See Gondolin's
-[custom image guide](https://earendil-works.github.io/gondolin/custom-images/).
+## Create and run a task
 
-Set `gondolin.sdk` to the installed SDK's `dist/src/index.js` and
-`gondolin.image` to the local guest asset directory. Treat both paths
-as trusted operator inputs. Install task tooling inside the VM rather
-than exporting host sockets or broad directories.
+Copy the [example task](example/) to a new directory. In `PROMPT.md`, tell
+the agent what to do, what to save in `$AGENTBOX_OUT`, and when to write
+`$AGENTBOX_OUT/DONE`. Use `$AGENTBOX_OUT/BLOCKERS.md` for blockers you want
+to see in `agentbox health`.
 
-## Run a task
-
-Copy the [example files](example/) into a task directory. Keep
-`PROMPT.md` focused on the work. Edit `run.toml` to choose the agent,
-its model and optional reasoning effort, workspace, references and VM.
+In `run.toml`, choose `agent = "claude"` or `agent = "codex"`, with optional
+`model` and `effort` settings. Set `gondolin.sdk` to the installed SDK's
+`dist/src/index.js` and `gondolin.image` to the guest asset directory.
+Manifest paths can be absolute or relative to the task directory.
 
 ```sh
 agentbox check ./my-task
 agentbox login ./my-task
 agentbox start ./my-task
 agentbox logs --follow ./my-task
-agentbox health ./my-task --json
-agentbox dashboard ./my-task
 ```
 
-`login` opens the provider's subscription sign-in in a VM without task
-shares. `start` runs the supervisor in the background. `stop` closes the
-VM, retaining its disk and output. `resume` launches the retained
-settings and gives the supervisor a new attempt budget.
+`check` validates settings and paths. `login` signs in to your subscription
+in a private VM without task shares. It accepts `--vm-sdk` and `--vm-image`
+together as overrides. `start` works in the background.
+
+Use `agentbox health ./my-task` for status and blockers. Add `--json` for
+scripts. Run `agentbox dashboard ./my-task` and open `http://127.0.0.1:8765`.
+Omit the task to see all retained runs.
+
+## Choose what the VM can access
+
+| Setting or file | What the agent sees |
+| --- | --- |
+| `workspace.path` with `workspace.mode = "copy"` (default) | A private copy at `/workspace/project`. Omit the path to start with an empty workspace. |
+| `workspace.path` with `workspace.mode = "host"` | A writable host checkout at `/workspace/project`. Edits and commits reach the host. |
+| `[workspace.references]` | Named read-only directories under `/refs`. |
+| `PROMPT.md` | A read-only copy at `/PROMPT.md`. |
+| `out/` | The writable results directory on the host, available as `$AGENTBOX_OUT`. |
+
+The agent can run guest commands without approval prompts. In host mode, use
+a dedicated standalone Git checkout. Agentbox hides its `.git/config` and
+`.git/hooks`. Share only files and Git history you want the agent to see.
+Host credentials and runtime sockets stay outside the VM.
+Gondolin mediates HTTP and HTTPS and blocks host-local destinations by default.
+
+Use `limits.memory_gib` and `limits.cpus` to size the VM. Leave `swap_gib` and
+`pids` unset. For a background task that needs nested virtualization, set
+`devices.kvm = true` on a host that supports it. To pass extra kernel arguments,
+set `gondolin.kernel_args`.
+
+## Stop, resume, and collect results
 
 ```sh
 agentbox stop ./my-task
 agentbox resume ./my-task
 ```
 
-The supervisor can reuse recorded provider sessions when
-`recovery.resume_session` is enabled. It retries failed turns, waits
-through reported quota resets, and finishes when `out/DONE` exists.
-`agentbox dashboard` lists retained runs on `127.0.0.1:8765`.
+Agentbox retries failed turns and waits through reported quota resets. Each
+start or resume defaults to eight attempts with a one-hour timeout per turn
+and reuses the recorded agent conversation. Adjust these under
+`[recovery]` with `attempts`, `timeout_seconds`, and `resume_session`.
 
-## Files and access
+`stop` keeps the disk and output. `resume` uses the original launch settings
+and a fresh attempt budget. If sign-in expires, run `login` before resuming.
+`out/DONE` marks a completed run.
 
-| Host input | Guest access |
-| --- | --- |
-| `PROMPT.md` | Read-only copy at `/PROMPT.md` |
-| `workspace.path` in copy mode | Read-only seed for private `/workspace/project` |
-| `workspace.path` in host mode | Writable working tree and Git refs at `/workspace/project` |
-| `workspace.references` | Read-only directories at `/refs/<name>` |
-| `task_dir/out` | Writable output at `/workspace/out` |
+Review `out/` and any edits in the host checkout. Use a new task directory
+to change launch settings. Keep the guest image and `.agentbox-gondolin/`
+for resume and private workspace edits.
 
-Use a clean standalone checkout for host mode. Agentbox masks its
-host `.git/config` and `.git/hooks`; commits and edits in the guest
-reach the checkout. Share only directories whose contents are safe
-to give the task, including existing files and Git history.
+## Run a command in the VM
 
-Gondolin mediates HTTP and HTTPS and blocks host-local destinations
-by default. Agentbox starts it with a private host process environment
-and exposes the declared directories only. Provider auth and session
-state live on the private VM disk. Desktop Git, SSH, cloud credentials
-and host runtime sockets stay outside the guest.
-
-## Resources and storage
-
-Set `limits.memory_gib` and `limits.cpus` for VM sizing. A nonzero
-`swap_gib` and `pids` are currently unsupported for Gondolin tasks and
-produce a configuration error when launching. Enable `devices.kvm` if
-a task VM needs nested virtualization and the Linux host supports it.
-Supply additional guest boot settings with `gondolin.kernel_args`.
-
-Keep the guest assets unchanged while a retained disk refers to them.
-Agentbox stores retained data under `task_dir/.agentbox-gondolin`.
-To apply a changed launch configuration, use a new task directory.
-After stopping a VM, preserve the artifacts and private state you need
-before discarding the retained run directory.
-
-## Run an operator-supplied command
-
-`exec` runs a foreground command in a fresh VM with the configured
-workspace settings. `--persist` keeps a separate private guest disk
-between commands. Manual commands use `/data/refs` for references
-and receive `AGENTBOX_OUT` for the host-visible output directory.
+`exec` runs a foreground command with the configured workspace and returns its
+exit status. Add `--persist` to keep a separate private disk across `exec` calls.
+Use `/data/refs` for references and `$AGENTBOX_OUT` for results. Use a background
+task when you need nested KVM.
 
 ```sh
 agentbox exec --sdk "$GONDOLIN_SDK" --image "$GONDOLIN_IMAGE" ./my-task -- git status

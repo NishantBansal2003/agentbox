@@ -1,20 +1,12 @@
 # Agentbox
 
-Agentbox runs Claude Code and Codex in local Gondolin VMs. Keep
-instructions and results in a task directory. Use a private workspace
-for isolated edits or a dedicated host checkout for live edits and commits.
+Agentbox runs Claude Code or Codex in a local VM. Give it a task, a workspace, and
+the files it needs. It works in the background and keeps its progress so you can
+review the results or resume an interrupted run.
 
-- **Isolation** — Read-only references, explicit writable shares, VM
-  resource settings, and private subscription credentials.
-- **Recovery** — Stop and resume a task on its retained disk. Reuse
-  provider sessions and recover from failed turns and quota limits.
-- **Monitoring** — Use the local dashboard, health report and retained logs.
-- **Review** — Read results in the task directory or open the build
-  checkout on the host.
+Use it for work that can run unattended, such as following a build plan, making
+and testing changes in a checkout, or reviewing a codebase and writing a report.
+Keep edits private to the VM or let the agent work in a dedicated host checkout.
 
-[Usage guide](docs/USAGE.md) · [Example task](docs/example/) · [Contributing](AGENTS.md) · [MIT License](LICENSE)
-
-The Rust CLI validates input and manages the task lifecycle. A small
-Node.js bridge calls the Gondolin SDK and runs the supervisor inside
-the guest. Tests cover CLI lifecycle, provider recovery and the guest
-boundary with disposable fixtures.
+[Usage](docs/USAGE.md) · [Example task](docs/example/) ·
+[Contributing](AGENTS.md) · [License](LICENSE)
