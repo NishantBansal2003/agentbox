@@ -210,6 +210,9 @@ impl Sandbox {
             "--env=GIT_CONFIG_VALUE_2=false",
         ]);
         self.apply_common_options(&mut docker);
+        if self.config.devices.kvm {
+            docker.arg("--device=/dev/kvm:/dev/kvm:rw");
+        }
         let volume = &self.volume;
         let output_dir = &self.config.output_dir;
         let source = mount_source(output_dir)?;

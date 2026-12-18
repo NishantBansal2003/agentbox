@@ -45,6 +45,10 @@ agent = "claude"
 # Process and thread limit (positive integer).
 # pids = 4096
 
+# [devices]
+# Allow read and write access to the host's /dev/kvm during task execution.
+# kvm = false
+
 # [recovery]
 # If this table is omitted, the three values below are used. If it is present,
 # attempts and timeout_seconds are required and must be positive integers.

@@ -30,6 +30,8 @@ pub struct Config {
     pub recovery: Recovery,
     /// Resource limits for the sandbox.
     pub limits: Limits,
+    /// Host devices explicitly allowed for task execution.
+    pub devices: Devices,
 }
 
 /// User-supplied TOML before paths and provider settings are validated.
@@ -47,6 +49,8 @@ struct Manifest {
     recovery: Recovery,
     #[serde(default)]
     limits: Limits,
+    #[serde(default)]
+    devices: Devices,
 }
 
 /// Workspace paths as written in the manifest, with the project optional.
@@ -114,6 +118,15 @@ pub struct Limits {
     pub cpus: Option<NonZeroU16>,
     /// Maximum number of tasks, including threads.
     pub pids: Option<NonZeroU32>,
+}
+
+/// Host devices a task can use.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Devices {
+    /// Allow the task to open the host KVM device.
+    #[serde(default)]
+    pub kvm: bool,
 }
 
 /// Settings or paths that prevent a task from being started safely.
@@ -230,6 +243,7 @@ impl Config {
             prompt,
             recovery: config.recovery,
             limits: config.limits,
+            devices: config.devices,
         })
     }
 
@@ -443,6 +457,7 @@ mod tests {
             format!("extra = true\n{VALID}"),
             format!("{VALID}\nextra = true"),
             format!("{VALID}\n[limits]\nextra = 1"),
+            format!("{VALID}\n[devices]\nextra = true"),
             format!("{VALID}\n[recovery]\nattempts = 1\ntimeout_seconds = 5\nextra = true"),
         ] {
             assert_parse_error(task_fixture.path(), &manifest, "unknown field `extra`");

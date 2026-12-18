@@ -228,6 +228,13 @@ See the [sample configuration](example/run.toml) for reference
 mounts, resource limits, and recovery settings. Each start or resume
 gets a fresh attempt budget.
 
+For tasks that run local virtual machines, set `kvm = true` under
+`[devices]`. The task image must contain the VM tooling, and the Docker
+daemon must be able to pass through the host's `/dev/kvm` device. This
+setting grants read and write access to KVM during task execution.
+The login container has no KVM access. To change the setting on a
+retained run, remove the stopped container and use `start` again.
+
 Recovery uses a read-only mount of the Agentbox executable. A resume
 uses the command stored in the existing container, so keep a compatible
 Agentbox executable at the same path. Use an image compatible with its

@@ -60,6 +60,57 @@ fn login_uses_subscription_without_host_bind_mounts() {
 }
 
 #[test]
+fn start_exposes_kvm_only_when_enabled() {
+    let home = setup();
+    record_docker(home.path());
+    for (setting, expected) in [
+        ("", false),
+        ("\n[devices]\nkvm = false", false),
+        ("\n[devices]\nkvm = true", true),
+    ] {
+        fs::write(
+            home.path().join("run/run.toml"),
+            format!("{VALID}{setting}"),
+        )
+        .unwrap();
+        let output = run_agentbox(&home, &["start", "run"]);
+        assert_eq!(output.status.code(), Some(17), "{setting}: {output:?}");
+        let args = String::from_utf8(output.stdout).unwrap();
+        let devices: Vec<_> = args
+            .lines()
+            .filter(|arg| arg.starts_with("--device"))
+            .collect();
+        assert_eq!(
+            devices,
+            if expected {
+                &["--device=/dev/kvm:/dev/kvm:rw"][..]
+            } else {
+                &[]
+            },
+            "{setting}"
+        );
+        assert!(args.contains("--cap-drop=ALL\n"));
+        assert!(args.contains("--security-opt=no-new-privileges\n"));
+        assert!(!args.contains("--privileged\n"));
+    }
+}
+
+#[test]
+fn login_does_not_expose_kvm() {
+    let home = setup();
+    record_docker(home.path());
+    fs::write(
+        home.path().join("run/run.toml"),
+        format!("{VALID}\n[devices]\nkvm = true"),
+    )
+    .unwrap();
+    let output = run_agentbox(&home, &["login", "run"]);
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    let args = String::from_utf8(output.stdout).unwrap();
+    assert!(!args.contains("--device="), "{args}");
+}
+
+#[test]
 fn start_empty_workspace_uses_bridge_network_without_a_proxy() {
     let home = setup();
     record_docker(home.path());
