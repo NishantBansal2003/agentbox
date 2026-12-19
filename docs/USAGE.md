@@ -48,6 +48,12 @@ Omit the task to see all retained runs.
 | `PROMPT.md` | A read-only copy at `/PROMPT.md`. |
 | `out/` | The writable results directory on the host, available as `$AGENTBOX_OUT`. |
 
+The agent can write to the host in only two places: `out/` and, in host mode,
+the checkout. Both show the agent's changes on the host as they happen. Treat
+their contents as untrusted until you review them. `out/` must not overlap the
+workspace, a reference, or `PROMPT.md`. Everything else the agent writes stays
+on the task's private VM disk.
+
 The agent can run guest commands without approval prompts. In host mode, use
 a dedicated standalone Git checkout. Agentbox hides its `.git/config` and
 `.git/hooks`. Share only files and Git history you want the agent to see.
