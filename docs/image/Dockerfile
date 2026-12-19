@@ -5,7 +5,8 @@ FROM debian:trixie-slim
 ENV DEBIAN_FRONTEND=noninteractive
 # kmod and e2fsprogs let the guest load kernel modules and grow its disk.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git bash jq ripgrep procps kmod e2fsprogs iproute2 \
+      ca-certificates curl wget git bash jq ripgrep procps kmod e2fsprogs \
+      iproute2 \
       build-essential pkg-config python3 nodejs npm \
       docker.io docker-cli docker-buildx iptables \
       golang-go openjdk-21-jdk-headless maven \
