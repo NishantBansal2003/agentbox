@@ -64,6 +64,7 @@ input = "input"
 
   assert.equal(await run(join(fixture, 'copy'), `
       set -eu
+      case ":$PATH:" in *:/usr/local/bin:*) ;; *) exit 14 ;; esac
       test "$(cat reference)" = 'read-only input'
       echo changed > reference
       cat reference > "$AGENTBOX_OUT/result"

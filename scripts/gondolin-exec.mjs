@@ -72,7 +72,6 @@ try {
   const prepare = request.login_environment !== null ? `
     ${request.login_environment}
     export HOME=/var/lib/agentbox/auth
-    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     mkdir -m 700 -p "$HOME"
     cd /tmp
   ` : request.checkout !== null ? 'cd /data/project' : `
@@ -92,7 +91,6 @@ try {
   // project, references, and output across both workspace modes.
   const backgroundSetup = request.background ? `
     export HOME=/var/lib/agentbox/auth
-    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     mkdir -m 700 -p "$HOME"
     mkdir -p /workspace
     ln -sfn /data/out /workspace/out
@@ -101,9 +99,11 @@ try {
     ln -sfn /data/control/PROMPT.md /PROMPT.md
     cd /workspace/project
   ` : '';
-  // The shell takes 'agentbox' as $0. Pass the command through "$@" to preserve
-  // its argument boundaries.
-  const command = ['/bin/sh', '-ec', `${prepare}\n${backgroundSetup}\nexec "$@"`, 'agentbox', ...request.command];
+  // Every command gets the usual tool directories, since Gondolin's default
+  // PATH omits /usr/local. The shell takes 'agentbox' as $0. Pass the command
+  // through "$@" to preserve its argument boundaries.
+  const path = 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+  const command = ['/bin/sh', '-ec', `${path}\n${prepare}\n${backgroundSetup}\nexec "$@"`, 'agentbox', ...request.command];
   const options = { signal: abort.signal };
   // Attach a terminal for interactive login. Stream other commands directly.
   const result = request.login_environment !== null && process.stdin.isTTY && process.stdout.isTTY
