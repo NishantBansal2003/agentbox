@@ -11,6 +11,28 @@ certificates. The image must support your Agentbox binary's architecture and
 libc. Install task tools in the image or let the agent install them.
 [Gondolin image guide](https://earendil-works.github.io/gondolin/custom-images/)
 
+### Build the bundled image
+
+[`image/`](image/) builds an x86-64 Debian guest with Claude Code, Codex,
+Docker, Go, Rust, JDK 21, Maven, Node.js and build tools. Building needs
+Docker, `lz4` and `mkfs.ext4` on the host. From the Agentbox checkout, run:
+
+```sh
+docker build -t agentbox-guest docs/image
+npx gondolin build --config docs/image/build.json --output ~/agentbox-guest
+```
+
+Run `npx` from the tools directory or use the SDK's `gondolin` binary. Set
+`gondolin.image` to the output directory and `limits.disk_gib` to the space
+the task needs.
+
+At boot the image loads kernel modules for Docker and, when a background task
+sets `devices.kvm = true`, creates `/dev/kvm`. The agent starts `dockerd`
+itself. Gondolin intercepts HTTPS with its own certificate authority, which the
+guest trusts but containers do not. Give containers the guest's
+`/etc/ssl/certs/ca-certificates.crt`, for example as a read-only volume or a
+build mount.
+
 ## Create and run a task
 
 Copy the [example task](example/) to a new directory. In `PROMPT.md`, tell

@@ -1,0 +1,8 @@
+{
+  "arch": "x86_64",
+  "distro": "alpine",
+  "alpine": { "version": "3.23.7" },
+  "oci": { "image": "agentbox-guest", "runtime": "docker", "pullPolicy": "never" },
+  "env": { "RUSTUP_HOME": "/usr/local/rustup", "CARGO_HOME": "/usr/local/cargo" },
+  "init": { "rootfsInitExtra": "init-extra.sh" }
+}
