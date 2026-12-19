@@ -117,16 +117,16 @@ pub struct Reference {
     pub directory: PathBuf,
 }
 
-/// Per-start retry budget and provider session policy.
+/// Per-start retry budget and provider session policy. Omitted keys take
+/// their values from `Recovery::default()`.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Recovery {
     /// Turn budget per start or manual resume. Quota retries keep their turn.
     pub attempts: NonZeroU16,
     /// Wall-clock budget for each individual invocation.
     pub timeout_seconds: NonZeroU32,
     /// Reuse the saved provider session across turns and manual resumes.
-    #[serde(default)]
     pub resume_session: bool,
 }
 
@@ -387,7 +387,7 @@ impl Workspace {
 }
 
 impl Default for Recovery {
-    /// Enable session reuse and set the budget for an omitted recovery table.
+    /// Enable session reuse and set the budget for omitted recovery keys.
     fn default() -> Self {
         // Const evaluation enforces positive built-in limits.
         const ATTEMPTS: NonZeroU16 = NonZeroU16::new(8).expect("nonzero attempt budget");
@@ -536,6 +536,41 @@ mod tests {
             assert!(
                 matches!(error, ConfigError::Parse { .. }),
                 "{manifest:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_partial_recovery_keeps_defaults() {
+        let task_fixture = create_task_fixture();
+        let defaults = Recovery::default();
+        for (recovery, attempts, timeout, resume_session) in [
+            (
+                "",
+                defaults.attempts.get(),
+                defaults.timeout_seconds.get(),
+                true,
+            ),
+            ("attempts = 3", 3, defaults.timeout_seconds.get(), true),
+            ("timeout_seconds = 9", defaults.attempts.get(), 9, true),
+            ("attempts = 3\ntimeout_seconds = 9", 3, 9, true),
+            (
+                "resume_session = false",
+                defaults.attempts.get(),
+                defaults.timeout_seconds.get(),
+                false,
+            ),
+        ] {
+            let manifest = format!("{VALID}\n[recovery]\n{recovery}");
+            let config = check_manifest(task_fixture.path(), &manifest).unwrap();
+            assert_eq!(
+                (
+                    config.recovery.attempts.get(),
+                    config.recovery.timeout_seconds.get(),
+                    config.recovery.resume_session
+                ),
+                (attempts, timeout, resume_session),
+                "{recovery:?}"
             );
         }
     }
