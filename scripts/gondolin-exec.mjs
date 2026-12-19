@@ -63,7 +63,10 @@ try {
     sandbox.rootDiskPath = request.disk;
     sandbox.rootDiskFormat = 'raw';
   }
-  vm = await VM.create({ sandbox, vfs: { mounts } });
+  // Gondolin grows a smaller disk with qemu-img, then runs resize2fs in the
+  // guest. It never shrinks a disk.
+  const rootfs = request.disk_gib === null ? undefined : { size: `${request.disk_gib}G` };
+  vm = await VM.create({ sandbox, rootfs, vfs: { mounts } });
   // Login uses the private home. Tasks work in the live checkout or seed a
   // private project once. Stage the seed so a failed copy can be retried.
   const prepare = request.login_environment !== null ? `

@@ -60,6 +60,12 @@ a dedicated standalone Git checkout. Agentbox hides its `.git/config` and
 Host credentials and runtime sockets stay outside the VM.
 Gondolin mediates HTTP and HTTPS and blocks host-local destinations by default.
 
+Each task's VM disk starts as a copy of the guest image's `rootfs.ext4`. Set
+`limits.disk_gib` to grow it for downloads, builds and caches. Growing needs
+`qemu-img` on the host and `resize2fs` in the image, and a disk never
+shrinks. Guest `/tmp` is a memory-backed filesystem limited to half of the
+VM's memory.
+
 Use `limits.memory_gib` and `limits.cpus` to size the VM. Leave `swap_gib` and
 `pids` unset. For a background task that needs nested virtualization, set
 `devices.kvm = true` on a host that supports it. To pass extra kernel arguments,

@@ -26,6 +26,8 @@ struct Request {
     references: Vec<(String, PathBuf)>,
     /// RAM in GiB forwarded from the manifest.
     memory_gib: Option<u16>,
+    /// Minimum root disk size in GiB forwarded from the manifest.
+    disk_gib: Option<u16>,
     /// Virtual CPU count forwarded from the manifest.
     cpus: Option<u16>,
     /// Host disk path present only when exec is asked to persist.
@@ -57,7 +59,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
         fs::write(
             root.join("run/run.toml"),
             format!(
-                "agent = 'codex'\n[workspace]\npath = 'project'\nmode = '{mode}'\nreferences.docs = '../docs'\n[limits]\nmemory_gib = 2\ncpus = 1\n"
+                "agent = 'codex'\n[workspace]\npath = 'project'\nmode = '{mode}'\nreferences.docs = '../docs'\n[limits]\nmemory_gib = 2\ndisk_gib = 20\ncpus = 1\n"
             ),
         )
         .unwrap();
@@ -78,6 +80,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
             "{mode}"
         );
         assert_eq!(request.memory_gib, Some(2), "{mode}");
+        assert_eq!(request.disk_gib, Some(20), "{mode}");
         assert_eq!(request.cpus, Some(1), "{mode}");
         assert_eq!(request.disk, None, "{mode}");
     }
@@ -248,6 +251,8 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
         references: Vec<(String, PathBuf)>,
         /// Root disk used to retain credentials.
         disk: Option<PathBuf>,
+        /// Minimum root disk size in GiB forwarded from the manifest.
+        disk_gib: Option<u16>,
         /// Shell prelude selecting the subscription environment.
         login_environment: Option<String>,
     }
@@ -258,7 +263,7 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
     fs::create_dir(root.join("image")).unwrap();
     fs::write(
         root.join("run/run.toml"),
-        "agent = 'codex'\nworkspace.path = 'project'\n[limits]\nmemory_gib = 2\nswap_gib = 0\n",
+        "agent = 'codex'\nworkspace.path = 'project'\n[limits]\nmemory_gib = 2\nswap_gib = 0\ndisk_gib = 20\n",
     )
     .unwrap();
     let node = root.join("node");
@@ -293,6 +298,7 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
             .unwrap()
             .starts_with(root.join("run/.agentbox-gondolin"))
     );
+    assert_eq!(request.disk_gib, Some(20));
     assert!(
         request
             .login_environment

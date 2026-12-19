@@ -121,6 +121,8 @@ struct Request {
     references: Vec<(String, PathBuf)>,
     /// Guest RAM in GiB, or Gondolin's default when absent.
     memory_gib: Option<u16>,
+    /// Minimum root disk size in GiB, or the image's size when absent.
+    disk_gib: Option<u16>,
     /// Number of guest virtual CPUs, or Gondolin's default when absent.
     cpus: Option<u16>,
     /// Shell prelude for subscription login. Its presence selects the login
@@ -193,6 +195,7 @@ impl Request {
             disk: None,
             references,
             memory_gib: config.limits.memory_gib.map(std::num::NonZeroU16::get),
+            disk_gib: config.limits.disk_gib.map(std::num::NonZeroU16::get),
             cpus: config.limits.cpus.map(std::num::NonZeroU16::get),
             login_environment: None,
             background: None,
@@ -288,6 +291,7 @@ pub fn login(config: &Config, sdk: &Path, image: &Path) -> Result<(), CommandErr
         disk: Some(disk),
         references: Vec::new(),
         memory_gib: config.limits.memory_gib.map(std::num::NonZeroU16::get),
+        disk_gib: config.limits.disk_gib.map(std::num::NonZeroU16::get),
         cpus: config.limits.cpus.map(std::num::NonZeroU16::get),
         login_environment: Some(SUBSCRIPTION_ENV.to_owned()),
         background: None,

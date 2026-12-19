@@ -17,6 +17,7 @@ mode = "copy"
 
 # [limits]
 # memory_gib = 16
+# disk_gib = 40
 # cpus = 6
 
 # [devices]

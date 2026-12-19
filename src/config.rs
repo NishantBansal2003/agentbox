@@ -136,6 +136,8 @@ pub struct Recovery {
 pub struct Limits {
     /// Guest RAM in GiB.
     pub memory_gib: Option<NonZeroU16>,
+    /// Minimum guest root disk size in GiB. Gondolin grows smaller disks.
+    pub disk_gib: Option<NonZeroU16>,
     /// Requested swap space in GiB. Gondolin rejects nonzero values.
     pub swap_gib: Option<u16>,
     /// Number of virtual CPUs assigned to the guest.
@@ -517,6 +519,8 @@ mod tests {
             "pids = 0",
             "memory_gib = 0",
             "memory_gib = 1\nswap_gib = -1",
+            "disk_gib = 0",
+            "disk_gib = 65536",
         ] {
             let error = manifest_error(task_dir, &format!("{VALID}\n[limits]\n{limits}"));
             assert!(
