@@ -146,8 +146,8 @@ pub struct Request {
 /// Extra settings for running the Agentbox supervisor inside the guest.
 #[derive(Deserialize, Serialize)]
 pub struct Background {
-    /// Private host run directory where the bridge checks for the stop marker.
-    pub state: PathBuf,
+    /// Host file whose creation asks the bridge to stop the VM.
+    pub stop_marker: PathBuf,
     /// Host directory with the supervisor binary and prompt, mounted read-only.
     pub control: PathBuf,
     /// Provider model override forwarded through `AGENTBOX_MODEL`.

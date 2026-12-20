@@ -11,6 +11,14 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+/// Guest path where the bridge mounts the run's control directory
+/// read-only. `scripts/gondolin-exec.mjs` uses the same path.
+const GUEST_CONTROL: &str = "/data/control";
+/// Supervisor binary copied into the control directory.
+const CONTROL_BINARY: &str = "agentbox";
+/// Task prompt copied into the control directory.
+const CONTROL_PROMPT: &str = "PROMPT.md";
+
 /// Arguments for `agentbox start`.
 #[derive(Debug, Args)]
 pub struct StartArgs {
@@ -57,13 +65,13 @@ impl StartArgs {
         let control = state.control();
         vm::ensure_private_directory(&control)?;
         let binary = env::current_exe().map_err(GondolinError::State)?;
-        fs::copy(binary, control.join("agentbox")).map_err(GondolinError::State)?;
-        fs::copy(&config.prompt, control.join("PROMPT.md")).map_err(GondolinError::State)?;
+        fs::copy(binary, control.join(CONTROL_BINARY)).map_err(GondolinError::State)?;
+        fs::copy(&config.prompt, control.join(CONTROL_PROMPT)).map_err(GondolinError::State)?;
         fs::create_dir_all(&config.output_dir).map_err(GondolinError::State)?;
         vm::check_tree(&config.output_dir)?;
         request.disk = Some(disk);
         request.background = Some(Background {
-            state: state.dir().to_owned(),
+            stop_marker: state.stop_marker(),
             control,
             model: config.model.clone(),
             effort: config.effort.clone(),
@@ -88,13 +96,13 @@ fn supervisor_args(config: &Config) -> Vec<String> {
     };
     let auth = if matches!(config.agent, Agent::Claude) {
         format!(
-            "(cd /tmp && claude auth status --json) | /data/control/agentbox {CHECK_AUTH_COMMAND}\n"
+            "(cd /tmp && claude auth status --json) | {GUEST_CONTROL}/{CONTROL_BINARY} {CHECK_AUTH_COMMAND}\n"
         )
     } else {
         String::new()
     };
     let shell = format!(
-        "{SUBSCRIPTION_ENV}if [ -f \"$AGENTBOX_OUT/{DONE}\" ]; then exit 0; fi\n{auth}exec /data/control/agentbox {SUPERVISE_COMMAND} \"$@\""
+        "{SUBSCRIPTION_ENV}if [ -f \"$AGENTBOX_OUT/{DONE}\" ]; then exit 0; fi\n{auth}exec {GUEST_CONTROL}/{CONTROL_BINARY} {SUPERVISE_COMMAND} \"$@\""
     );
     let mut args = vec![
         "/bin/sh".into(),
@@ -104,7 +112,7 @@ fn supervisor_args(config: &Config) -> Vec<String> {
         recovery.attempts.to_string(),
         recovery.timeout_seconds.to_string(),
         mode.as_str().into(),
-        "/data/control/PROMPT.md".into(),
+        format!("{GUEST_CONTROL}/{CONTROL_PROMPT}"),
         config.agent.name().into(),
     ];
     args.extend(

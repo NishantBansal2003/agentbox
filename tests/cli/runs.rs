@@ -43,7 +43,8 @@ fn start_reports_unavailable_resource_limits() {
         fs::write(&manifest, format!("{without_limits}\n[limits]\n{limit}\n")).unwrap();
         assert!(
             assert_command_failure(&run_agentbox(&home, &["start", "run"]))
-                .contains("cannot apply configured swap, process limits")
+                .contains("cannot apply configured swap, process limits"),
+            "{limit}"
         );
     }
 }
@@ -129,9 +130,9 @@ request = json.loads(sys.argv[5])
 assert request["background"]["control"]
 assert request["disk"]
 assert "__supervise" in request["command"][2]
-state = pathlib.Path(request["background"]["state"])
+stop_marker = pathlib.Path(request["background"]["stop_marker"])
 print("fixture started", flush=True)
-while not (state / "stop").exists():
+while not stop_marker.exists():
     time.sleep(0.02)
 print("fixture stopped", flush=True)
 sys.exit(143)
