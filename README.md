@@ -1,12 +1,27 @@
 # Agentbox
 
-Agentbox runs Claude Code or Codex in a local VM. Give it a task, a workspace, and
-the files it needs. It works in the background and keeps its progress so you can
-review the results or resume an interrupted run.
+Agentbox runs Claude Code or Codex in a local VM, without permission prompts.
+Give it a task and a workspace, and it works in the background. You can stop
+it, resume it, and review the results when it's done.
 
-Use it for work that can run unattended, such as following a build plan, making
-and testing changes in a checkout, or reviewing a codebase and writing a report.
-Keep edits private to the VM or let the agent work in a dedicated host checkout.
+## Goal
 
-[Usage](docs/USAGE.md) · [Example task](docs/example/) ·
-[Contributing](AGENTS.md) · [License](LICENSE)
+Let agents run long tasks unattended, such as following a build plan, fixing
+and testing code, or auditing a codebase, without putting the host at risk.
+Inside the VM the agent can install and run anything. Outside it:
+
+- Your credentials and sockets never enter the VM, so the agent can't use your
+  accounts.
+- It sees only the workspace and the read-only references you share.
+- It writes only to the task's output folder, plus the checkout in host mode.
+- Network is limited to HTTP and HTTPS, and host services are blocked.
+- Memory, CPU, and disk stay within the limits you set.
+
+## Get started
+
+[Usage](docs/USAGE.md) covers setup, the guest image, and running a task. Copy
+the [example task](docs/example/) to begin your own.
+
+## License
+
+[MIT](LICENSE)
