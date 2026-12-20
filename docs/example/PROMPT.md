@@ -1,5 +1,7 @@
-Clone `<public-repository-url>` and summarize how to build the project
-and run its tests in `$AGENTBOX_OUT/REPORT.md`.
+Audit this service for security bugs, starting with authentication and
+payment handling. Confirm each finding with a test, and write the findings to
+`$AGENTBOX_OUT/REPORT.md`.
 
-Write any blocker to `$AGENTBOX_OUT/BLOCKERS.md`. Create
-`$AGENTBOX_OUT/DONE` once the report is complete.
+Keep `$AGENTBOX_OUT/PROGRESS.md` up to date as you work. Write anything that
+needs a person to `$AGENTBOX_OUT/BLOCKERS.md`. When the report is complete,
+create `$AGENTBOX_OUT/DONE`.

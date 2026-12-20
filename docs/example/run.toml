@@ -3,18 +3,18 @@ agent = "claude"
 # effort = "high"
 
 [gondolin]
-sdk = "/path/to/node_modules/@earendil-works/gondolin/dist/src/index.js"
-image = "/path/to/gondolin-guest-assets"
+sdk = "~/agentbox-tools/node_modules/@earendil-works/gondolin/dist/src/index.js"
+image = "~/agentbox-guest"
 # kernel_args = []
 
 [workspace]
-# path = "../project"
+path = "~/src/payment-service"
 # Copy is private. Host mode writes to a dedicated standalone checkout.
 mode = "copy"
 
 # [workspace.references]
-# docs = "../project-docs"
-# tools = { path = "~/tools", host_path = true }
+# plan = "~/plans/payment-retries"
+# aflpp = { path = "~/AFLplusplus", host_path = true }
 
 # [limits]
 # memory_gib = 16
