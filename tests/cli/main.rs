@@ -102,9 +102,10 @@ fn version_package_metadata() {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             output.stdout,
-            concat!("agentbox ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+            concat!("agentbox ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
+            "{flag}"
         );
-        assert_eq!(output.stderr, b"");
+        assert_eq!(output.stderr, b"", "{flag}");
     }
 }
 

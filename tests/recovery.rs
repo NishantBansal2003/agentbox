@@ -87,16 +87,16 @@ fn supervise_invalid_arguments() {
             .env("AGENTBOX_OUT", root.path().join("out"))
             .env("HOME", root.path().join("home"))
             .arg("__supervise")
-            .args(args)
+            .args(&args)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert_eq!(
-            output.stderr,
-            b"ERROR [agentbox] invalid recovery arguments\n"
+            output.stderr, b"ERROR [agentbox] invalid recovery arguments\n",
+            "{args:?}"
         );
-        assert!(!root.path().join("home").exists());
-        assert!(!root.path().join("out").exists());
+        assert!(!root.path().join("home").exists(), "{args:?}");
+        assert!(!root.path().join("out").exists(), "{args:?}");
     }
 }
 
