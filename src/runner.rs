@@ -19,6 +19,8 @@ pub use events::{LogEvent, Outcome, SupervisorEvent, TokenUsage};
 
 /// Hidden CLI entry point the sandbox uses to start the supervisor.
 pub const SUPERVISE_COMMAND: &str = "__supervise";
+/// File the agent writes in its output directory when the task is finished.
+pub const DONE: &str = "DONE";
 
 /// Failures that prevent the supervisor from returning a task exit status.
 #[derive(Debug, thiserror::Error)]
@@ -93,7 +95,7 @@ pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
 }
 
 impl Runner {
-    /// Read the supervisor settings from the internal command and container
+    /// Read the supervisor settings from the internal command and guest
     /// environment.
     ///
     /// # Errors
@@ -162,7 +164,7 @@ impl Runner {
         mut errors: impl Write + Send,
     ) -> io::Result<u8> {
         let provider_name = self.agent.name();
-        let done = self.output_dir.join("DONE");
+        let done = self.output_dir.join(DONE);
         let progress = self.output_dir.join("PROGRESS.md");
         let progress_modified_at = || {
             progress
@@ -292,14 +294,14 @@ impl Runner {
 }
 
 impl SessionMode {
-    /// Read the session mode passed by the container entry point.
+    /// Read the session mode passed by the guest entry point.
     fn parse(value: &str) -> Option<Self> {
         [Self::Fresh, Self::Resume]
             .into_iter()
             .find(|mode| mode.as_str() == value)
     }
 
-    /// Encode the session mode for the internal container command.
+    /// Encode the session mode for the internal guest command.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Fresh => "fresh",

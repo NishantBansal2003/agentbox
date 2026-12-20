@@ -1,10 +1,14 @@
-//! Show captured output from the Agentbox sandbox.
+//! Show the output a task's VM has written.
 
-use super::{CommandError, exec};
+use super::CommandError;
+use crate::runs::{POLL, RunState};
+use crate::vm::GondolinError;
 use clap::Args;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::thread;
 
-/// Arguments for viewing the sandbox output.
+/// Arguments for `agentbox logs`.
 #[derive(Debug, Args)]
 pub struct LogsArgs {
     /// Task directory used to start the sandbox.
@@ -15,12 +19,23 @@ pub struct LogsArgs {
 }
 
 impl LogsArgs {
-    /// Stream the retained VM's logs.
+    /// Stream the retained log, waiting for a running worker with `--follow`.
     ///
     /// # Errors
     ///
-    /// Returns an error if lookup fails or logs cannot be read.
+    /// Reports a missing run or input/output failures.
     pub fn execute(&self) -> Result<(), CommandError> {
-        exec::logs(&self.task_dir, self.follow)
+        let state = RunState::of_task(&self.task_dir)?;
+        let mut log = state.open_log()?;
+        let mut output = io::stdout().lock();
+        loop {
+            io::copy(&mut log, &mut output).map_err(GondolinError::State)?;
+            output.flush().map_err(GondolinError::State)?;
+            if !self.follow || !state.active()? {
+                io::copy(&mut log, &mut output).map_err(GondolinError::State)?;
+                return Ok(());
+            }
+            thread::sleep(POLL);
+        }
     }
 }

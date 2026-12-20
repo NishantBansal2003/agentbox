@@ -71,7 +71,8 @@ pub struct Gondolin {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
-    // Keep the supplied name for the diagnostic when the provider is unknown.
+    /// Agent name as written, kept as text so an unknown name can be
+    /// reported.
     agent: String,
     /// Model override as written by the user.
     model: Option<String>,
@@ -231,6 +232,8 @@ pub enum ConfigError {
     /// Reference name and path for a directory the task cannot share.
     #[error("reference {0:?} is not an accessible directory: {1}")]
     Reference(String, PathBuf),
+    /// Reference name and canonical path of a `host_path` reference that
+    /// would cover a guest system directory or an Agentbox mount.
     #[error("reference {0:?} at {path} would hide a guest system directory", path = .1.display())]
     GuestPath(String, PathBuf),
     /// The manifest sets swap without defining the guest memory size.

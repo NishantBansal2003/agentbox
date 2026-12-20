@@ -121,13 +121,17 @@ fn forward_provider_events(
             continue;
         };
         record_event(&log_event)?;
-        // Keep an earlier provider decision when a generic failure follows it.
-        // Claude reports a quota rejection with its reset time before a
-        // result message that may name no time, so keep the first one.
-        if let Some(event_outcome) = log_event.turn_outcome(unix_time_seconds())
-            && !matches!(outcome, Some(Outcome::Limited(_)))
-            && (event_outcome != Outcome::Failed || outcome.is_none())
-        {
+        let Some(event_outcome) = log_event.turn_outcome(unix_time_seconds()) else {
+            continue;
+        };
+        // A generic failure never replaces an earlier decision. Claude reports
+        // a quota rejection with its reset time before a result message that
+        // may name no time, so a later quota outcome keeps the first one. A
+        // later success still wins over a transient quota error.
+        if !matches!(
+            (outcome, event_outcome),
+            (Some(_), Outcome::Failed) | (Some(Outcome::Limited(_)), Outcome::Limited(_))
+        ) {
             outcome = Some(event_outcome);
         }
     }
@@ -167,5 +171,18 @@ mod tests {
         let outcome =
             forward_provider_events(input.as_bytes(), &mut io::sink(), || 100, |_| Ok(())).unwrap();
         assert_eq!(outcome, Some(Outcome::Limited(1120)));
+    }
+
+    #[test]
+    fn forward_provider_events_success_after_transient_limit() {
+        let input = concat!(
+            r#"{"type":"error","message":"Reconnecting... rate limit reached"}"#,
+            "\n",
+            r#"{"type":"turn.completed"}"#,
+            "\n",
+        );
+        let outcome =
+            forward_provider_events(input.as_bytes(), &mut io::sink(), || 100, |_| Ok(())).unwrap();
+        assert_eq!(outcome, Some(Outcome::Success));
     }
 }

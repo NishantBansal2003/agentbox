@@ -4,7 +4,7 @@ import { copyFile, mkdtemp, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-// Request and Background in src/commands/exec.rs define this JSON payload.
+// Request and Background in src/vm.rs define this JSON payload.
 // Rust loads the bridge with --eval and passes the JSON argument after --.
 const request = JSON.parse(process.argv[1]);
 const { VM, RealFSProvider, ReadonlyProvider, ShadowProvider, createShadowPathPredicate,

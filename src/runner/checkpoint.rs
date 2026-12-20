@@ -1,10 +1,7 @@
 //! Persist a provider session and pending quota reset between invocations.
 
 use super::events::SupervisorEvent;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -19,29 +16,15 @@ pub struct Checkpoint {
     fields: CheckpointFields,
 }
 
-/// Known checkpoint fields and opaque fields retained across updates.
-#[derive(Default, Deserialize, Serialize)]
-#[serde(from = "BTreeMap<String, Box<RawValue>>")]
+/// The saved checkpoint. A missing or invalid file starts empty.
+#[derive(Default, Deserialize, Serialize, PartialEq, Eq, Debug)]
 struct CheckpointFields {
     /// Provider conversation ID as reported in the JSON log.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session: Option<String>,
-    /// Quota deadline or explicit clear marker.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reset: Option<SavedReset>,
-    /// Original JSON for unknown keys and malformed known values.
-    #[serde(flatten)]
-    remaining: BTreeMap<String, Box<RawValue>>,
-}
-
-/// An explicit null clears a previously saved retry deadline.
-#[derive(Deserialize, Serialize, PartialEq, Eq, Debug)]
-#[serde(untagged)]
-enum SavedReset {
-    /// Earliest time to retry, in Unix seconds.
-    Until(u64),
-    /// JSON null recording that a previously saved deadline was cleared.
-    Cleared,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<Uuid>,
+    /// Earliest time to start the next turn, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset: Option<u64>,
 }
 
 impl Checkpoint {
@@ -70,12 +53,9 @@ impl Checkpoint {
         sleep: &mut impl FnMut(u64),
         output: &mut impl Write,
     ) -> io::Result<()> {
-        let Some(SavedReset::Until(until)) = self.fields.reset else {
+        let Some(until) = self.fields.reset else {
             return Ok(());
         };
-        if u32::try_from(until).is_err() {
-            return Ok(());
-        }
         if until > now {
             SupervisorEvent {
                 agentbox: "waiting_for_limit",
@@ -85,7 +65,8 @@ impl Checkpoint {
             .write(output)?;
             sleep(until - now);
         }
-        // A restart during sleep still needs the deadline.
+        // Clear the deadline only after the wait, so a restart during the
+        // sleep still honors it.
         self.set_reset(None)
     }
 
@@ -95,8 +76,7 @@ impl Checkpoint {
     ///
     /// Returns an error if the checkpoint cannot be saved.
     pub fn set_reset(&mut self, reset: Option<u64>) -> io::Result<()> {
-        self.fields.remaining.remove("reset");
-        self.fields.reset = Some(reset.map_or(SavedReset::Cleared, SavedReset::Until));
+        self.fields.reset = reset;
         self.save()
     }
 
@@ -106,18 +86,16 @@ impl Checkpoint {
     ///
     /// Returns an error if the checkpoint cannot be saved.
     pub fn record_session(&mut self, session: Option<Uuid>) -> io::Result<()> {
-        let Some(id) = session else { return Ok(()) };
-        if self.session_id() == Some(id) {
+        if session.is_none() || session == self.fields.session {
             return Ok(());
         }
-        self.fields.remaining.remove("session");
-        self.fields.session = Some(id.to_string());
+        self.fields.session = session;
         self.save()
     }
 
-    /// Return only a validated provider session ID.
+    /// Return the saved provider session ID.
     pub fn session_id(&self) -> Option<Uuid> {
-        self.fields.session.as_deref()?.parse().ok()
+        self.fields.session
     }
 
     /// Replace the checkpoint atomically so an interrupted write preserves the
@@ -135,26 +113,6 @@ impl Checkpoint {
     }
 }
 
-impl From<BTreeMap<String, Box<RawValue>>> for CheckpointFields {
-    fn from(mut remaining: BTreeMap<String, Box<RawValue>>) -> Self {
-        Self {
-            session: take_field(&mut remaining, "session"),
-            reset: take_field(&mut remaining, "reset"),
-            remaining,
-        }
-    }
-}
-
-/// Parse a known field, retaining its original JSON if the type is invalid.
-fn take_field<T: DeserializeOwned>(
-    fields: &mut BTreeMap<String, Box<RawValue>>,
-    name: &str,
-) -> Option<T> {
-    let field = serde_json::from_str(fields.get(name)?.get()).ok()?;
-    fields.remove(name);
-    Some(field)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,7 +128,7 @@ mod tests {
             .wait_for_reset(1000, &mut |_| panic!("unexpected sleep"), &mut output)
             .unwrap();
         assert_eq!(output, b"");
-        assert_eq!(fs::read_to_string(path).unwrap(), r#"{"reset":null}"#);
+        assert_eq!(fs::read_to_string(path).unwrap(), "{}");
     }
 
     #[test]
@@ -197,33 +155,47 @@ mod tests {
     }
 
     #[test]
-    fn record_session_preserves_checkpoint_fields() {
+    fn load_starts_empty_from_invalid_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
-        fs::write(&path, r#"{"reset":120,"extra":true}"#).unwrap();
-        let mut checkpoint = Checkpoint::load(path.clone()).unwrap();
-        checkpoint.record_session(Some(Uuid::nil())).unwrap();
-        let saved: CheckpointFields = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(saved.session, Some(Uuid::nil().to_string()));
-        assert_eq!(saved.reset, Some(SavedReset::Until(120)));
-        assert_eq!(saved.remaining["extra"].get(), "true");
+        for state in [
+            "",
+            "[]",
+            r#"{"session":"#,
+            r#"{"session":42}"#,
+            r#"{"reset":"soon"}"#,
+        ] {
+            fs::write(&path, state).unwrap();
+            let checkpoint = Checkpoint::load(path.clone()).unwrap();
+            assert_eq!(checkpoint.fields, CheckpointFields::default(), "{state:?}");
+        }
     }
 
     #[test]
-    fn set_reset_preserves_other_opaque_fields() {
+    fn record_session_keeps_session_when_none_is_reported() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
-        fs::write(
-            &path,
-            r#"{"session":42,"reset":"invalid","extra":{"nested":[true,null]}}"#,
-        )
-        .unwrap();
         let mut checkpoint = Checkpoint::load(path.clone()).unwrap();
-        assert_eq!(checkpoint.session_id(), None);
-        checkpoint.set_reset(Some(120)).unwrap();
+        checkpoint.record_session(Some(Uuid::nil())).unwrap();
+        checkpoint.record_session(None).unwrap();
+        let saved = Checkpoint::load(path).unwrap();
+        assert_eq!(saved.session_id(), Some(Uuid::nil()));
+    }
+
+    #[test]
+    fn record_session_keeps_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, r#"{"reset":120}"#).unwrap();
+        let mut checkpoint = Checkpoint::load(path.clone()).unwrap();
+        checkpoint.record_session(Some(Uuid::nil())).unwrap();
         let saved: CheckpointFields = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(saved.reset, Some(SavedReset::Until(120)));
-        assert_eq!(saved.remaining["session"].get(), "42");
-        assert_eq!(saved.remaining["extra"].get(), r#"{"nested":[true,null]}"#);
+        assert_eq!(
+            saved,
+            CheckpointFields {
+                session: Some(Uuid::nil()),
+                reset: Some(120),
+            }
+        );
     }
 }

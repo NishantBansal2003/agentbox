@@ -82,6 +82,26 @@ fn resume_refuses_completed_runs() {
 }
 
 #[test]
+fn resume_reports_a_launch_plan_from_another_version() {
+    let home = fixture();
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    fs::write(
+        home.path().join("run/.agentbox-gondolin/run/launch.json"),
+        "{}",
+    )
+    .unwrap();
+    let output = run_agentbox(&home, &["resume", "run"]);
+    assert!(
+        assert_command_failure(&output).starts_with(
+            "cannot read the saved launch plan; start a new task if another Agentbox \
+             version started this run:"
+        ),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn start_rejects_a_socket_in_shared_input() {
     let home = fixture();
     let _socket =

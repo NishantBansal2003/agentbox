@@ -1,7 +1,8 @@
 //! Validate run settings and paths.
 
-use super::{CommandError, exec};
+use super::CommandError;
 use crate::config::Config;
+use crate::vm;
 use clap::Args;
 use std::path::PathBuf;
 
@@ -24,7 +25,7 @@ impl CheckArgs {
     /// Panics if stdout cannot be written.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
-        exec::validate_assets(&config)?;
+        vm::validate_assets(&config)?;
         println!("run configuration is valid");
         Ok(())
     }

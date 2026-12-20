@@ -30,7 +30,7 @@ impl Agent {
     /// Use one list for parsing names and reporting accepted values.
     const ALL: [Self; 2] = [Self::Claude, Self::Codex];
 
-    /// Resolve a provider name from a manifest or container argument.
+    /// Resolve a provider name from a manifest or supervisor argument.
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|agent| agent.name() == name)
     }

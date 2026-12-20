@@ -1,6 +1,7 @@
-//! Diagnose a task's sandbox from retained evidence and live resource use.
+//! Report the status and blockers of a task's run.
 
-use super::{CommandError, exec};
+use super::CommandError;
+use crate::runs::Status;
 use clap::Args;
 use std::io;
 use std::path::PathBuf;
@@ -16,16 +17,13 @@ pub struct HealthArgs {
 }
 
 impl HealthArgs {
-    /// Write a text or JSON snapshot of the selected run's health.
+    /// Print the run's phase, activity, retry time and blockers.
     ///
     /// # Errors
     ///
-    /// Returns an error if inspection or report output fails.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the provider reset timestamp expression is invalid.
+    /// Reports a missing run or unreadable status files.
     pub fn execute(&self) -> Result<(), CommandError> {
-        exec::health(&self.task_dir, self.json, io::stdout().lock())
+        Status::read(&self.task_dir)?.write(self.json, io::stdout().lock())?;
+        Ok(())
     }
 }

@@ -282,38 +282,53 @@ impl LogEvent {
             "turn.completed" => Some(Outcome::Success),
             "result" if self.is_error != Some(true) => Some(Outcome::Success),
             "error" | "turn.failed" | "result" => {
-                let (code, message, reset) = match &self.error {
-                    Some(ProviderError::Details(error)) => (
-                        error.fields.code.as_deref(),
-                        error.fields.message.as_deref(),
-                        error.fields.resets_at,
-                    ),
-                    Some(ProviderError::Text(message)) => {
-                        (None, Some(message.as_str()), ResetTime::Missing)
-                    }
-                    Some(ProviderError::Other(_)) => (None, None, ResetTime::Missing),
-                    None => (
-                        self.code.as_deref(),
-                        match &self.message {
-                            Some(Message::Text(text)) => Some(text.as_str()),
-                            _ => None,
-                        },
-                        ResetTime::Missing,
-                    ),
-                };
-                let message = format!(
-                    "{} {} {}",
-                    code.unwrap_or_default(),
-                    message.unwrap_or_default(),
-                    self.result.as_deref().unwrap_or_default()
-                );
-                let reset = if matches!(reset, ResetTime::Missing) {
-                    self.resets_at
-                } else {
-                    reset
-                };
+                let (message, reset) = self.error_details();
                 Some(classify_provider_error(&message, reset, now))
             }
+            _ => None,
+        }
+    }
+
+    /// Join the error code, message and result text, and pick the reset
+    /// time: the error's own, else the event's top-level one.
+    fn error_details(&self) -> (String, ResetTime) {
+        let (code, message, reset) = match &self.error {
+            Some(ProviderError::Details(error)) => {
+                let fields = &error.fields;
+                (
+                    fields.code.as_deref(),
+                    fields.message.as_deref(),
+                    fields.resets_at,
+                )
+            }
+            Some(ProviderError::Text(message)) => {
+                (None, Some(message.as_str()), ResetTime::Missing)
+            }
+            Some(ProviderError::Other(_)) => (None, None, ResetTime::Missing),
+            None => (
+                self.code.as_deref(),
+                self.message_text(),
+                ResetTime::Missing,
+            ),
+        };
+        let text = format!(
+            "{} {} {}",
+            code.unwrap_or_default(),
+            message.unwrap_or_default(),
+            self.result.as_deref().unwrap_or_default()
+        );
+        let reset = if matches!(reset, ResetTime::Missing) {
+            self.resets_at
+        } else {
+            reset
+        };
+        (text, reset)
+    }
+
+    /// Return the event's message when it is plain text.
+    fn message_text(&self) -> Option<&str> {
+        match &self.message {
+            Some(Message::Text(text)) => Some(text),
             _ => None,
         }
     }
@@ -387,6 +402,7 @@ impl RateLimit {
 }
 
 impl<T> Decoded<T> {
+    /// Return the decoded value, or `None` for a malformed field.
     fn value(&self) -> Option<&T> {
         match self {
             Self::Valid(value) => Some(value),
@@ -396,6 +412,8 @@ impl<T> Decoded<T> {
 }
 
 impl ResetTime {
+    /// Return the reset as whole Unix seconds, truncating a fractional
+    /// value. A missing, null or invalid reset has no time.
     fn seconds(self) -> Option<u64> {
         match self {
             Self::Integer(seconds) => Some(seconds),

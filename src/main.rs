@@ -11,7 +11,11 @@ mod agent;
 mod commands;
 mod config;
 mod runner;
-mod sandbox;
+mod runs;
+mod vm;
+
+// Clap turns `///` comments into help text, so the parser types and hidden
+// commands use `//` comments.
 
 // Package metadata and command parsing common to every invocation.
 #[derive(Debug, Parser)]
@@ -55,7 +59,7 @@ enum Commands {
     #[command(name = CHECK_AUTH_COMMAND, hide = true, disable_help_flag = true)]
     CheckAuth(CheckAuthArgs),
     // Host entry point that owns the detached VM and its locks.
-    #[command(name = "__vm-worker", hide = true)]
+    #[command(name = runs::VM_WORKER_COMMAND, hide = true)]
     VmWorker(VmWorkerArgs),
 }
 
