@@ -7,7 +7,8 @@ the code. Avoid placeholders for possible future designs. Check
 external CLI behaviour against the version in use.
 
 During early development, support only the current Agentbox config and
-storage formats. Revisit backward compatibility when the project hardens.
+storage formats. Do not keep unknown or legacy fields when reading saved
+state. Revisit backward compatibility when the project hardens.
 
 For larger changes, outline the files, public APIs, dependencies and
 commit split before editing. Keep unrelated changes out of the diff.
@@ -15,8 +16,12 @@ commit split before editing. Keep unrelated changes out of the diff.
 ## Rust
 
 - Use Rust 2024.
-- Avoid explicit lifetime annotations. Prefer simple control flow and
-  early returns over nested branches.
+- Avoid explicit lifetime annotations.
+- Keep code flat. Use early returns, `?` and `let ... else` instead of
+  nested branches. When a `match` or `if` would nest more than two levels,
+  move the inner step into a named function.
+- Keep the module tree flat: one file per module. Add a module directory
+  only when one module needs several files.
 - Keep module-local items private. Use plain `pub` for items shared
   across modules. Avoid restricted visibility such as `pub(super)`
   and `pub(crate)`.
@@ -29,7 +34,12 @@ commit split before editing. Keep unrelated changes out of the diff.
   easier to follow. Extract helpers for shared logic or distinct operations.
 - Use named error enums for runtime failures. Avoid `Box` and
   ownership workarounds that add complexity without a demonstrated need.
-  Keep each command’s arguments and handler in `src/commands/<command>.rs`.
+  Avoid types or enums that only convert between other types.
+- Keep each command's arguments and handler in `src/commands/<command>.rs`.
+  Put logic that several commands share in a top-level module named for
+  its domain, not in another command's file.
+- Write each piece of logic once. Build shared struct values in one
+  constructor, and remove code that has no caller.
 - Deny warnings and Clippy pedantic lints. Scope any justified lint
   exception to the item that requires it and explain why.
 - Keep consecutive imports together without blank lines.
