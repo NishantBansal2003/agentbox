@@ -122,7 +122,10 @@ fn forward_provider_events(
         };
         record_event(&log_event)?;
         // Keep an earlier provider decision when a generic failure follows it.
+        // Claude reports a quota rejection with its reset time before a
+        // result message that may name no time, so keep the first one.
         if let Some(event_outcome) = log_event.turn_outcome(unix_time_seconds())
+            && !matches!(outcome, Some(Outcome::Limited(_)))
             && (event_outcome != Outcome::Failed || outcome.is_none())
         {
             outcome = Some(event_outcome);
@@ -151,5 +154,18 @@ mod tests {
         let outcome =
             forward_provider_events(input.as_slice(), &mut io::sink(), || 0, |_| Ok(())).unwrap();
         assert_eq!(outcome, Some(Outcome::Success));
+    }
+
+    #[test]
+    fn forward_provider_events_keeps_reported_reset_after_limit_result() {
+        let input = concat!(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1000}}"#,
+            "\n",
+            r#"{"type":"result","is_error":true,"result":"You've hit your limit · resets 5am"}"#,
+            "\n",
+        );
+        let outcome =
+            forward_provider_events(input.as_bytes(), &mut io::sink(), || 100, |_| Ok(())).unwrap();
+        assert_eq!(outcome, Some(Outcome::Limited(1120)));
     }
 }

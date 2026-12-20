@@ -25,7 +25,10 @@ use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
-const STOP_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long `stop` waits for the VM to close. A busy guest flushes its disk
+/// and shuts down QEMU after the command is cancelled, which took about 40
+/// seconds during a package install.
+const STOP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Internal command that holds the VM and disk locks for one invocation.
 #[derive(Args, Debug)]

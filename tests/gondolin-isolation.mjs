@@ -18,7 +18,7 @@ const server = createServer((_request, response) => {
 });
 
 try {
-  for (const directory of ['input', 'project/.git/hooks', 'project/.git/refs', 'private', 'copy']) {
+  for (const directory of ['input', 'plain', 'project/.git/hooks', 'project/.git/refs', 'private', 'copy']) {
     await mkdir(join(fixture, directory), { recursive: true });
   }
   const config = join(fixture, 'project/.git/config');
@@ -26,6 +26,7 @@ try {
   await writeFile(config, 'synthetic credential helper');
   await writeFile(hook, 'synthetic host hook');
   await writeFile(join(fixture, 'input/reference'), 'read-only input');
+  await writeFile(join(fixture, 'plain/reference'), 'plain input');
   await writeFile(join(fixture, 'private/credential'), 'unshared credential');
   await writeFile(join(fixture, 'PROMPT.md'), 'Fixture task');
   await writeFile(join(fixture, 'run.toml'), `
@@ -34,7 +35,8 @@ agent = "codex"
 path = "project"
 mode = "host"
 [workspace.references]
-input = "input"
+input = { path = "input", host_path = true }
+plain = "plain"
 `);
   await writeFile(join(fixture, 'copy/PROMPT.md'), 'Fixture task');
   await writeFile(join(fixture, 'copy/run.toml'), 'agent = "codex"\nworkspace.path = "../input"\n');
@@ -51,6 +53,13 @@ input = "input"
       set -eu
       test "$(cat /data/refs/input/reference)" = 'read-only input'
       if (echo changed > /data/refs/input/reference) 2>/dev/null; then exit 10; fi
+      test "$(cat '${join(fixture, 'input')}/reference')" = 'read-only input'
+      if (echo changed > '${join(fixture, 'input')}/reference') 2>/dev/null; then exit 15; fi
+      if touch '${join(fixture, 'input')}/new' 2>/dev/null; then exit 16; fi
+      if rm -f '${join(fixture, 'input')}/reference' 2>/dev/null && [ ! -e '${join(fixture, 'input')}/reference' ]; then exit 17; fi
+      test ! -e '${join(fixture, 'private')}/credential'
+      test "$(cat /data/refs/plain/reference)" = 'plain input'
+      test ! -e '${join(fixture, 'plain')}/reference'
       test ! -e /data/private/credential
       test -z "\${GH_TOKEN+x}\${AWS_ACCESS_KEY_ID+x}\${SSH_AUTH_SOCK+x}"
       if grep -Eq '^flags[[:space:]]*:.* (vmx|svm)( |$)' /proc/cpuinfo; then exit 13; fi

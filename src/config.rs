@@ -9,6 +9,25 @@ use std::io;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 
+/// Guest directories that a reference shown at its host path must not cover.
+const GUEST_SYSTEM_PATHS: [&str; 15] = [
+    "/bin",
+    "/boot",
+    "/data",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/proc",
+    "/run",
+    "/sbin",
+    "/sys",
+    "/usr",
+    "/var",
+    "/workspace",
+];
+
 /// Task settings shared by validation and VM launch commands.
 pub struct Config {
     /// Canonical host directory containing run.toml and the task's state.
@@ -85,7 +104,28 @@ struct WorkspaceManifest {
     mode: WorkspaceMode,
     /// Mount names mapped to host paths before expansion.
     #[serde(default)]
-    references: BTreeMap<String, PathBuf>,
+    references: BTreeMap<String, ReferenceManifest>,
+}
+
+/// A reference as written in the manifest: a path, or a path with options.
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "a path or a table with path and host_path")]
+enum ReferenceManifest {
+    /// Directory shown only under `/refs`.
+    Path(PathBuf),
+    /// Directory with explicit mount options.
+    Options(ReferenceOptions),
+}
+
+/// Reference options as written in the manifest.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceOptions {
+    /// Host directory before expansion.
+    path: PathBuf,
+    /// Also show the directory at its host path in the guest.
+    #[serde(default)]
+    host_path: bool,
 }
 
 /// Validated project paths and workspace mode.
@@ -115,6 +155,8 @@ pub struct Reference {
     pub name: String,
     /// Host directory to mount.
     pub directory: PathBuf,
+    /// Also show the directory at its host path in the guest.
+    pub host_path: bool,
 }
 
 /// Per-start retry budget and provider session policy. Omitted keys take
@@ -189,6 +231,8 @@ pub enum ConfigError {
     /// Reference name and path for a directory the task cannot share.
     #[error("reference {0:?} is not an accessible directory: {1}")]
     Reference(String, PathBuf),
+    #[error("reference {0:?} at {path} would hide a guest system directory", path = .1.display())]
+    GuestPath(String, PathBuf),
     /// The manifest sets swap without defining the guest memory size.
     #[error("limits.swap_gib requires limits.memory_gib")]
     SwapWithoutMemory,
@@ -406,13 +450,18 @@ impl Default for Recovery {
 ///
 /// # Errors
 ///
-/// Returns an error for an invalid mount name or an inaccessible directory.
+/// Returns an error for an invalid mount name, an inaccessible directory, or
+/// a host path that would hide a guest system directory.
 fn resolve_references(
     task_dir: &Path,
-    references: BTreeMap<String, PathBuf>,
+    references: BTreeMap<String, ReferenceManifest>,
 ) -> Result<Vec<Reference>, ConfigError> {
     let mut resolved = Vec::with_capacity(references.len());
-    for (name, path) in references {
+    for (name, reference) in references {
+        let (path, host_path) = match reference {
+            ReferenceManifest::Path(path) => (path, false),
+            ReferenceManifest::Options(options) => (options.path, options.host_path),
+        };
         if name.is_empty()
             || !name
                 .bytes()
@@ -427,9 +476,21 @@ fn resolve_references(
         if !reference_dir.is_dir() {
             return Err(ConfigError::Reference(name, reference_dir));
         }
+        // A reference shown at its host path must not cover the guest's own
+        // system directories or Agentbox's mounts.
+        if host_path {
+            let canonical = canonical_path(&reference_dir)?;
+            if GUEST_SYSTEM_PATHS
+                .iter()
+                .any(|system| canonical.starts_with(system))
+            {
+                return Err(ConfigError::GuestPath(name, canonical));
+            }
+        }
         resolved.push(Reference {
             name,
             directory: reference_dir,
+            host_path,
         });
     }
     Ok(resolved)
@@ -651,6 +712,57 @@ mod tests {
             assert!(
                 matches!(&error, ConfigError::Reference(name, found) if name == "docs" && found == &expected),
                 "{path:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_reference_on_guest_system_path() {
+        let task_fixture = create_task_fixture();
+        for path in ["/etc", "/usr/share", "/var/tmp"] {
+            let error = manifest_error(
+                task_fixture.path(),
+                &format!("{VALID}\nreferences.tools = {{ path = '{path}', host_path = true }}"),
+            );
+            assert_eq!(
+                error.to_string(),
+                format!("reference \"tools\" at {path} would hide a guest system directory"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_malformed_reference() {
+        let task_fixture = create_task_fixture();
+        for reference in [
+            "{ path = 'project', hostpath = true }",
+            "{ host_path = true }",
+            "{ path = 'project', host_path = 'yes' }",
+            "1",
+        ] {
+            assert_parse_error(
+                task_fixture.path(),
+                &format!("agent = 'claude'\nworkspace.references.docs = {reference}"),
+                "a path or a table with path and host_path",
+            );
+        }
+    }
+
+    #[test]
+    fn check_reference_host_path_option() {
+        let task_fixture = create_task_fixture();
+        for (reference, host_path) in [
+            ("'/etc'", false),
+            ("{ path = '/etc' }", false),
+            ("{ path = 'project', host_path = false }", false),
+            ("{ path = 'project', host_path = true }", true),
+        ] {
+            let manifest = format!("agent = 'claude'\nworkspace.references.docs = {reference}");
+            let config = check_manifest(task_fixture.path(), &manifest).unwrap();
+            assert_eq!(
+                config.workspace.references[0].host_path, host_path,
+                "{reference}"
             );
         }
     }

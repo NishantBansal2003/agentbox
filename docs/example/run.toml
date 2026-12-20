@@ -14,6 +14,7 @@ mode = "copy"
 
 # [workspace.references]
 # docs = "../project-docs"
+# tools = { path = "~/tools", host_path = true }
 
 # [limits]
 # memory_gib = 16

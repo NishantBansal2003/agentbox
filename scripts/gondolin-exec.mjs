@@ -66,7 +66,10 @@ try {
   // Gondolin grows a smaller disk with qemu-img, then runs resize2fs in the
   // guest. It never shrinks a disk.
   const rootfs = request.disk_gib === null ? undefined : { size: `${request.disk_gib}G` };
-  vm = await VM.create({ sandbox, rootfs, vfs: { mounts } });
+  // Keep only /tmp in memory. Gondolin's defaults also put /root, /var/tmp,
+  // /var/cache and /var/log there, which loses work on stop and uses RAM.
+  const tmpfs = { '/tmp': {} };
+  vm = await VM.create({ sandbox, rootfs, tmpfs, vfs: { mounts } });
   // Login uses the private home. Tasks work in the live checkout or seed a
   // private project once. Stage the seed so a failed copy can be retried.
   const prepare = request.login_environment !== null ? `
@@ -99,11 +102,19 @@ try {
     ln -sfn /data/control/PROMPT.md /PROMPT.md
     cd /workspace/project
   ` : '';
+  // Show opted-in references at their host paths too, so prompts and
+  // host-built tools with recorded paths work unchanged. The bind mount keeps
+  // the share read-only.
+  const references = request.references
+    .filter(([name]) => request.host_path_references.includes(name))
+    .map(([name, hostPath]) =>
+      `mkdir -p ${quote(hostPath)} && mount --bind /data/refs/${name} ${quote(hostPath)}`)
+    .join('\n');
   // Every command gets the usual tool directories, since Gondolin's default
   // PATH omits /usr/local. The shell takes 'agentbox' as $0. Pass the command
   // through "$@" to preserve its argument boundaries.
   const path = 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
-  const command = ['/bin/sh', '-ec', `${path}\n${prepare}\n${backgroundSetup}\nexec "$@"`, 'agentbox', ...request.command];
+  const command = ['/bin/sh', '-ec', `${path}\n${references}\n${prepare}\n${backgroundSetup}\nexec "$@"`, 'agentbox', ...request.command];
   const options = { signal: abort.signal };
   // Attach a terminal for interactive login. Stream other commands directly.
   const result = request.login_environment !== null && process.stdin.isTTY && process.stdout.isTTY
@@ -142,6 +153,11 @@ try {
       await vm.close();
     }
   }
+}
+
+// Quote a host path as one shell word.
+function quote(value) {
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 // The Rust launcher holds the disk lock while this process runs.

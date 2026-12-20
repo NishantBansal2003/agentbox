@@ -271,6 +271,7 @@ impl Runner {
         checkpoint: &Checkpoint,
     ) -> io::Result<Command> {
         provider_command.env("AGENTBOX_OUT", &self.output_dir);
+        self.agent.apply_environment_note(&mut provider_command);
         match (self.mode, checkpoint.session_id()) {
             (SessionMode::Resume, Some(session_id)) => {
                 self.agent.resume(&mut provider_command, session_id);
@@ -381,13 +382,13 @@ echo '{{"type":"system","subtype":"init","session_id":"{SESSION}"}}'"#
         assert_eq!(fixture.run_claude(&init, 1), (INCOMPLETE, vec![]));
         fixture.mode = SessionMode::Fresh;
         assert_eq!(
-            fixture.run_claude(r#"test "$*" = "-p""#, 1),
+            fixture.run_claude(r#"shift 2; test "$*" = "-p""#, 1),
             (INCOMPLETE, vec![])
         );
         fixture.mode = SessionMode::Resume;
         let args = Agent::Claude.start_args().join(" ");
         let finish = format!(
-            r#"test "$*" = "{args} --resume {SESSION}"
+            r#"shift 2; test "$*" = "{args} --resume {SESSION}"
 touch "$AGENTBOX_OUT/DONE""#
         );
         assert_eq!(fixture.run_claude(&finish, 1), (0, vec![]));
@@ -406,13 +407,13 @@ touch "$AGENTBOX_OUT/DONE""#
             ("thread.started", SESSION),
         ] {
             let event_script = format!(
-                r#"test "$*" = "exec --json -"
+                r#"shift 2; test "$*" = "exec --json -"
 echo '{{"type":"{kind}","thread_id":"{id}"}}'"#
             );
             assert_eq!(run_codex(&event_script), (INCOMPLETE, vec![]));
         }
         let resumed = format!(
-            r#"test "$*" = "exec resume -c forced_login_method=chatgpt -c cli_auth_credentials_store=file --ignore-user-config --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox --json {SESSION} -""#
+            r#"shift 2; test "$*" = "exec resume -c forced_login_method=chatgpt -c cli_auth_credentials_store=file --ignore-user-config --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox --json {SESSION} -""#
         );
         assert_eq!(run_codex(&resumed), (INCOMPLETE, vec![]));
     }
@@ -427,7 +428,7 @@ echo '{{"type":"turn.completed"}}'"#
         );
         assert_eq!(fixture.run_claude(&body, 1), (INCOMPLETE, vec![]));
         assert_eq!(
-            fixture.run_claude(r#"test "$#" = 1"#, 1),
+            fixture.run_claude(r#"shift 2; test "$#" = 1"#, 1),
             (INCOMPLETE, vec![])
         );
     }

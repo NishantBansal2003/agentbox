@@ -8,6 +8,14 @@ use uuid::Uuid;
 const CHATGPT_LOGIN: &str = "forced_login_method=chatgpt";
 /// Store Codex login in the guest home for later invocations.
 const CODEX_STORE: &str = "cli_auth_credentials_store=file";
+/// Facts about the guest that every agent needs, so task prompts can stay
+/// free of Agentbox details.
+const ENVIRONMENT_NOTE: &str = "You are running inside an Agentbox virtual \
+machine. HTTPS connections pass through a proxy whose certificate authority \
+this machine trusts in /etc/ssl/certs/ca-certificates.crt. Containers and \
+Docker builds do not trust it until you give them that file, for example as \
+a read-only volume or by copying it into the image. /tmp is memory-backed and \
+cleared when the machine stops, so keep lasting work elsewhere.";
 
 /// Provider identity and CLI conventions shared by the manifest and supervisor.
 #[derive(Clone, Copy)]
@@ -96,6 +104,19 @@ impl Agent {
                 "-",
             ],
         }
+    }
+
+    /// Add the guest environment note through the provider's system
+    /// instructions. Both CLIs accept these options before their other
+    /// arguments, including Codex's `exec` subcommand.
+    pub fn apply_environment_note(self, command: &mut Command) {
+        match self {
+            Self::Claude => command.arg("--append-system-prompt").arg(ENVIRONMENT_NOTE),
+            Self::Codex => command.arg("-c").arg(format!(
+                "developer_instructions={}",
+                serde_json::to_string(ENVIRONMENT_NOTE).expect("a string serializes as JSON")
+            )),
+        };
     }
 
     /// Apply a reasoning effort override using the provider's CLI option.

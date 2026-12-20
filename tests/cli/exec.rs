@@ -24,6 +24,8 @@ struct Request {
     checkout: Option<PathBuf>,
     /// Expected pairs of guest mount name and host path.
     references: Vec<(String, PathBuf)>,
+    /// Reference names the guest also shows at their host paths.
+    host_path_references: Vec<String>,
     /// RAM in GiB forwarded from the manifest.
     memory_gib: Option<u16>,
     /// Minimum root disk size in GiB forwarded from the manifest.
@@ -44,6 +46,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
     fs::create_dir_all(project.join(".git/hooks")).unwrap();
     fs::write(project.join(".git/config"), "").unwrap();
     fs::create_dir(root.join("docs")).unwrap();
+    fs::create_dir(root.join("tools")).unwrap();
     let node = root.join("node");
     fs::write(
         &node,
@@ -59,7 +62,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
         fs::write(
             root.join("run/run.toml"),
             format!(
-                "agent = 'codex'\n[workspace]\npath = 'project'\nmode = '{mode}'\nreferences.docs = '../docs'\n[limits]\nmemory_gib = 2\ndisk_gib = 20\ncpus = 1\n"
+                "agent = 'codex'\n[workspace]\npath = 'project'\nmode = '{mode}'\nreferences.docs = '../docs'\nreferences.tools = {{ path = '../tools', host_path = true }}\n[limits]\nmemory_gib = 2\ndisk_gib = 20\ncpus = 1\n"
             ),
         )
         .unwrap();
@@ -76,9 +79,13 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
         assert_eq!(request.checkout.as_ref(), checkout, "{mode}");
         assert_eq!(
             request.references,
-            [("docs".into(), root.join("docs"))],
+            [
+                ("docs".into(), root.join("docs")),
+                ("tools".into(), root.join("tools"))
+            ],
             "{mode}"
         );
+        assert_eq!(request.host_path_references, ["tools"], "{mode}");
         assert_eq!(request.memory_gib, Some(2), "{mode}");
         assert_eq!(request.disk_gib, Some(20), "{mode}");
         assert_eq!(request.cpus, Some(1), "{mode}");

@@ -5,7 +5,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -167,6 +168,53 @@ done
 }
 
 #[test]
+fn supervise_passes_environment_note() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("prompt"), "test\n").unwrap();
+    for (agent, flags, note_flag) in [
+        ("claude", &["-p"][..], "--append-system-prompt"),
+        ("codex", &["exec", "--json", "-"][..], "-c"),
+    ] {
+        let executable = dir.join(agent);
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf '%s\n%s\n' "$1" "$2" >&2
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+        for mode in ["fresh", "resume"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
+                .env_remove("RUST_LOG")
+                .current_dir(dir)
+                .env("HOME", dir)
+                .env("PATH", dir)
+                .env("AGENTBOX_OUT", dir.join("out"))
+                .args(["__supervise", "1", "5", mode, "prompt", agent])
+                .args(flags)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let (flag, note) = stderr.split_once('\n').unwrap();
+            assert_eq!(flag, note_flag, "{agent} {mode}: {stderr}");
+            assert!(
+                note.contains("/etc/ssl/certs/ca-certificates.crt")
+                    && note.contains("/tmp is memory-backed"),
+                "{agent} {mode}: {stderr}"
+            );
+            if agent == "codex" {
+                assert!(
+                    note.starts_with("developer_instructions=\""),
+                    "{mode}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn supervise_recovers_session_from_checkpoint() {
     // Reuse a saved session, but start fresh after interrupted checkpoint
     // writes.
@@ -236,7 +284,7 @@ echo '{broken'
 fn supervise_reports_turn_timeout() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
-    symlink("/bin/sh", dir.join("claude")).unwrap();
+    write_shell_agent(&dir.join("claude"));
     fs::write(dir.join("prompt"), "task").unwrap();
     let started = Instant::now();
     let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
@@ -277,7 +325,7 @@ fn supervise_incomplete_run() {
     // A successful final turn without DONE must reach the CLI as incomplete.
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
-    symlink("/bin/sh", dir.join("claude")).unwrap();
+    write_shell_agent(&dir.join("claude"));
     fs::write(dir.join("prompt"), "task").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_agentbox"))
         .env_remove("RUST_LOG")
@@ -317,4 +365,11 @@ fn run_claude_auth(status_json: &str) -> Output {
         .write_all(status_json.as_bytes())
         .unwrap();
     child.wait_with_output().unwrap()
+}
+
+/// Write a fake agent that skips the environment note and runs its shell
+/// arguments.
+fn write_shell_agent(path: &Path) {
+    fs::write(path, "#!/bin/sh\nshift 2\nexec /bin/sh \"$@\"\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }

@@ -13,9 +13,12 @@ libc. Install task tools in the image or let the agent install them.
 
 ### Build the bundled image
 
-[`image/`](image/) builds an x86-64 Debian guest with Claude Code, Codex,
-Docker, Go, Rust, JDK 21, Maven, Node.js and build tools. Building needs
-Docker, `lz4` and `mkfs.ext4` on the host. From the Agentbox checkout, run:
+[`image/`](image/) builds an x86-64 Ubuntu 26.04 guest with Claude Code,
+Codex, Docker, Go, Rust, JDK 21, Maven, Node.js, tmux, build tools and the
+runtime libraries of a host-built AFL++ with Nyx mode. Use a host with the same
+Ubuntu release so that the Agentbox binary and tools built on the host run in
+the guest. Building needs Docker, `lz4` and `mkfs.ext4` on the host. From the
+Agentbox checkout, run:
 
 ```sh
 docker build -t agentbox-guest docs/image
@@ -26,12 +29,18 @@ Run `npx` from the tools directory or use the SDK's `gondolin` binary. Set
 `gondolin.image` to the output directory and `limits.disk_gib` to the space
 the task needs.
 
-At boot the image loads kernel modules for Docker and, when a background task
-sets `devices.kvm = true`, creates `/dev/kvm`. The agent starts `dockerd`
-itself. Gondolin intercepts HTTPS with its own certificate authority, which the
-guest trusts but containers do not. Give containers the guest's
+At boot the image starts `dockerd` and, when a background task sets
+`devices.kvm = true`, creates `/dev/kvm`.
+
+Gondolin intercepts HTTPS with its own certificate authority, which the guest
+trusts but containers do not. Agentbox tells the agent this in its system
+instructions on every turn, together with which guest paths are memory-backed,
+so `PROMPT.md` needs no Agentbox details. Containers need the guest's
 `/etc/ssl/certs/ca-certificates.crt`, for example as a read-only volume or a
-build mount.
+build mount. For a build you cannot edit, rebuild each base image under its own
+tag with `/etc/gondolin/mitm/ca.crt` in `/usr/local/share/ca-certificates/`
+and the guest bundle at `/etc/ssl/certs/ca-certificates.crt`. Builds that do
+not pass `--pull` then use the patched image.
 
 ## Create and run a task
 
@@ -66,9 +75,16 @@ Omit the task to see all retained runs.
 | --- | --- |
 | `workspace.path` with `workspace.mode = "copy"` (default) | A private copy at `/workspace/project`. Omit the path to start with an empty workspace. |
 | `workspace.path` with `workspace.mode = "host"` | A writable host checkout at `/workspace/project`. Edits and commits reach the host. |
-| `[workspace.references]` | Named read-only directories under `/refs`. |
+| `[workspace.references]` | Named read-only directories under `/refs`, and also at their host paths when `host_path = true`. |
 | `PROMPT.md` | A read-only copy at `/PROMPT.md`. |
 | `out/` | The writable results directory on the host, available as `$AGENTBOX_OUT`. |
+
+> **Note:** You decide what the agent can read. Agentbox shares only the
+> workspace and the references you list, and it does not check their contents.
+> Never list a directory that holds credentials, such as `~/.ssh`, `~/.aws`,
+> `~/.gnupg`, `~/.config/gh` or `~/.claude`, or one that contains them, such as
+> `~` or `/home`. A listed directory is readable with or without
+> `host_path = true`. That option only adds the host path as a second location.
 
 The agent can write to the host in only two places: `out/` and, in host mode,
 the checkout. Both show the agent's changes on the host as they happen. Treat
@@ -85,13 +101,40 @@ Gondolin mediates HTTP and HTTPS and blocks host-local destinations by default.
 Each task's VM disk starts as a copy of the guest image's `rootfs.ext4`. Set
 `limits.disk_gib` to grow it for downloads, builds and caches. Growing needs
 `qemu-img` on the host and `resize2fs` in the image, and a disk never
-shrinks. Guest `/tmp` is a memory-backed filesystem limited to half of the
-VM's memory.
+shrinks. Guest `/tmp` is memory-backed, limited to half of the VM's memory, and
+loses its contents when the VM stops. Every other path is on the disk.
 
 Use `limits.memory_gib` and `limits.cpus` to size the VM. Leave `swap_gib` and
 `pids` unset. For a background task that needs nested virtualization, set
 `devices.kvm = true` on a host that supports it. To pass extra kernel arguments,
 set `gondolin.kernel_args`.
+
+### Share host tools and data read-only
+
+Share what the agent would otherwise download or build as references:
+prebuilt toolchains, source checkouts, specifications, skills, and earlier
+results. The agent saves time and turns, and the host copies stay unchanged.
+Name each path in `PROMPT.md` so the agent uses it.
+
+```toml
+[workspace.references]
+skill = "~/skills/lightning-threat-model"
+aflpp = { path = "~/AFLplusplus", host_path = true }
+```
+
+The agent sees `skill` at `/refs/skill`. With `host_path = true` it sees
+`aflpp` at `/refs/aflpp` and at the directory's path on the host, such as
+`/home/you/AFLplusplus`, so `PROMPT.md` can use host paths and tools that
+recorded absolute paths, such as AFL++ Nyx mode, work unchanged. The guest
+learns that host path. A host path under a guest system directory, such as
+`/usr` or `/etc`, is rejected.
+
+A program built on the host runs in the guest when the image uses the host's
+Ubuntu release and has the program's shared libraries. Check with
+`agentbox exec ... -- ldd /data/refs/<name>/<program>` and add missing
+libraries to the image. A tool that writes into its own directory needs a
+private copy. Git refuses to clone from a reference because a different user
+owns its files.
 
 ## Stop, resume, and collect results
 
@@ -117,8 +160,8 @@ for resume and private workspace edits.
 
 `exec` runs a foreground command with the configured workspace and returns its
 exit status. Add `--persist` to keep a separate private disk across `exec` calls.
-Use `/data/refs` for references and `$AGENTBOX_OUT` for results. Use a background
-task when you need nested KVM.
+Use `/data/refs` or opted-in host paths for references and `$AGENTBOX_OUT` for
+results. Use a background task when you need nested KVM.
 
 ```sh
 agentbox exec --sdk "$GONDOLIN_SDK" --image "$GONDOLIN_IMAGE" ./my-task -- git status

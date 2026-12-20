@@ -119,6 +119,8 @@ struct Request {
     disk: Option<PathBuf>,
     /// Mount names and host paths for read-only shares under /data/refs.
     references: Vec<(String, PathBuf)>,
+    /// Reference names the guest also shows at their host paths.
+    host_path_references: Vec<String>,
     /// Guest RAM in GiB, or Gondolin's default when absent.
     memory_gib: Option<u16>,
     /// Minimum root disk size in GiB, or the image's size when absent.
@@ -181,6 +183,13 @@ impl Request {
                 ))
             })
             .collect::<Result<_, CommandError>>()?;
+        let host_path_references = config
+            .workspace
+            .references
+            .iter()
+            .filter(|reference| reference.host_path)
+            .map(|reference| reference.name.clone())
+            .collect();
         let (source, checkout) = match config.workspace.mode {
             WorkspaceMode::Copy => (project, None),
             WorkspaceMode::Host => (None, project),
@@ -194,6 +203,7 @@ impl Request {
             checkout,
             disk: None,
             references,
+            host_path_references,
             memory_gib: config.limits.memory_gib.map(std::num::NonZeroU16::get),
             disk_gib: config.limits.disk_gib.map(std::num::NonZeroU16::get),
             cpus: config.limits.cpus.map(std::num::NonZeroU16::get),
@@ -290,6 +300,7 @@ pub fn login(config: &Config, sdk: &Path, image: &Path) -> Result<(), CommandErr
         checkout: None,
         disk: Some(disk),
         references: Vec::new(),
+        host_path_references: Vec::new(),
         memory_gib: config.limits.memory_gib.map(std::num::NonZeroU16::get),
         disk_gib: config.limits.disk_gib.map(std::num::NonZeroU16::get),
         cpus: config.limits.cpus.map(std::num::NonZeroU16::get),
