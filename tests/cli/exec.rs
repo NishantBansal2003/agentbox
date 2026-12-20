@@ -62,7 +62,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
         fs::write(
             root.join("run/run.toml"),
             format!(
-                "agent = 'codex'\n[workspace]\npath = 'project'\nmode = '{mode}'\nreferences.docs = '../docs'\nreferences.tools = {{ path = '../tools', host_path = true }}\n[limits]\nmemory_gib = 2\ndisk_gib = 20\ncpus = 1\n"
+                "agent = 'codex'\n[workspace]\npath = 'project'\nmode = '{mode}'\nreferences.docs = '../docs'\nreferences.tools = {{ path = '../tools', host_path = true }}\n[limits]\nmemory_gib = 3\ndisk_gib = 20\ncpus = 1\n"
             ),
         )
         .unwrap();
@@ -86,7 +86,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
             "{mode}"
         );
         assert_eq!(request.host_path_references, ["tools"], "{mode}");
-        assert_eq!(request.memory_gib, Some(2), "{mode}");
+        assert_eq!(request.memory_gib, Some(3), "{mode}");
         assert_eq!(request.disk_gib, Some(20), "{mode}");
         assert_eq!(request.cpus, Some(1), "{mode}");
         assert_eq!(request.disk, None, "{mode}");
@@ -97,7 +97,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
 fn exec_rejects_settings_it_cannot_apply() {
     let home = setup();
     for limits in [
-        "[limits]\nmemory_gib = 2\nswap_gib = 1\n",
+        "[limits]\nmemory_gib = 3\nswap_gib = 1\n",
         "[limits]\npids = 16\n",
         "[devices]\nkvm = true\n",
     ] {
@@ -270,7 +270,7 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
     fs::create_dir(root.join("image")).unwrap();
     fs::write(
         root.join("run/run.toml"),
-        "agent = 'codex'\nworkspace.path = 'project'\n[limits]\nmemory_gib = 2\nswap_gib = 0\ndisk_gib = 20\n",
+        "agent = 'codex'\nworkspace.path = 'project'\n[limits]\nmemory_gib = 3\nswap_gib = 0\ndisk_gib = 20\n",
     )
     .unwrap();
     let node = root.join("node");
@@ -319,7 +319,7 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
 fn login_in_a_vm_rejects_unsupported_limits() {
     let home = setup();
     for limits in [
-        "[limits]\nmemory_gib = 2\nswap_gib = 1\n",
+        "[limits]\nmemory_gib = 3\nswap_gib = 1\n",
         "[limits]\npids = 16\n",
     ] {
         fs::write(

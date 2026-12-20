@@ -49,6 +49,22 @@ fn check_unknown_manifest_fields() {
 }
 
 #[test]
+fn check_memory_that_cannot_boot() {
+    let task_fixture = create_task_fixture();
+    let task_dir = task_fixture.path();
+    let error = manifest_error(task_dir, &format!("{VALID}\n[limits]\nmemory_gib = 2"));
+    assert_eq!(
+        error.to_string(),
+        "limits.memory_gib = 2 cannot boot: QEMU's microvm machine loads the initramfs over \
+         its ACPI tables at exactly 2 GiB; use 1 or 3 or more"
+    );
+    for memory in [1, 3] {
+        let manifest = format!("{VALID}\n[limits]\nmemory_gib = {memory}");
+        assert!(check_manifest(task_dir, &manifest).is_ok(), "{memory}");
+    }
+}
+
+#[test]
 fn check_invalid_limits() {
     let task_fixture = create_task_fixture();
     let task_dir = task_fixture.path();

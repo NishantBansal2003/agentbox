@@ -239,6 +239,12 @@ pub enum ConfigError {
     /// The manifest sets swap without defining the guest memory size.
     #[error("limits.swap_gib requires limits.memory_gib")]
     SwapWithoutMemory,
+    /// The guest memory size at which the VM cannot boot.
+    #[error(
+        "limits.memory_gib = 2 cannot boot: QEMU's microvm machine loads the initramfs over \
+         its ACPI tables at exactly 2 GiB; use 1 or 3 or more"
+    )]
+    UnbootableMemory,
     /// Host workspace mode needs an explicit checkout path.
     #[error("workspace.mode = 'host' requires workspace.path")]
     MissingHostPath,
@@ -274,6 +280,10 @@ impl Config {
     ///
     /// Rejects unreadable manifests, invalid settings and invalid mount paths.
     pub fn load(task_dir: &Path) -> Result<Self, ConfigError> {
+        // With exactly this much RAM, QEMU places the initramfs so it ends on
+        // the last byte of memory, where microvm keeps its ACPI tables. The
+        // corrupted tables stop the guest from booting.
+        const UNBOOTABLE_MEMORY_GIB: u16 = 2;
         let manifest = task_dir.join("run.toml");
         let text = fs::read_to_string(&manifest).map_err(|source| ConfigError::Read {
             path: manifest.clone(),
@@ -287,6 +297,9 @@ impl Config {
 
         if config.limits.swap_gib.is_some() && config.limits.memory_gib.is_none() {
             return Err(ConfigError::SwapWithoutMemory);
+        }
+        if config.limits.memory_gib.map(NonZeroU16::get) == Some(UNBOOTABLE_MEMORY_GIB) {
+            return Err(ConfigError::UnbootableMemory);
         }
 
         if config.model.as_deref().is_some_and(|model| {

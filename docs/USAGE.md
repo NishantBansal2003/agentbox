@@ -104,10 +104,11 @@ Each task's VM disk starts as a copy of the guest image's `rootfs.ext4`. Set
 shrinks. Guest `/tmp` is memory-backed, limited to half of the VM's memory, and
 loses its contents when the VM stops. Every other path is on the disk.
 
-Use `limits.memory_gib` and `limits.cpus` to size the VM. Leave `swap_gib` and
-`pids` unset. For a background task that needs nested virtualization, set
-`devices.kvm = true` on a host that supports it. To pass extra kernel arguments,
-set `gondolin.kernel_args`.
+Use `limits.memory_gib` and `limits.cpus` to size the VM. A guest with exactly
+2 GiB cannot boot under QEMU's microvm machine, so Agentbox rejects that value.
+Leave `swap_gib` and `pids` unset. For a background task that needs nested
+virtualization, set `devices.kvm = true` on a host that supports it. To pass
+extra kernel arguments, set `gondolin.kernel_args`.
 
 ### Share host tools and data read-only
 
