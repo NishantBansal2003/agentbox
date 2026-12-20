@@ -1,12 +1,13 @@
 //! Command arguments and handlers for the Agentbox CLI.
 
 use crate::config::ConfigError;
-use crate::dashboard::DashboardError;
 use crate::runner::RunnerError;
-use crate::sandbox::SandboxError;
+use crate::vm::GondolinError;
 
 mod check;
-mod dash;
+mod check_auth;
+mod dashboard;
+mod exec;
 mod health;
 mod login;
 mod logs;
@@ -14,8 +15,12 @@ mod resume;
 mod start;
 mod stop;
 mod supervise;
+mod vm_worker;
 pub use check::CheckArgs;
-pub use dash::DashArgs;
+pub use check_auth::{CHECK_AUTH_COMMAND, CheckAuthArgs};
+pub use dashboard::DashboardArgs;
+use dashboard::DashboardError;
+pub use exec::ExecArgs;
 pub use health::HealthArgs;
 pub use login::LoginArgs;
 pub use logs::LogsArgs;
@@ -23,23 +28,21 @@ pub use resume::ResumeArgs;
 pub use start::StartArgs;
 pub use stop::StopArgs;
 pub use supervise::SuperviseArgs;
+pub use vm_worker::VmWorkerArgs;
 
-/// Runtime failures reported by the CLI.
+/// Operation errors forwarded with their original messages to the CLI boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
     /// Invalid run settings or paths.
     #[error(transparent)]
     Config(#[from] ConfigError),
-    /// Container setup or management failed.
+    /// The Gondolin command could not be run.
     #[error(transparent)]
-    Sandbox(#[from] SandboxError),
+    Gondolin(#[from] GondolinError),
     /// The recovery supervisor failed.
     #[error(transparent)]
     Runner(#[from] RunnerError),
     /// The dashboard could not be displayed.
     #[error(transparent)]
     Dashboard(#[from] DashboardError),
-    /// Sandbox diagnostics could not be collected.
-    #[error(transparent)]
-    Health(#[from] crate::diagnostics::HealthError),
 }

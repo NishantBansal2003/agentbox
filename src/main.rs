@@ -1,8 +1,8 @@
 //! Command-line entry point for agentbox runs.
 
 use crate::commands::{
-    CheckArgs, CommandError, DashArgs, HealthArgs, LoginArgs, LogsArgs, ResumeArgs, StartArgs,
-    StopArgs, SuperviseArgs,
+    CHECK_AUTH_COMMAND, CheckArgs, CheckAuthArgs, CommandError, DashboardArgs, ExecArgs,
+    HealthArgs, LoginArgs, LogsArgs, ResumeArgs, StartArgs, StopArgs, SuperviseArgs, VmWorkerArgs,
 };
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -10,26 +10,33 @@ use std::process::ExitCode;
 mod agent;
 mod commands;
 mod config;
-mod dashboard;
-mod diagnostics;
 mod runner;
-mod sandbox;
+mod runs;
+mod vm;
 
+// Clap turns `///` comments into help text, so the parser types and hidden
+// commands use `//` comments.
+
+// Package metadata and command parsing common to every invocation.
 #[derive(Debug, Parser)]
 #[command(
     name = "agentbox",
     version,
-    about = "Run coding agents in local Docker containers"
+    about = "Run coding agents in local Gondolin VMs"
 )]
 struct Cli {
+    // Selected public command or internal worker entry point.
     #[command(subcommand)]
     command: Commands,
 }
 
+// The binary handles host commands and the supervisor inside the guest.
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Validate run settings and paths.
     Check(CheckArgs),
+    /// Run an operator-supplied command inside a Gondolin VM.
+    Exec(ExecArgs),
     /// Sign in to the agent subscription.
     Login(LoginArgs),
     /// Start work in a background sandbox.
@@ -44,33 +51,23 @@ enum Commands {
     Logs(LogsArgs),
     /// Show the dashboard for a task directory or all existing Agentbox
     /// sandboxes.
-    Dash(DashArgs),
+    Dashboard(DashboardArgs),
+    // Guest entry point for provider turns and session recovery.
     #[command(name = runner::SUPERVISE_COMMAND, hide = true, disable_help_flag = true)]
     Supervise(SuperviseArgs),
+    // Guest preflight check for Claude subscription authentication.
+    #[command(name = CHECK_AUTH_COMMAND, hide = true, disable_help_flag = true)]
+    CheckAuth(CheckAuthArgs),
+    // Host entry point that owns the detached VM and its locks.
+    #[command(name = runs::VM_WORKER_COMMAND, hide = true)]
+    VmWorker(VmWorkerArgs),
 }
 
-impl Commands {
-    /// Dispatch the command and preserve the supervisor's run status.
-    ///
-    /// # Errors
-    ///
-    /// Propagates failures from the selected command.
-    fn execute(self) -> Result<ExitCode, CommandError> {
-        match self {
-            Self::Check(args) => args.execute()?,
-            Self::Login(args) => args.execute()?,
-            Self::Start(args) => args.execute()?,
-            Self::Stop(args) => args.execute()?,
-            Self::Resume(args) => args.execute()?,
-            Self::Health(args) => args.execute()?,
-            Self::Logs(args) => args.execute()?,
-            Self::Dash(args) => args.execute()?,
-            Self::Supervise(args) => return args.execute().map(ExitCode::from),
-        }
-        Ok(ExitCode::SUCCESS)
-    }
-}
-
+/// Initialize logging and report runtime failures once at the CLI boundary.
+///
+/// # Panics
+///
+/// Panics if another global logger was installed before startup.
 fn main() -> ExitCode {
     simple_logger::SimpleLogger::new()
         .with_level(log::LevelFilter::Info)
@@ -84,5 +81,30 @@ fn main() -> ExitCode {
             log::error!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+impl Commands {
+    /// Dispatch the command and preserve the supervisor's run status.
+    ///
+    /// # Errors
+    ///
+    /// Propagates failures from the selected command.
+    fn execute(self) -> Result<ExitCode, CommandError> {
+        match self {
+            Self::Check(args) => args.execute()?,
+            Self::Exec(args) => return args.execute().map(ExitCode::from),
+            Self::Login(args) => args.execute()?,
+            Self::Start(args) => args.execute()?,
+            Self::Stop(args) => args.execute()?,
+            Self::Resume(args) => args.execute()?,
+            Self::Health(args) => args.execute()?,
+            Self::Logs(args) => args.execute()?,
+            Self::Dashboard(args) => args.execute()?,
+            Self::Supervise(args) => return args.execute().map(ExitCode::from),
+            Self::CheckAuth(args) => return args.execute().map(ExitCode::from),
+            Self::VmWorker(args) => return args.execute().map(ExitCode::from),
+        }
+        Ok(ExitCode::SUCCESS)
     }
 }

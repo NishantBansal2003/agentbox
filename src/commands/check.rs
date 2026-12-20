@@ -2,6 +2,7 @@
 
 use super::CommandError;
 use crate::config::Config;
+use crate::vm;
 use clap::Args;
 use std::path::PathBuf;
 
@@ -13,13 +14,18 @@ pub struct CheckArgs {
 }
 
 impl CheckArgs {
-    /// Validate run settings and paths.
+    /// Check the manifest and mount paths before launching a VM.
     ///
     /// # Errors
     ///
     /// Returns an error if the run settings or paths are invalid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if stdout cannot be written.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Config::load(&self.task_dir)?;
+        let config = Config::load(&self.task_dir)?;
+        vm::validate_assets(&config)?;
         println!("run configuration is valid");
         Ok(())
     }

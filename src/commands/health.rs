@@ -1,7 +1,7 @@
-//! Diagnose a task's sandbox from retained evidence and live resource use.
+//! Report the status and blockers of a task's run.
 
 use super::CommandError;
-use crate::diagnostics;
+use crate::runs::Status;
 use clap::Args;
 use std::io;
 use std::path::PathBuf;
@@ -17,17 +17,13 @@ pub struct HealthArgs {
 }
 
 impl HealthArgs {
-    /// Print health evidence for the selected sandbox.
+    /// Print the run's phase, activity, retry time and blockers.
     ///
     /// # Errors
     ///
-    /// Returns an error if the sandbox cannot be inspected or the report cannot
-    /// be written.
+    /// Reports a missing run or unreadable status files.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Ok(diagnostics::health(
-            &self.task_dir,
-            self.json,
-            io::stdout().lock(),
-        )?)
+        Status::read(&self.task_dir)?.write(self.json, io::stdout().lock())?;
+        Ok(())
     }
 }

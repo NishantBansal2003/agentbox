@@ -1,103 +1,75 @@
-//! Dashboard snapshots from retained Docker runs.
+//! Check the dashboard reads retained VM status from the local registry.
 
-use super::{failure, run, setup};
+use super::runs::{assert_success, fixture};
+use super::{agentbox_command, assert_command_failure, run_agentbox, setup};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::process::Stdio;
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[test]
-fn dash_retained_runs() {
-    // Only owned runs belong in the snapshot. State and title can both contain
-    // pipes.
+fn dashboard_missing_run() {
     let home = setup();
-    let docker = home.path().join("docker");
-    fs::write(
-        &docker,
-        r#"#!/bin/sh
-case "$1" in
-    ps)
-        case "$5" in
-            label=agentbox.run=agentbox-*) exit 0 ;;
-            label=agentbox.run) ;;
-            *) exit 1 ;;
-        esac
-        echo 'one agentbox-run agentbox-run'
-        echo 'two agentbox-old agentbox-old'
-        echo 'three agentbox-gone agentbox-gone'
-        echo 'four wrong wrong'
-        echo 'five agentbox-mismatch different'
-        echo 'six agentbox-extra agentbox-extra unexpected'
-        ;;
-    container)
-        case "$5" in
-            one) echo '{"id":"one","owner":"agentbox-run","agent":"claude","title":"<project>|Refreshes every 15 seconds","state":{"Status":"exited","ExitCode":0,"StartedAt":"begin","FinishedAt":"end","Error":"a|b"}}' ;;
-            two) echo '{"id":"two","owner":"agentbox-old","agent":"codex","title":"","state":{"Status":"running"}}' ;;
-            three) echo '{"Status":"running"}|agent|gone'; exit 1 ;;
-            *) echo '{"Status":"running"}|agent|unexpected' ;;
-        esac ;;
-    logs)
-        [ "$2" = one ] || exit 1
-        echo '{"type":"result","usage":{"input_tokens":12}}'
-        echo 'garbled'
-        echo '{"type":"result","usage":{"input_tokens":30}}'
-        printf '%s' '{"agentbox":"turn_timeout"}' ;;
-esac
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
-    let output = run(&home, &["dash", "--once"]);
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    let html = String::from_utf8(output.stdout).unwrap();
-    assert!(html.contains("Retained logs · Snapshot"));
-    assert!(!html.contains("http-equiv"));
-    assert_eq!(html.matches("<article>").count(), 2);
-    assert!(html.contains("&lt;project&gt;|Refreshes every 15 seconds</h2><b>done</b>"));
-    assert!(html.contains("Container <code>one</code>"));
-    assert!(html.contains("Started begin"));
-    assert!(html.contains("Finished end"));
-    assert!(html.contains("Exit code 0"));
-    assert!(html.contains("Docker error a|b"));
-    assert!(html.contains("Last reported issue: The agent turn exceeded its wall-clock limit"));
-    assert!(html.contains("<td>42</td>"));
-    assert!(html.contains("agentbox-old"));
-    assert!(html.contains("logs unavailable"));
-    let empty = run(&home, &["dash", "--once", "run"]);
-    assert!(
-        String::from_utf8(empty.stdout)
-            .unwrap()
-            .contains("No retained runs")
-    );
-    fs::write(docker, "#!/bin/sh\nexit 1\n").unwrap();
-    assert_eq!(
-        failure(&run(&home, &["dash", "--once"])),
-        "cannot list Docker runs\n"
-    );
+    let output = run_agentbox(&home, &["dashboard", "run"]);
+    assert!(assert_command_failure(&output).contains("no retained Gondolin run"));
 }
 
 #[test]
-fn dash_missing_run() {
-    // Resolve a run filter before invoking Docker, preserving the failed path.
-    let home = setup();
-    let output = run(&home, &["dash", "--once", "missing"]);
-    let error = fs::canonicalize(home.path().join("missing")).unwrap_err();
-    assert_eq!(
-        failure(&output),
-        format!("cannot resolve missing: {error}\n")
-    );
+fn dashboard_lists_retained_runs() {
+    let home = fixture();
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    let registry = home.path().join("state/agentbox/gondolin-runs");
+    fs::write(registry.join("notes.txt"), "not a registry entry").unwrap();
+    fs::create_dir(registry.join("ignored.json")).unwrap();
+    let html = dashboard_page(&home);
+    assert!(html.contains("phase: stopped"), "{html}");
 }
 
 #[test]
-fn dash_docker_missing() {
-    // A snapshot reports which Docker operation failed when Docker is
-    // unavailable.
+fn dashboard_handles_a_missing_registry() {
     let home = setup();
-    let output = run(&home, &["dash", "--once"]);
-    let error = std::process::Command::new(home.path().join("docker"))
-        .output()
-        .expect_err("the test directory must not contain Docker");
-    assert_eq!(
-        failure(&output),
-        format!("cannot list Docker runs: {error}\n")
-    );
+    let html = dashboard_page(&home);
+    assert!(html.contains("No retained runs"), "{html}");
+}
+
+fn dashboard_page(home: &tempfile::TempDir) -> String {
+    // Only one fixture can bind the production loopback address at once.
+    static LISTENER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _listener = LISTENER.lock().unwrap();
+    let mut dashboard = agentbox_command(home, &["dashboard"])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let html = loop {
+        match TcpStream::connect("127.0.0.1:8765") {
+            Ok(mut stream) => {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream
+                    .write_all(
+                        b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                let mut body = String::new();
+                stream.read_to_string(&mut body).unwrap();
+                break body;
+            }
+            Err(_) if started.elapsed() < Duration::from_secs(3) => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = dashboard.kill();
+                let _ = dashboard.wait();
+                panic!("dashboard did not start: {err}");
+            }
+        }
+    };
+    dashboard.kill().unwrap();
+    dashboard.wait().unwrap();
+    html
 }
