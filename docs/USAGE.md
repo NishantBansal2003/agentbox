@@ -85,6 +85,19 @@ agentbox dashboard                       # every task at http://127.0.0.1:8765
 `login-required` or `exited`. It also shows the latest activity, when the next
 turn starts, and anything the agent wrote to `out/BLOCKERS.md`.
 
+The dashboard shows for each task:
+
+- its status, any blocker, and its current activity and turn, with when the
+  turn started and when the agent last wrote output
+- the last lines of `out/PROGRESS.md` and when it changed
+- the VM's CPU, memory and disk use while it runs, measured on the host
+- running subagents and background commands, and the last 5 that finished
+- how much of each usage window is used and when it resets
+- the commands of the last 10 tool calls and the last 5 failed calls with
+  their errors, which expand when clicked. The page refreshes every 3
+  seconds, except while one is expanded.
+- token totals
+
 Stop and continue a task at any time:
 
 ```sh

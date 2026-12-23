@@ -1,0 +1,88 @@
+//! Test run artifacts and the notes read from the output directory.
+
+use super::*;
+use std::os::unix::fs::symlink;
+
+#[test]
+fn artifact_opens_a_regular_file() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join(DONE), "").unwrap();
+    assert!(artifact(Some(root.path()), DONE).unwrap().is_some());
+}
+
+#[test]
+fn artifact_ignores_a_symlinked_file() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("target"), "").unwrap();
+    symlink("target", root.path().join(DONE)).unwrap();
+    assert!(artifact(Some(root.path()), DONE).unwrap().is_none());
+}
+
+#[test]
+fn artifact_ignores_a_fifo_without_blocking() {
+    let root = tempfile::tempdir().unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        root.path().join(DONE),
+        rustix::fs::FileType::Fifo,
+        Mode::RUSR | Mode::WUSR,
+        0,
+    )
+    .unwrap();
+    assert!(artifact(Some(root.path()), DONE).unwrap().is_none());
+}
+
+#[test]
+fn artifact_rejects_a_symlinked_output_directory() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("real")).unwrap();
+    fs::write(root.path().join("real").join(DONE), "").unwrap();
+    symlink("real", root.path().join("out")).unwrap();
+    assert!(artifact(Some(&root.path().join("out")), DONE).is_err());
+}
+
+#[test]
+fn read_progress_returns_the_last_lines_and_their_time() {
+    let root = tempfile::tempdir().unwrap();
+    let lines: Vec<_> = (0..=PROGRESS_LINES)
+        .map(|index| format!("line {index}"))
+        .collect();
+    fs::write(root.path().join("PROGRESS.md"), lines.join("\n") + "\n\n").unwrap();
+    let (text, modified) = read_progress(Some(root.path())).unwrap().unwrap();
+    assert_eq!(text, lines[1..].join("\n"));
+    assert!(modified.is_some());
+}
+
+#[test]
+fn read_progress_drops_the_partial_first_line_of_a_large_file() {
+    let root = tempfile::tempdir().unwrap();
+    let long = "x".repeat(20_000);
+    fs::write(root.path().join("PROGRESS.md"), format!("{long}\nlast")).unwrap();
+    let (text, _) = read_progress(Some(root.path())).unwrap().unwrap();
+    assert_eq!(text, "last");
+}
+
+#[test]
+fn read_progress_strips_control_characters() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("PROGRESS.md"),
+        "unit\u{1b}[2J 01\tdone\r\n",
+    )
+    .unwrap();
+    let (text, _) = read_progress(Some(root.path())).unwrap().unwrap();
+    assert_eq!(text, "unit[2J 01\tdone");
+}
+
+#[test]
+fn read_progress_ignores_missing_blank_and_symlinked_files() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(read_progress(Some(root.path())).unwrap().is_none());
+    assert!(read_progress(None).unwrap().is_none());
+    fs::write(root.path().join("PROGRESS.md"), " \n\t\n").unwrap();
+    assert!(read_progress(Some(root.path())).unwrap().is_none());
+    fs::remove_file(root.path().join("PROGRESS.md")).unwrap();
+    fs::write(root.path().join("notes"), "secret").unwrap();
+    symlink("notes", root.path().join("PROGRESS.md")).unwrap();
+    assert!(read_progress(Some(root.path())).unwrap().is_none());
+}

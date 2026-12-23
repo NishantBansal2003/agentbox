@@ -29,6 +29,55 @@ fn dashboard_lists_retained_runs() {
 }
 
 #[test]
+fn dashboard_highlights_a_blocker() {
+    let home = fixture();
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    fs::write(home.path().join("run/out/BLOCKERS.md"), "needs <a> key").unwrap();
+    let html = dashboard_page(&home);
+    assert!(
+        html.contains("<div class=blocker><b>Blocker</b><pre>needs &lt;a&gt; key</pre></div>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn dashboard_shows_progress() {
+    let home = fixture();
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    fs::write(home.path().join("run/out/PROGRESS.md"), "unit 01 <done>\n").unwrap();
+    let html = dashboard_page(&home);
+    assert!(html.contains("<h3>Progress</h3>"), "{html}");
+    assert!(html.contains("<pre>unit 01 &lt;done&gt;</pre>"), "{html}");
+}
+
+#[test]
+fn dashboard_shows_vm_use_only_while_running() {
+    let home = fixture();
+    assert_success(&home, &["start", "run"]);
+    let running = dashboard_page(&home);
+    assert_success(&home, &["stop", "run"]);
+    let stopped = dashboard_page(&home);
+    assert!(running.contains("<h3>VM</h3>"), "{running}");
+    assert!(!stopped.contains("<h3>VM</h3>"), "{stopped}");
+}
+
+#[test]
+fn dashboard_pauses_refresh_while_text_is_expanded() {
+    let home = setup();
+    let html = dashboard_page(&home);
+    for expected in [
+        "<noscript><meta http-equiv=refresh content=3></noscript>",
+        "if (!document.querySelector('details[open]')) location.reload();",
+        "<p id=paused class=note>",
+    ] {
+        assert!(html.contains(expected), "{expected} missing from {html}");
+    }
+    assert_eq!(html.matches("http-equiv=refresh").count(), 1, "{html}");
+}
+
+#[test]
 fn dashboard_handles_a_missing_registry() {
     let home = setup();
     let html = dashboard_page(&home);

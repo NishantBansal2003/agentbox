@@ -16,12 +16,14 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Interval between checks of a run's markers and locks.
 pub const POLL: Duration = Duration::from_millis(50);
 /// Hidden command that owns a background run's VM and locks.
 pub const VM_WORKER_COMMAND: &str = "__vm-worker";
+/// Number of PROGRESS.md lines, counted from its end, that the dashboard shows.
+pub const PROGRESS_LINES: usize = 12;
 
 /// A run's private state directory and the files Agentbox keeps in it.
 pub struct RunState {
@@ -273,6 +275,16 @@ impl Status {
         })
     }
 
+    /// Return the run's phase, such as `running` or `stopped`.
+    pub fn phase(&self) -> &str {
+        self.phase
+    }
+
+    /// Return the excerpt of the task's BLOCKERS.md, when it has one.
+    pub fn blocker(&self) -> Option<&str> {
+        self.blocker.as_deref()
+    }
+
     /// Write the status as one JSON line or as `key: value` lines.
     ///
     /// # Errors
@@ -422,54 +434,52 @@ fn read_blocker(output: Option<&Path>) -> Result<Option<String>, GondolinError> 
     file.take(MAX_BYTES)
         .read_to_end(&mut bytes)
         .map_err(GondolinError::State)?;
-    let note: String = String::from_utf8_lossy(&bytes)
-        .trim()
-        .chars()
-        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .collect();
+    let note = printable(&bytes);
     Ok((!note.is_empty()).then_some(note))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-
-    #[test]
-    fn artifact_opens_a_regular_file() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join(DONE), "").unwrap();
-        assert!(artifact(Some(root.path()), DONE).unwrap().is_some());
-    }
-
-    #[test]
-    fn artifact_ignores_a_symlinked_file() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("target"), "").unwrap();
-        symlink("target", root.path().join(DONE)).unwrap();
-        assert!(artifact(Some(root.path()), DONE).unwrap().is_none());
-    }
-
-    #[test]
-    fn artifact_ignores_a_fifo_without_blocking() {
-        let root = tempfile::tempdir().unwrap();
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            root.path().join(DONE),
-            rustix::fs::FileType::Fifo,
-            Mode::RUSR | Mode::WUSR,
-            0,
-        )
-        .unwrap();
-        assert!(artifact(Some(root.path()), DONE).unwrap().is_none());
-    }
-
-    #[test]
-    fn artifact_rejects_a_symlinked_output_directory() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("real")).unwrap();
-        fs::write(root.path().join("real").join(DONE), "").unwrap();
-        symlink("real", root.path().join("out")).unwrap();
-        assert!(artifact(Some(&root.path().join("out")), DONE).is_err());
-    }
+/// Read the last [`PROGRESS_LINES`] lines of the agent's PROGRESS.md and the
+/// time it last changed, in Unix seconds.
+///
+/// # Errors
+///
+/// Reports a file that cannot be read.
+pub fn read_progress(
+    output: Option<&Path>,
+) -> Result<Option<(String, Option<u64>)>, GondolinError> {
+    const MAX_BYTES: u64 = 16_384;
+    let Some(mut file) = artifact(output, "PROGRESS.md")? else {
+        return Ok(None);
+    };
+    let metadata = file.metadata().map_err(GondolinError::State)?;
+    let start = metadata.len().saturating_sub(MAX_BYTES);
+    file.seek(SeekFrom::Start(start))
+        .map_err(GondolinError::State)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(GondolinError::State)?;
+    let text = printable(&bytes);
+    // A read from the middle of the file starts inside a line.
+    let lines: Vec<_> = text.lines().skip(usize::from(start > 0)).collect();
+    let tail = lines[lines.len().saturating_sub(PROGRESS_LINES)..].join("\n");
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_secs());
+    Ok((!tail.trim().is_empty()).then(|| (tail.trim().to_owned(), modified)))
 }
+
+/// Decode agent-written bytes as trimmed text without control characters
+/// other than newlines and tabs.
+fn printable(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;
