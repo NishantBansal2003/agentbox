@@ -22,8 +22,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 pub const POLL: Duration = Duration::from_millis(50);
 /// Hidden command that owns a background run's VM and locks.
 pub const VM_WORKER_COMMAND: &str = "__vm-worker";
-/// Number of PROGRESS.md lines, counted from its end, that the dashboard shows.
-pub const PROGRESS_LINES: usize = 12;
+/// Most bytes of PROGRESS.md, counted from its end, that the dashboard reads.
+/// It keeps a runaway file from making every page load slow.
+pub const PROGRESS_BYTES: u64 = 1024 * 1024;
 
 /// A run's private state directory and the files Agentbox keeps in it.
 pub struct RunState {
@@ -280,6 +281,11 @@ impl Status {
         self.phase
     }
 
+    /// Return the bridge exit code the worker recorded, if any.
+    pub fn exit_code(&self) -> Option<u8> {
+        self.exit_code
+    }
+
     /// Return the excerpt of the task's BLOCKERS.md, when it has one.
     pub fn blocker(&self) -> Option<&str> {
         self.blocker.as_deref()
@@ -438,8 +444,8 @@ fn read_blocker(output: Option<&Path>) -> Result<Option<String>, GondolinError> 
     Ok((!note.is_empty()).then_some(note))
 }
 
-/// Read the last [`PROGRESS_LINES`] lines of the agent's PROGRESS.md and the
-/// time it last changed, in Unix seconds.
+/// Read the agent's PROGRESS.md, or its whole lines within the last
+/// [`PROGRESS_BYTES`], and the time it last changed, in Unix seconds.
 ///
 /// # Errors
 ///
@@ -447,22 +453,24 @@ fn read_blocker(output: Option<&Path>) -> Result<Option<String>, GondolinError> 
 pub fn read_progress(
     output: Option<&Path>,
 ) -> Result<Option<(String, Option<u64>)>, GondolinError> {
-    const MAX_BYTES: u64 = 16_384;
     let Some(mut file) = artifact(output, "PROGRESS.md")? else {
         return Ok(None);
     };
     let metadata = file.metadata().map_err(GondolinError::State)?;
-    let start = metadata.len().saturating_sub(MAX_BYTES);
+    let start = metadata.len().saturating_sub(PROGRESS_BYTES);
     file.seek(SeekFrom::Start(start))
         .map_err(GondolinError::State)?;
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES)
+    file.take(PROGRESS_BYTES)
         .read_to_end(&mut bytes)
         .map_err(GondolinError::State)?;
     let text = printable(&bytes);
     // A read from the middle of the file starts inside a line.
-    let lines: Vec<_> = text.lines().skip(usize::from(start > 0)).collect();
-    let tail = lines[lines.len().saturating_sub(PROGRESS_LINES)..].join("\n");
+    let tail = text
+        .lines()
+        .skip(usize::from(start > 0))
+        .collect::<Vec<_>>()
+        .join("\n");
     let modified = metadata
         .modified()
         .ok()

@@ -37,6 +37,9 @@ pub struct LogEvent {
     /// Supervisor turn number on a turn start.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     pub turn: Option<u16>,
+    /// Supervisor turn limit on a turn start.
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    pub turns: Option<u16>,
     /// Provider event name.
     #[serde(
         rename = "type",
@@ -56,16 +59,6 @@ pub struct LogEvent {
     /// Model reported for the session or completed turn.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     pub model: Option<String>,
-    /// Usage for a turn that reports a single aggregate.
-    #[serde(default, deserialize_with = "deserialize_optional_object")]
-    pub usage: Option<TokenUsage>,
-    /// Claude's per-model totals, preferred to the turn-wide aggregate.
-    #[serde(
-        rename = "modelUsage",
-        default,
-        deserialize_with = "deserialize_optional_field"
-    )]
-    model_usage: Option<BTreeMap<String, Decoded<Object<TokenUsage>>>>,
     /// Quota window information from the provider.
     #[serde(default, deserialize_with = "deserialize_optional_object")]
     pub rate_limit_info: Option<RateLimit>,
@@ -76,21 +69,33 @@ pub struct LogEvent {
     /// lead agent's events have none.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     parent_tool_use_id: Option<String>,
+    /// Lead agent's tool call that started a Claude background task, which
+    /// a subagent's events name as their parent.
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    tool_use_id: Option<String>,
     /// Claude background task, such as a subagent, that a task event reports.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     task_id: Option<String>,
     /// Kind of a started Claude background task, such as `local_agent`.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     task_type: Option<String>,
-    /// Summary of a started Claude background task.
+    /// Summary of a started Claude background task, or what a running one
+    /// does now.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     description: Option<String>,
+    /// Claude's summary of a finished background task, which explains a
+    /// failure.
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    summary: Option<String>,
     /// Final state of a Claude background task, such as `completed`.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     status: Option<String>,
-    /// RFC 3339 time at which Claude wrote the event. Only some events have it.
+    /// RFC 3339 time at which Claude wrote a system or result event.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     written_at: Option<String>,
+    /// RFC 3339 time of a Claude assistant or user message.
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    timestamp: Option<String>,
     /// Claude result flag indicating that the turn ended in an error.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     is_error: Option<bool>,
@@ -121,45 +126,12 @@ pub struct SupervisorEvent {
     /// Invocation number when the event applies to one turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn: Option<u16>,
+    /// Turns this supervisor may run before it stops, on a turn start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u16>,
     /// Retry deadline in Unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<u64>,
-}
-
-/// Token counts in the field spellings used by supported providers.
-#[derive(Default, Deserialize)]
-#[serde(default)]
-pub struct TokenUsage {
-    /// Reported input tokens, using the snake-case spelling.
-    #[serde(deserialize_with = "deserialize_optional_field")]
-    input_tokens: Option<u64>,
-    /// Input tokens in per-model usage that uses camel case.
-    #[serde(
-        rename = "inputTokens",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    input_tokens_camel: Option<u64>,
-    /// Reported output tokens, using the snake-case spelling.
-    #[serde(deserialize_with = "deserialize_optional_field")]
-    output_tokens: Option<u64>,
-    /// Output tokens in per-model usage that uses camel case.
-    #[serde(
-        rename = "outputTokens",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    output_tokens_camel: Option<u64>,
-    /// Cached input tokens reported under Codex's field name.
-    #[serde(deserialize_with = "deserialize_optional_field")]
-    cached_input_tokens: Option<u64>,
-    /// Cached input tokens reported under Claude's snake-case field name.
-    #[serde(deserialize_with = "deserialize_optional_field")]
-    cache_read_input_tokens: Option<u64>,
-    /// Cached input tokens in Claude's camel-case per-model usage.
-    #[serde(
-        rename = "cacheReadInputTokens",
-        deserialize_with = "deserialize_optional_field"
-    )]
-    cache_read_input_tokens_camel: Option<u64>,
 }
 
 /// A rate limit event can report a rejected turn or a quota window update.
@@ -250,6 +222,9 @@ enum Message {
     Text(String),
     /// Assistant message with structured content blocks.
     Assistant {
+        /// Model that wrote a Claude assistant message.
+        #[serde(default, deserialize_with = "deserialize_optional_field")]
+        model: Option<String>,
         /// Content in provider order. The dashboard inspects the first block
         /// of an assistant message and every tool result of a user message.
         #[serde(default)]
@@ -433,6 +408,22 @@ impl LogEvent {
         (text, reset)
     }
 
+    /// Return the error of a provider event that ends a turn in failure,
+    /// such as Claude's failed result or Codex's `turn.failed`, trimmed.
+    pub fn turn_error(&self) -> Option<String> {
+        let failed = match self.event_type.as_deref()? {
+            "result" => self.is_error == Some(true),
+            "error" | "turn.failed" => true,
+            _ => false,
+        };
+        if !failed {
+            return None;
+        }
+        let (text, _) = self.error_details();
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
     /// Return the event's message when it is plain text.
     fn message_text(&self) -> Option<&str> {
         match &self.message {
@@ -451,17 +442,19 @@ impl LogEvent {
         self.agentbox.is_none() && self.event_type.is_some()
     }
 
-    /// Return per-model usage when the provider supplied it.
-    pub fn usage_by_model(&self) -> impl Iterator<Item = (&str, Option<&TokenUsage>)> {
-        self.model_usage
-            .iter()
-            .flatten()
-            .map(|(name, usage)| (name.as_str(), usage.value().map(|usage| &usage.fields)))
-    }
-
     /// Return the provider item type used to show current activity.
     pub fn item_type(&self) -> Option<&str> {
         self.item.as_ref()?.item_type.as_deref()
+    }
+
+    /// Return the model that wrote an assistant message. Claude names the
+    /// messages it makes up itself, such as an error notice, `<synthetic>`,
+    /// so those have none.
+    pub fn assistant_model(&self) -> Option<&str> {
+        let Message::Assistant { model, .. } = self.message.as_ref()? else {
+            return None;
+        };
+        model.as_deref().filter(|model| *model != "<synthetic>")
     }
 
     /// Return the first assistant content item's tool name, when available.
@@ -492,7 +485,7 @@ impl LogEvent {
     /// Return each failed tool result of a message: the ID of the call it
     /// answers and its output text, with text blocks joined by newlines.
     pub fn tool_errors(&self) -> Vec<(&str, String)> {
-        let Some(Message::Assistant { content }) = &self.message else {
+        let Some(Message::Assistant { content, .. }) = &self.message else {
             return Vec::new();
         };
         content
@@ -517,9 +510,11 @@ impl LogEvent {
             .collect()
     }
 
-    /// Return the time Claude wrote the event, in Unix seconds.
+    /// Return the time Claude wrote the event, or sent its message, in Unix
+    /// seconds.
     pub fn written_at(&self) -> Option<u64> {
-        let time = OffsetDateTime::parse(self.written_at.as_deref()?, &Rfc3339).ok()?;
+        let text = self.written_at.as_deref().or(self.timestamp.as_deref())?;
+        let time = OffsetDateTime::parse(text, &Rfc3339).ok()?;
         u64::try_from(time.unix_timestamp()).ok()
     }
 
@@ -535,22 +530,41 @@ impl LogEvent {
         ))
     }
 
-    /// Return a finished Claude background task's ID and final state.
-    pub fn task_finished(&self) -> Option<(&str, Option<&str>)> {
+    /// Return the tool call that started a Claude background task.
+    pub fn task_tool_use_id(&self) -> Option<&str> {
+        self.tool_use_id.as_deref()
+    }
+
+    /// Return a running Claude background task's ID and what it does now.
+    pub fn task_progress(&self) -> Option<(&str, Option<&str>)> {
+        if self.subtype.as_deref() != Some("task_progress") {
+            return None;
+        }
+        Some((self.task_id.as_deref()?, self.description.as_deref()))
+    }
+
+    /// Return a finished Claude background task's ID, final state and
+    /// summary.
+    pub fn task_finished(&self) -> Option<(&str, Option<&str>, Option<&str>)> {
         if self.subtype.as_deref() != Some("task_notification") {
             return None;
         }
-        Some((self.task_id.as_deref()?, self.status.as_deref()))
+        Some((
+            self.task_id.as_deref()?,
+            self.status.as_deref(),
+            self.summary.as_deref(),
+        ))
     }
 
-    /// Identify events sent by a Claude subagent rather than the lead agent.
-    pub fn is_subagent_event(&self) -> bool {
-        self.parent_tool_use_id.is_some()
+    /// Return the Claude tool call that started the subagent sending this
+    /// event. The lead agent's events have none.
+    pub fn parent_tool_use_id(&self) -> Option<&str> {
+        self.parent_tool_use_id.as_deref()
     }
 
     /// Return the first decoded content block of an assistant message.
     fn first_assistant_item(&self) -> Option<&ProviderItem> {
-        let Message::Assistant { content } = self.message.as_ref()? else {
+        let Message::Assistant { content, .. } = self.message.as_ref()? else {
             return None;
         };
         Some(&content.first()?.value()?.fields)
@@ -566,20 +580,6 @@ impl SupervisorEvent {
     pub fn write(&self, mut writer: impl Write) -> io::Result<()> {
         serde_json::to_writer(&mut writer, self)?;
         writeln!(writer)
-    }
-}
-
-impl TokenUsage {
-    /// Return input, output and cached-read counts in provider preference order.
-    pub fn counts(&self) -> (u64, u64, u64) {
-        (
-            self.input_tokens.or(self.input_tokens_camel).unwrap_or(0),
-            self.output_tokens.or(self.output_tokens_camel).unwrap_or(0),
-            self.cached_input_tokens
-                .or(self.cache_read_input_tokens)
-                .or(self.cache_read_input_tokens_camel)
-                .unwrap_or(0),
-        )
     }
 }
 

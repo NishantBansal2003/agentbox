@@ -85,18 +85,53 @@ agentbox dashboard                       # every task at http://127.0.0.1:8765
 `login-required` or `exited`. It also shows the latest activity, when the next
 turn starts, and anything the agent wrote to `out/BLOCKERS.md`.
 
-The dashboard shows for each task:
+The dashboard shows each task as a header card, then alerts, then the
+agent's work beside a sidebar of meters. The header card holds:
 
-- its status, any blocker, and its current activity and turn, with when the
-  turn started and when the agent last wrote output
-- the last lines of `out/PROGRESS.md` and when it changed
-- the VM's CPU, memory and disk use while it runs, measured on the host
-- running subagents and background commands, and the last 5 that finished
-- how much of each usage window is used and when it resets
-- the commands of the last 10 tool calls and the last 5 failed calls with
-  their errors, which expand when clicked. The page refreshes every 3
-  seconds, except while one is expanded.
-- token totals
+- its name, phase and when the agent last wrote output
+- what the agent is doing in words. While it waits, the dashboard shows when
+  the next turn starts and, for a usage limit, how much of the limit is used.
+  Before a retry, and once the task has exited, it shows why the last turn
+  failed. An exited task also shows the sandbox's last message, such as a VM
+  failure. A task that is not running shows the command that continues it.
+- tiles for when the run started, the turn out of the turns allowed, how long
+  the current session has run, and when `out/PROGRESS.md` last changed
+- its folder, project, effort, and the models its lead agent and subagents
+  use, as the log names them
+
+Alerts follow for a blocker, the last allowed turn, and subagents that failed
+in the current session.
+
+The work column holds:
+
+- the last 3 lines of `out/PROGRESS.md` as a timeline, with every earlier line
+  expandable. A line that starts with an RFC 3339 time, such as
+  `2026-12-24T08:42:12Z unit 14 started`, shows that time in its own column.
+  A file over 1 MiB shows only its last 1 MiB.
+- running subagents and background commands, with each subagent's model, what
+  it is doing and how long it has run. Once the task stops, ones it never
+  finished are listed as left unfinished.
+- collapsed, the last 5 subagents and commands that finished, with how long
+  they ran and why any failed
+- collapsed, the last 10 tool calls, with who made them and when, and the
+  output of any that failed. Repeated calls are merged into one row. Calls
+  older than 10 minutes are greyed out.
+
+Long commands show their first line and expand to the whole command.
+
+The sidebar holds:
+
+- how much of each usage limit is used and when it resets, in amber from 75%
+  and red from 90%. A limit past its reset shows as reset until the provider
+  reports it again.
+- while the task runs, the VM's host CPU and memory use, and how much its disk
+  image holds and grew over the last hour, measured while the dashboard is
+  open
+
+The page refreshes every 3 seconds and keeps expanded parts open. It shows
+times in the time zone of the machine that runs `agentbox dashboard`, from
+`TZ` or `/etc/localtime`, and names that zone at the bottom. It says when it
+cannot reach the dashboard.
 
 Stop and continue a task at any time:
 

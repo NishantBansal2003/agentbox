@@ -201,6 +201,25 @@ fn run_turns_emits_retry_status() {
 }
 
 #[test]
+fn run_turns_reports_the_turn_limit_on_each_turn() {
+    let mut output = Vec::new();
+    RunFixture::new().run_provider(Agent::Claude, &["-p"], "exit 9", 2, &mut output);
+    let starts: Vec<_> = std::str::from_utf8(&output)
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains(r#""agentbox":"running""#))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        starts,
+        [
+            r#"{"agentbox":"running","agent":"claude","turn":1,"turns":2}"#,
+            r#"{"agentbox":"running","agent":"claude","turn":2,"turns":2}"#
+        ]
+    );
+}
+
+#[test]
 fn run_turns_stalled_turns() {
     assert_eq!(
         RunFixture::new().run_claude("echo text", 4),

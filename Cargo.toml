@@ -13,6 +13,11 @@ clap = { version = "4", default-features = false, features = [
   "suggestions",
   "usage",
 ] }
+jiff = { version = "1", default-features = false, features = [
+  "std",
+  "tz-system",
+  "tzdb-zoneinfo",
+] }
 log = "0.4"
 regex = "1"
 rustix = { version = "1", features = ["fs", "param", "process"] }

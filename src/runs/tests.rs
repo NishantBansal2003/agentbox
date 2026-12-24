@@ -42,24 +42,31 @@ fn artifact_rejects_a_symlinked_output_directory() {
 }
 
 #[test]
-fn read_progress_returns_the_last_lines_and_their_time() {
+fn read_progress_returns_the_whole_file_and_its_time() {
     let root = tempfile::tempdir().unwrap();
-    let lines: Vec<_> = (0..=PROGRESS_LINES)
-        .map(|index| format!("line {index}"))
-        .collect();
+    // Larger than a smaller byte limit would read, well within this one.
+    let lines: Vec<_> = (0..20_000).map(|index| format!("line {index}")).collect();
     fs::write(root.path().join("PROGRESS.md"), lines.join("\n") + "\n\n").unwrap();
     let (text, modified) = read_progress(Some(root.path())).unwrap().unwrap();
-    assert_eq!(text, lines[1..].join("\n"));
+    assert_eq!(text, lines.join("\n"));
     assert!(modified.is_some());
 }
 
 #[test]
-fn read_progress_drops_the_partial_first_line_of_a_large_file() {
-    let root = tempfile::tempdir().unwrap();
-    let long = "x".repeat(20_000);
-    fs::write(root.path().join("PROGRESS.md"), format!("{long}\nlast")).unwrap();
-    let (text, _) = read_progress(Some(root.path())).unwrap().unwrap();
-    assert_eq!(text, "last");
+fn read_progress_reads_whole_lines_within_the_byte_limit() {
+    let limit = usize::try_from(PROGRESS_BYTES).unwrap();
+    for (head, expected) in [
+        (
+            "x".repeat(limit - 5),
+            format!("{}\nlast", "x".repeat(limit - 5)),
+        ),
+        ("x".repeat(limit - 4), "last".to_owned()),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("PROGRESS.md"), format!("{head}\nlast")).unwrap();
+        let (text, _) = read_progress(Some(root.path())).unwrap().unwrap();
+        assert_eq!(text, expected, "{} bytes before the last line", head.len());
+    }
 }
 
 #[test]

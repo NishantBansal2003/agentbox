@@ -30,6 +30,8 @@ struct StatusEvent {
     turn: u16,
     /// Provider name when the event includes it.
     agent: Option<String>,
+    /// Turn limit when the event starts a turn.
+    turns: Option<u16>,
 }
 
 #[test]
@@ -273,6 +275,7 @@ echo '{broken'
                 agentbox: "running".into(),
                 turn: 1,
                 agent: Some("claude".into()),
+                turns: Some(1),
             }
         );
         assert_eq!(lines[1], "{broken");
@@ -315,6 +318,7 @@ fn supervise_reports_turn_timeout() {
             agentbox: "turn_timeout".into(),
             turn: 1,
             agent: None,
+            turns: None,
         }
     );
     assert!(started.elapsed() < Duration::from_secs(8));

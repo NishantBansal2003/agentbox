@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 mod checkpoint;
 mod events;
 mod process;
-pub use events::{LogEvent, Outcome, SupervisorEvent, TokenUsage};
+pub use events::{LogEvent, Outcome, SupervisorEvent};
 
 /// Hidden CLI entry point the sandbox uses to start the supervisor.
 pub const SUPERVISE_COMMAND: &str = "__supervise";
@@ -192,6 +192,7 @@ impl Runner {
                 agentbox: "running",
                 agent: Some(provider_name),
                 turn: Some(turn),
+                turns: Some(self.attempts.get()),
                 ..SupervisorEvent::default()
             }
             .write(&mut output)?;

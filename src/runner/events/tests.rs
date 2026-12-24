@@ -194,17 +194,17 @@ fn tool_errors_ignores_messages_without_content_blocks() {
 }
 
 #[test]
-fn is_subagent_event_requires_a_parent_tool_call() {
+fn parent_tool_use_id_names_the_subagent_call() {
     for (line, expected) in [
         (
             r#"{"type":"assistant","parent_tool_use_id":"toolu_1"}"#,
-            true,
+            Some("toolu_1"),
         ),
-        (r#"{"type":"assistant","parent_tool_use_id":null}"#, false),
-        (r#"{"type":"assistant"}"#, false),
+        (r#"{"type":"assistant","parent_tool_use_id":null}"#, None),
+        (r#"{"type":"assistant"}"#, None),
     ] {
         let event = LogEvent::parse(line.as_bytes()).unwrap();
-        assert_eq!(event.is_subagent_event(), expected, "{line}");
+        assert_eq!(event.parent_tool_use_id(), expected, "{line}");
     }
 }
 
@@ -220,6 +220,24 @@ fn written_at_reads_rfc_3339_times() {
         let line = format!(r#"{{"type":"system","written_at":{time}}}"#);
         let event = LogEvent::parse(line.as_bytes()).unwrap();
         assert_eq!(event.written_at(), expected, "{time}");
+    }
+}
+
+#[test]
+fn written_at_falls_back_to_the_message_timestamp() {
+    for (line, expected) in [
+        (
+            r#"{"type":"assistant","timestamp":"2026-12-23T11:19:04.789Z"}"#,
+            Some(1_798_024_744),
+        ),
+        (
+            r#"{"type":"system","written_at":"2026-12-23T11:19:04Z","timestamp":"2026-12-23T12:00:00Z"}"#,
+            Some(1_798_024_744),
+        ),
+        (r#"{"type":"assistant","timestamp":"soon"}"#, None),
+    ] {
+        let event = LogEvent::parse(line.as_bytes()).unwrap();
+        assert_eq!(event.written_at(), expected, "{line}");
     }
 }
 
@@ -253,15 +271,32 @@ fn task_started_requires_an_id_and_a_kind() {
 }
 
 #[test]
+fn task_tool_use_id_names_the_starting_call() {
+    for (line, expected) in [
+        (
+            r#"{"type":"system","subtype":"task_started","task_id":"a","tool_use_id":"toolu_1"}"#,
+            Some("toolu_1"),
+        ),
+        (
+            r#"{"type":"system","subtype":"task_started","task_id":"a","tool_use_id":1}"#,
+            None,
+        ),
+    ] {
+        let event = LogEvent::parse(line.as_bytes()).unwrap();
+        assert_eq!(event.task_tool_use_id(), expected, "{line}");
+    }
+}
+
+#[test]
 fn task_finished_reads_the_final_state() {
     for (line, expected) in [
         (
-            r#"{"type":"system","subtype":"task_notification","task_id":"a","status":"completed"}"#,
-            Some(("a", Some("completed"))),
+            r#"{"type":"system","subtype":"task_notification","task_id":"a","status":"failed","summary":"limit"}"#,
+            Some(("a", Some("failed"), Some("limit"))),
         ),
         (
             r#"{"type":"system","subtype":"task_notification","task_id":"a"}"#,
-            Some(("a", None)),
+            Some(("a", None, None)),
         ),
         (
             r#"{"type":"system","subtype":"task_notification","status":"completed"}"#,
@@ -274,5 +309,80 @@ fn task_finished_reads_the_final_state() {
     ] {
         let event = LogEvent::parse(line.as_bytes()).unwrap();
         assert_eq!(event.task_finished(), expected, "{line}");
+    }
+}
+
+#[test]
+fn turn_error_reads_failed_turns_only() {
+    for (line, expected) in [
+        (
+            r#"{"type":"result","is_error":true,"result":"API Error: 502 dns lookup failed"}"#,
+            Some("API Error: 502 dns lookup failed"),
+        ),
+        (
+            r#"{"type":"turn.failed","error":{"code":"server_error","message":"overloaded"}}"#,
+            Some("server_error overloaded"),
+        ),
+        (
+            r#"{"type":"error","message":"stream closed"}"#,
+            Some("stream closed"),
+        ),
+        (
+            r#"{"type":"result","is_error":false,"result":"done"}"#,
+            None,
+        ),
+        (r#"{"type":"result","result":"done"}"#, None),
+        (r#"{"type":"result","is_error":true}"#, None),
+        (r#"{"type":"assistant","error":"server_error"}"#, None),
+    ] {
+        let event = LogEvent::parse(line.as_bytes()).unwrap();
+        assert_eq!(event.turn_error().as_deref(), expected, "{line}");
+    }
+}
+
+#[test]
+fn task_progress_reads_what_the_task_does_now() {
+    for (line, expected) in [
+        (
+            r#"{"type":"system","subtype":"task_progress","task_id":"a","description":"Running ls"}"#,
+            Some(("a", Some("Running ls"))),
+        ),
+        (
+            r#"{"type":"system","subtype":"task_progress","task_id":"a"}"#,
+            Some(("a", None)),
+        ),
+        (
+            r#"{"type":"system","subtype":"task_progress","description":"Running ls"}"#,
+            None,
+        ),
+        (
+            r#"{"type":"system","subtype":"task_started","task_id":"a","description":"x"}"#,
+            None,
+        ),
+    ] {
+        let event = LogEvent::parse(line.as_bytes()).unwrap();
+        assert_eq!(event.task_progress(), expected, "{line}");
+    }
+}
+
+#[test]
+fn assistant_model_skips_synthetic_and_malformed_models() {
+    for (line, expected) in [
+        (
+            r#"{"type":"assistant","message":{"model":"m","content":[]}}"#,
+            Some("m"),
+        ),
+        (
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[]}}"#,
+            None,
+        ),
+        (
+            r#"{"type":"assistant","message":{"model":7,"content":[]}}"#,
+            None,
+        ),
+        (r#"{"type":"assistant","message":"m"}"#, None),
+    ] {
+        let event = LogEvent::parse(line.as_bytes()).unwrap();
+        assert_eq!(event.assistant_model(), expected, "{line}");
     }
 }
