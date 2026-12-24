@@ -140,8 +140,9 @@ agentbox stop ./security-scan
 agentbox resume ./security-scan
 ```
 
-`stop` keeps everything. `resume` picks up where the agent left off. A finished
-task can't be resumed.
+`stop` keeps everything. `resume` picks up where the agent left off, with the
+memory, CPU and disk sizes now under `[limits]` in `run.toml`. Other settings
+keep the values the task started with. A finished task can't be resumed.
 
 When the task ends, read its results in `security-scan/out/`.
 
@@ -253,7 +254,8 @@ disk_gib = 40     # default: the image's size
 - **Memory:** exactly 2 GiB can't boot because of a QEMU bug, so Agentbox
   rejects it. Use 1, or 3 or more.
 - **Disk:** each task has its own disk, a copy of the image. Raise `disk_gib`
-  for downloads, builds and caches. A disk only grows.
+  for downloads, builds and caches. A disk only grows. To grow a stopped task's
+  disk, raise `disk_gib` and run `agentbox resume`.
 - **`/tmp`:** kept in memory, up to half of the VM's memory, and cleared when
   the VM stops. Everything else is kept on disk.
 - **VMs inside the VM:** for tasks that start their own VMs, such as AFL++ Nyx
