@@ -47,7 +47,7 @@ struct Runner {
     prompt: PathBuf,
     /// Guest path for task artifacts and progress markers.
     output_dir: PathBuf,
-    /// Turn budget for this supervisor invocation.
+    /// Turns in a row without a progress update before the supervisor stops.
     attempts: NonZeroU16,
     /// Wall-clock limit applied to each provider process group.
     timeout: Duration,
@@ -147,7 +147,8 @@ impl Runner {
         })
     }
 
-    /// Run turns until DONE, a login failure or the retry budget is exhausted.
+    /// Run turns until DONE, a login failure or `attempts` turns in a row
+    /// without a PROGRESS.md update.
     ///
     /// # Errors
     ///
@@ -205,7 +206,10 @@ impl Runner {
                 &mut errors,
                 |log_event| checkpoint.record_session(log_event.resume_session_id()),
             )?;
-            let last = turn == self.attempts.get();
+            // A turn that updates PROGRESS.md restores the turn budget, so
+            // only turns in a row without progress can stop the run.
+            let progressed = progress_before_turn != progress_modified_at();
+            let last = !progressed && turn == self.attempts.get();
             let failed = matches!(outcome, Outcome::Failed | Outcome::TimedOut);
             if failed {
                 let reason = if outcome == Outcome::TimedOut {
@@ -247,11 +251,7 @@ impl Runner {
                 Outcome::Failed | Outcome::TimedOut if last => return Ok(1),
                 Outcome::Success | Outcome::Failed | Outcome::TimedOut => {}
             }
-            let (phase, delay) = backoff.next_delay(
-                failed,
-                turn_started_at.elapsed(),
-                progress_before_turn == progress_modified_at(),
-            );
+            let (phase, delay) = backoff.next_delay(failed, turn_started_at.elapsed(), !progressed);
             SupervisorEvent {
                 agentbox: phase,
                 until: Some((self.now)() + delay),
@@ -259,7 +259,7 @@ impl Runner {
             }
             .write(&mut output)?;
             sleep(delay);
-            turn += 1;
+            turn = if progressed { 1 } else { turn + 1 };
         }
     }
 
@@ -331,7 +331,10 @@ impl Backoff {
         const FAST_LIMIT: u16 = 3;
         if failed {
             self.fast_turns = 0;
-            self.error_delay = (self.error_delay * 2).clamp(FIRST, MAX);
+            // A failed turn that updated PROGRESS.md starts a new series of
+            // failures.
+            let previous = if unchanged { self.error_delay } else { 0 };
+            self.error_delay = (previous * 2).clamp(FIRST, MAX);
             return ("retry", self.error_delay);
         }
         self.error_delay = 0;

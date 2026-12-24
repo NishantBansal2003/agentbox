@@ -225,7 +225,8 @@ continues the same conversation. Along the way, it handles problems by itself:
 - **Usage limits:** it waits for your limit to reset. This doesn't count as an
   attempt.
 - **Failed turns:** it retries after 1 minute, then waits twice as long each
-  time, up to 30 minutes.
+  time, up to 30 minutes. A turn that updates `PROGRESS.md` starts this again
+  at 1 minute.
 - **Hung turns:** it ends a turn that runs longer than its time limit.
 - **Expired sign-in:** the task stops as `login-required`. Run
   `agentbox login ./security-scan`, then `agentbox resume ./security-scan`.
@@ -234,13 +235,15 @@ Adjust this under `[recovery]`:
 
 ```toml
 [recovery]
-attempts = 8              # turns per start or resume
+attempts = 8              # turns in a row without a PROGRESS.md update
 timeout_seconds = 3600    # time limit for each turn
 resume_session = true     # false starts a new conversation each turn
 ```
 
-For a task that runs for days, raise `attempts` and `timeout_seconds`. Each
-`resume` starts a fresh set of attempts.
+The task stops after `attempts` turns in a row that don't update
+`PROGRESS.md`. A turn that updates it, even one that fails, resets the count,
+and so does each `resume`. For a task that runs for days, raise
+`timeout_seconds`, and raise `attempts` if a network outage might last hours.
 
 ## Size the VM
 
@@ -320,7 +323,7 @@ Relative paths are relative to the task folder, and `~` is your home folder.
 | `limits.cpus` | CPUs | 2 |
 | `limits.disk_gib` | Minimum disk size in GiB | the image's size |
 | `devices.kvm` | Allow VMs inside the VM | `false` |
-| `recovery.attempts` | Turns per start or resume | 8 |
+| `recovery.attempts` | Turns in a row without progress | 8 |
 | `recovery.timeout_seconds` | Time limit per turn | 3600 |
 | `recovery.resume_session` | Continue the same conversation | `true` |
 

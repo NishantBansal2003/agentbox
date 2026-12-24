@@ -7,6 +7,7 @@ use tempfile::TempDir;
 
 const SESSION: &str = "b0043530-ee60-4cd2-9d06-871d2be1b637";
 const INCOMPLETE: u8 = 75;
+const COUNT_TURNS: &str = r#"n=$(( $(cat "$AGENTBOX_OUT/turns" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$AGENTBOX_OUT/turns""#;
 
 struct RunFixture {
     root: TempDir,
@@ -228,11 +229,23 @@ fn run_turns_stalled_turns() {
 }
 
 #[test]
-fn run_turns_progress_update() {
-    let body = r#"if test -f "$AGENTBOX_OUT/started"; then touch "$AGENTBOX_OUT/PROGRESS.md"; else touch "$AGENTBOX_OUT/started"; fi"#;
+fn run_turns_progress_update_restores_the_turn_budget() {
+    let body =
+        format!(r#"{COUNT_TURNS}; if [ "$n" = 2 ]; then touch "$AGENTBOX_OUT/PROGRESS.md"; fi"#);
     assert_eq!(
-        RunFixture::new().run_claude(body, 4),
-        (INCOMPLETE, vec![10, 10, 10])
+        RunFixture::new().run_claude(&body, 3),
+        (INCOMPLETE, vec![10, 10, 10, 10])
+    );
+}
+
+#[test]
+fn run_turns_progress_update_restarts_error_backoff() {
+    let body = format!(
+        r#"{COUNT_TURNS}; if [ "$n" = 2 ]; then touch "$AGENTBOX_OUT/PROGRESS.md"; fi; exit 9"#
+    );
+    assert_eq!(
+        RunFixture::new().run_claude(&body, 2),
+        (1, vec![60, 60, 120])
     );
 }
 
