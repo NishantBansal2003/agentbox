@@ -1,6 +1,6 @@
 //! Launch Gondolin VMs through the Node bridge and keep their host state safe.
 
-use crate::config::{Config, Gondolin, WorkspaceMode};
+use crate::config::{Config, Gondolin, Limits, WorkspaceMode};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -172,8 +172,7 @@ impl Request {
         image: &Path,
         command: Vec<String>,
     ) -> Result<Self, GondolinError> {
-        let limits = &config.limits;
-        Ok(Self {
+        let mut request = Self {
             sdk: resolve(sdk, "SDK", false)?,
             image: resolve(image, "image", true)?,
             command,
@@ -183,12 +182,22 @@ impl Request {
             disk: None,
             references: Vec::new(),
             host_path_references: Vec::new(),
-            memory_gib: limits.memory_gib.map(NonZeroU16::get),
-            disk_gib: limits.disk_gib.map(NonZeroU16::get),
-            cpus: limits.cpus.map(NonZeroU16::get),
+            memory_gib: None,
+            disk_gib: None,
+            cpus: None,
             login_environment: None,
             background: None,
-        })
+        };
+        request.apply_limits(&config.limits);
+        Ok(request)
+    }
+
+    /// Use the task's memory, CPU and disk limits. Gondolin never shrinks a
+    /// disk, so a smaller disk limit keeps the current size.
+    pub fn apply_limits(&mut self, limits: &Limits) {
+        self.memory_gib = limits.memory_gib.map(NonZeroU16::get);
+        self.cpus = limits.cpus.map(NonZeroU16::get);
+        self.disk_gib = self.disk_gib.max(limits.disk_gib.map(NonZeroU16::get));
     }
 
     /// Build a request that shares the task's workspace, references and

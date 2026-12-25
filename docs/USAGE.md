@@ -85,6 +85,54 @@ agentbox dashboard                       # every task at http://127.0.0.1:8765
 `login-required` or `exited`. It also shows the latest activity, when the next
 turn starts, and anything the agent wrote to `out/BLOCKERS.md`.
 
+The dashboard shows each task as a header card, then alerts, then the
+agent's work beside a sidebar of meters. The header card holds:
+
+- its name, phase and when the agent last wrote output
+- what the agent is doing in words. While it waits, the dashboard shows when
+  the next turn starts and, for a usage limit, how much of the limit is used.
+  Before a retry, and once the task has exited, it shows why the last turn
+  failed. An exited task also shows the sandbox's last message, such as a VM
+  failure. A task that is not running shows the command that continues it.
+- tiles for when the run started, the turn out of the turns allowed, how long
+  the current session has run, and when `out/PROGRESS.md` last changed
+- its folder, project, effort, and the models its lead agent and subagents
+  use, as the log names them
+
+Alerts follow for a blocker, the last allowed turn, and subagents that failed
+in the current session.
+
+The work column holds:
+
+- the last 3 lines of `out/PROGRESS.md` as a timeline, with every earlier line
+  expandable. A line that starts with an RFC 3339 time, such as
+  `2026-12-24T08:42:12Z unit 14 started`, shows that time in its own column.
+  A file over 1 MiB shows only its last 1 MiB.
+- running subagents and background commands, with each subagent's model, what
+  it is doing and how long it has run. Once the task stops, ones it never
+  finished are listed as left unfinished.
+- collapsed, the last 5 subagents and commands that finished, with how long
+  they ran and why any failed
+- collapsed, the last 10 tool calls, with who made them and when, and the
+  output of any that failed. Repeated calls are merged into one row. Calls
+  older than 10 minutes are greyed out.
+
+Long commands show their first line and expand to the whole command.
+
+The sidebar holds:
+
+- how much of each usage limit is used and when it resets, in amber from 75%
+  and red from 90%. A limit past its reset shows as reset until the provider
+  reports it again.
+- while the task runs, the VM's host CPU and memory use, and how much its disk
+  image holds and grew over the last hour, measured while the dashboard is
+  open
+
+The page refreshes every 3 seconds and keeps expanded parts open. It shows
+times in the time zone of the machine that runs `agentbox dashboard`, from
+`TZ` or `/etc/localtime`, and names that zone at the bottom. It says when it
+cannot reach the dashboard.
+
 Stop and continue a task at any time:
 
 ```sh
@@ -92,8 +140,9 @@ agentbox stop ./security-scan
 agentbox resume ./security-scan
 ```
 
-`stop` keeps everything. `resume` picks up where the agent left off. A finished
-task can't be resumed.
+`stop` keeps everything. `resume` picks up where the agent left off, with the
+memory, CPU and disk sizes now under `[limits]` in `run.toml`. Other settings
+keep the values the task started with. A finished task can't be resumed.
 
 When the task ends, read its results in `security-scan/out/`.
 
@@ -176,7 +225,8 @@ continues the same conversation. Along the way, it handles problems by itself:
 - **Usage limits:** it waits for your limit to reset. This doesn't count as an
   attempt.
 - **Failed turns:** it retries after 1 minute, then waits twice as long each
-  time, up to 30 minutes.
+  time, up to 30 minutes. A turn that updates `PROGRESS.md` starts this again
+  at 1 minute.
 - **Hung turns:** it ends a turn that runs longer than its time limit.
 - **Expired sign-in:** the task stops as `login-required`. Run
   `agentbox login ./security-scan`, then `agentbox resume ./security-scan`.
@@ -185,13 +235,15 @@ Adjust this under `[recovery]`:
 
 ```toml
 [recovery]
-attempts = 8              # turns per start or resume
+attempts = 8              # turns in a row without a PROGRESS.md update
 timeout_seconds = 3600    # time limit for each turn
 resume_session = true     # false starts a new conversation each turn
 ```
 
-For a task that runs for days, raise `attempts` and `timeout_seconds`. Each
-`resume` starts a fresh set of attempts.
+The task stops after `attempts` turns in a row that don't update
+`PROGRESS.md`. A turn that updates it, even one that fails, resets the count,
+and so does each `resume`. For a task that runs for days, raise
+`timeout_seconds`, and raise `attempts` if a network outage might last hours.
 
 ## Size the VM
 
@@ -205,7 +257,8 @@ disk_gib = 40     # default: the image's size
 - **Memory:** exactly 2 GiB can't boot because of a QEMU bug, so Agentbox
   rejects it. Use 1, or 3 or more.
 - **Disk:** each task has its own disk, a copy of the image. Raise `disk_gib`
-  for downloads, builds and caches. A disk only grows.
+  for downloads, builds and caches. A disk only grows. To grow a stopped task's
+  disk, raise `disk_gib` and run `agentbox resume`.
 - **`/tmp`:** kept in memory, up to half of the VM's memory, and cleared when
   the VM stops. Everything else is kept on disk.
 - **VMs inside the VM:** for tasks that start their own VMs, such as AFL++ Nyx
@@ -270,7 +323,7 @@ Relative paths are relative to the task folder, and `~` is your home folder.
 | `limits.cpus` | CPUs | 2 |
 | `limits.disk_gib` | Minimum disk size in GiB | the image's size |
 | `devices.kvm` | Allow VMs inside the VM | `false` |
-| `recovery.attempts` | Turns per start or resume | 8 |
+| `recovery.attempts` | Turns in a row without progress | 8 |
 | `recovery.timeout_seconds` | Time limit per turn | 3600 |
 | `recovery.resume_session` | Continue the same conversation | `true` |
 

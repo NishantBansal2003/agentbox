@@ -1,6 +1,7 @@
 //! Manage retained Gondolin runs through the public CLI.
 
 use super::{agentbox_command, assert_command_failure, run_agentbox, setup};
+use serde::Deserialize;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Output, Stdio};
@@ -22,7 +23,6 @@ fn start_stop_and_resume_reuse_the_saved_plan() {
             .contains("task already has a running VM")
     );
     assert_success(&home, &["stop", "run"]);
-    fs::write(home.path().join("run/run.toml"), "invalid").unwrap();
     assert_success(&home, &["resume", "run"]);
     assert_success(&home, &["stop", "run"]);
     let logs = run_agentbox(&home, &["logs", "run"]);
@@ -68,6 +68,47 @@ fn log_follow_includes_output_written_while_running() {
     assert_eq!(early_exit, None);
     let output = wait(follow);
     assert_eq!(output.stdout, b"fixture started\nfixture stopped\n");
+}
+
+#[test]
+fn resume_applies_the_current_limits() {
+    let home = fixture();
+    set_limits(&home, "disk_gib = 40");
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    set_limits(&home, "memory_gib = 4\ncpus = 3\ndisk_gib = 64");
+    assert_success(&home, &["resume", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    assert_eq!(saved_limits(&home), [Some(4), Some(3), Some(64)]);
+}
+
+#[test]
+fn resume_keeps_a_larger_disk() {
+    let home = fixture();
+    set_limits(&home, "disk_gib = 64");
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    for limits in ["disk_gib = 32", ""] {
+        set_limits(&home, limits);
+        assert_success(&home, &["resume", "run"]);
+        assert_success(&home, &["stop", "run"]);
+        assert_eq!(saved_limits(&home), [None, None, Some(64)], "{limits:?}");
+    }
+}
+
+#[test]
+fn resume_reports_an_invalid_manifest() {
+    let home = fixture();
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    fs::write(home.path().join("run/run.toml"), "invalid").unwrap();
+    let output = run_agentbox(&home, &["resume", "run"]);
+    assert!(
+        assert_command_failure(&output).contains("run.toml"),
+        "{output:?}"
+    );
+    let logs = run_agentbox(&home, &["logs", "run"]);
+    assert_eq!(logs.stdout, b"fixture started\nfixture stopped\n");
 }
 
 #[test]
@@ -141,6 +182,25 @@ sys.exit(143)
     .unwrap();
     fs::set_permissions(node, fs::Permissions::from_mode(0o700)).unwrap();
     home
+}
+
+fn set_limits(home: &TempDir, limits: &str) {
+    let manifest = home.path().join("run/run.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    let without_limits = original.split("[limits]").next().unwrap();
+    fs::write(&manifest, format!("{without_limits}[limits]\n{limits}\n")).unwrap();
+}
+
+fn saved_limits(home: &TempDir) -> [Option<u16>; 3] {
+    #[derive(Deserialize)]
+    struct Plan {
+        memory_gib: Option<u16>,
+        cpus: Option<u16>,
+        disk_gib: Option<u16>,
+    }
+    let plan = fs::read(home.path().join("run/.agentbox-gondolin/run/launch.json")).unwrap();
+    let plan: Plan = serde_json::from_slice(&plan).unwrap();
+    [plan.memory_gib, plan.cpus, plan.disk_gib]
 }
 
 fn wait(mut child: Child) -> Output {
