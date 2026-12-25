@@ -8,6 +8,18 @@ use uuid::Uuid;
 const CHATGPT_LOGIN: &str = "forced_login_method=chatgpt";
 /// Store Codex login in the guest home for later invocations.
 const CODEX_STORE: &str = "cli_auth_credentials_store=file";
+/// Options shared by Codex exec and exec resume, before the ID and stdin.
+const CODEX_OPTIONS: &[&str] = &[
+    "-c",
+    CHATGPT_LOGIN,
+    "-c",
+    CODEX_STORE,
+    "--ignore-user-config",
+    // An empty copy workspace may start without a Git checkout.
+    "--skip-git-repo-check",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--json",
+];
 /// Facts about the guest that every agent needs, so task prompts can stay
 /// free of Agentbox details.
 const ENVIRONMENT_NOTE: &str = "You are running inside an Agentbox virtual \
@@ -60,27 +72,18 @@ impl Agent {
         let id = session.to_string();
         match self {
             Self::Claude => command.args(self.start_args()).arg("--resume").arg(id),
-            Self::Codex => command.args([
-                "exec",
-                "resume",
-                "-c",
-                CHATGPT_LOGIN,
-                "-c",
-                CODEX_STORE,
-                "--ignore-user-config",
-                "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--json",
-                &id,
-                "-",
-            ]),
+            Self::Codex => command
+                .args(["exec", "resume"])
+                .args(CODEX_OPTIONS)
+                .arg(id)
+                .arg("-"),
         };
     }
 
     /// Configure a fresh turn with a prompt on stdin and JSON events on stdout.
-    pub fn start_args(self) -> &'static [&'static str] {
+    pub fn start_args(self) -> Vec<&'static str> {
         match self {
-            Self::Claude => &[
+            Self::Claude => vec![
                 "-p",
                 "--dangerously-skip-permissions",
                 "--setting-sources",
@@ -90,19 +93,7 @@ impl Agent {
                 "stream-json",
                 "--verbose",
             ],
-            Self::Codex => &[
-                "exec",
-                "-c",
-                CHATGPT_LOGIN,
-                "-c",
-                CODEX_STORE,
-                "--ignore-user-config",
-                // An empty copy workspace may start without a Git checkout.
-                "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--json",
-                "-",
-            ],
+            Self::Codex => [&["exec"][..], CODEX_OPTIONS, &["-"]].concat(),
         }
     }
 

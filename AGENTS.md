@@ -97,6 +97,34 @@ commit split before editing. Keep unrelated changes out of the diff.
   Add a focused test for each viable, non-equivalent surviving mutation
   and rerun the mutation check. Manually mutate meaningful cases the
   tool misses. Report equivalent, unviable and skipped mutations.
+- Pure logic (parsing, validation, formatting, state transitions) is covered
+  by inline unit tests. Anything that runs processes or touches run state
+  is covered by integration tests through the binary and the
+  shared harness. Keep simulated timing sequences in the runner tests.
+- Cover user-visible behaviour through the binary. Avoid repeating unit
+  coverage unless a distinct external effect needs a test. Exercise page
+  and route behaviour on a bound dashboard server in the module tests.
+- Assert exact values: full stdout, exit code, recorded argv and the
+  contents of state files. Use substring matches only for text agentbox does
+  not control, such as OS errors. Use targeted HTML assertions and at
+  most three full-page snapshots.
+- Every external call is asserted through the fake's invocation log, not
+  inferred from side effects.
+- Tests are hermetic: no network, no real agents, no KVM, no host
+  environment, no wall-clock or time-zone dependence, and no fixed ports
+  (bind to port 0). Only the dashboard bind-failure test may hold 8765.
+  They must pass when run in parallel and in any order.
+  Never call `std::env::set_var` in tests; set the environment on the child
+  `Command`.
+- Synchronise by polling with a named timeout constant, never with a bare
+  `sleep`.
+- Name integration tests `<command>_<situation>` and unit tests
+  `<function>_<situation>`. Each test checks one behaviour or one failure.
+  Use a table for inputs that check the same rule, and include the input in
+  each assertion message.
+- Tests that need KVM or real agents, such as
+  `tests/gondolin-isolation.mjs`, stay outside `./scripts/check.sh` and are
+  run manually.
 
 ## Git
 

@@ -457,20 +457,24 @@ pub fn read_progress(
         return Ok(None);
     };
     let metadata = file.metadata().map_err(GondolinError::State)?;
-    let start = metadata.len().saturating_sub(PROGRESS_BYTES);
+    // Include the preceding byte. A newline there means the first
+    // retained line fits exactly within the limit.
+    let start = metadata.len().saturating_sub(PROGRESS_BYTES + 1);
     file.seek(SeekFrom::Start(start))
         .map_err(GondolinError::State)?;
     let mut bytes = Vec::new();
-    file.take(PROGRESS_BYTES)
+    file.take(PROGRESS_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(GondolinError::State)?;
-    let text = printable(&bytes);
-    // A read from the middle of the file starts inside a line.
-    let tail = text
-        .lines()
-        .skip(usize::from(start > 0))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let lines = if metadata.len() > PROGRESS_BYTES {
+        bytes
+            .splitn(2, |byte| *byte == b'\n')
+            .nth(1)
+            .unwrap_or_default()
+    } else {
+        &bytes
+    };
+    let tail = printable(lines);
     let modified = metadata
         .modified()
         .ok()

@@ -70,6 +70,28 @@ fn read_progress_reads_whole_lines_within_the_byte_limit() {
 }
 
 #[test]
+fn read_progress_keeps_line_starting_at_byte_limit() {
+    let limit = usize::try_from(PROGRESS_BYTES).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let line = "a".repeat(limit);
+    for prefix in ["x\n", "\n", "x"] {
+        fs::write(root.path().join("PROGRESS.md"), format!("{prefix}{line}")).unwrap();
+        let progress = read_progress(Some(root.path())).unwrap();
+        let expected = prefix.ends_with('\n').then_some(&line);
+        assert_eq!(
+            progress.as_ref().map(|(text, _)| text.len()),
+            expected.map(String::len),
+            "{prefix:?}"
+        );
+        assert_eq!(
+            progress.as_ref().map(|(text, _)| text),
+            expected,
+            "{prefix:?}"
+        );
+    }
+}
+
+#[test]
 fn read_progress_strips_control_characters() {
     let root = tempfile::tempdir().unwrap();
     fs::write(

@@ -1,7 +1,7 @@
 //! Interpret provider control events and failed-process diagnostics.
 
 use regex::Regex;
-use serde::de::IgnoredAny;
+use serde::de::{IgnoredAny, IntoDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -26,6 +26,43 @@ pub enum Outcome {
     Limited(u64),
 }
 
+/// Provider tags shared by recovery and the dashboard. Unknown names still
+/// identify provider activity, unlike a missing or malformed tag.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    /// Claude session or background task update.
+    System,
+    /// Claude assistant message.
+    Assistant,
+    /// Tool results returned to Claude.
+    User,
+    /// Claude quota update.
+    RateLimitEvent,
+    /// Claude turn result.
+    Result,
+    /// Provider diagnostic.
+    Error,
+    /// Codex session initialization.
+    #[serde(rename = "thread.started")]
+    ThreadStarted,
+    /// Codex item start.
+    #[serde(rename = "item.started")]
+    ItemStarted,
+    /// Codex item completion.
+    #[serde(rename = "item.completed")]
+    ItemCompleted,
+    /// Successful Codex turn.
+    #[serde(rename = "turn.completed")]
+    TurnCompleted,
+    /// Failed Codex turn.
+    #[serde(rename = "turn.failed")]
+    TurnFailed,
+    /// An event the provider added independently of Agentbox.
+    #[serde(other)]
+    Other,
+}
+
 /// One structured line from the supervisor or a provider's stdout.
 #[derive(Deserialize)]
 pub struct LogEvent {
@@ -41,12 +78,8 @@ pub struct LogEvent {
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     pub turns: Option<u16>,
     /// Provider event name.
-    #[serde(
-        rename = "type",
-        default,
-        deserialize_with = "deserialize_optional_field"
-    )]
-    pub event_type: Option<String>,
+    #[serde(rename = "type", default, deserialize_with = "deserialize_event_kind")]
+    pub kind: Option<EventKind>,
     /// Claude event subtype. A system init event carries the session ID.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     subtype: Option<String>,
@@ -332,8 +365,8 @@ impl LogEvent {
         if !self.is_session_start() {
             return None;
         }
-        let id = match self.event_type.as_deref()? {
-            "thread.started" => &self.thread_id,
+        let id = match self.kind? {
+            EventKind::ThreadStarted => &self.thread_id,
             _ => &self.session_id,
         };
         id.as_deref()?.parse().ok()
@@ -343,9 +376,9 @@ impl LogEvent {
     /// `thread.started` or Claude's `system` event with the `init` subtype.
     /// Claude's other `system` events report progress within a session.
     pub fn is_session_start(&self) -> bool {
-        match self.event_type.as_deref() {
-            Some("thread.started") => true,
-            Some("system") => self.subtype.as_deref() == Some("init"),
+        match self.kind {
+            Some(EventKind::ThreadStarted) => true,
+            Some(EventKind::System) => self.subtype.as_deref() == Some("init"),
             _ => false,
         }
     }
@@ -356,25 +389,35 @@ impl LogEvent {
     ///
     /// Panics if the built-in reset timestamp expression is invalid.
     pub fn turn_outcome(&self, now: u64) -> Option<Outcome> {
-        match self.event_type.as_deref()? {
-            "rate_limit_event" => {
+        if let Some((message, reset)) = self.failure_details() {
+            return Some(classify_provider_error(&message, reset, now));
+        }
+        match self.kind? {
+            EventKind::RateLimitEvent => {
                 let info = self.rate_limit_info.as_ref()?;
                 (info.status.as_deref() == Some("rejected"))
                     .then(|| Outcome::Limited(retry_deadline(info.reset.seconds(), now)))
             }
-            "turn.completed" => Some(Outcome::Success),
-            "result" if self.is_error != Some(true) => Some(Outcome::Success),
-            "error" | "turn.failed" | "result" => {
-                let (message, reset) = self.error_details();
-                Some(classify_provider_error(&message, reset, now))
-            }
+            EventKind::TurnCompleted | EventKind::Result => Some(Outcome::Success),
             _ => None,
         }
     }
 
-    /// Join the error code, message and result text, and pick the reset
-    /// time: the error's own, else the event's top-level one.
-    fn error_details(&self) -> (String, ResetTime) {
+    /// Return the trimmed diagnostic for a failed turn with a message.
+    pub fn turn_error(&self) -> Option<String> {
+        let (text, _) = self.failure_details()?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// Join the failed turn's diagnostic fields. A nested reset takes
+    /// precedence over the event's deadline, even when explicitly null.
+    fn failure_details(&self) -> Option<(String, ResetTime)> {
+        match self.kind? {
+            EventKind::Error | EventKind::TurnFailed => {}
+            EventKind::Result if self.is_error == Some(true) => {}
+            _ => return None,
+        }
         let (code, message, reset) = match &self.error {
             Some(ProviderError::Details(error)) => {
                 let fields = &error.fields;
@@ -405,23 +448,7 @@ impl LogEvent {
         } else {
             reset
         };
-        (text, reset)
-    }
-
-    /// Return the error of a provider event that ends a turn in failure,
-    /// such as Claude's failed result or Codex's `turn.failed`, trimmed.
-    pub fn turn_error(&self) -> Option<String> {
-        let failed = match self.event_type.as_deref()? {
-            "result" => self.is_error == Some(true),
-            "error" | "turn.failed" => true,
-            _ => false,
-        };
-        if !failed {
-            return None;
-        }
-        let (text, _) = self.error_details();
-        let text = text.trim();
-        (!text.is_empty()).then(|| text.to_owned())
+        Some((text, reset))
     }
 
     /// Return the event's message when it is plain text.
@@ -439,7 +466,7 @@ impl LogEvent {
 
     /// Identify provider events for log activity timestamps.
     pub fn is_provider_event(&self) -> bool {
-        self.agentbox.is_none() && self.event_type.is_some()
+        self.agentbox.is_none() && self.kind.is_some()
     }
 
     /// Return the provider item type used to show current activity.
@@ -496,16 +523,9 @@ impl LogEvent {
                 {
                     return None;
                 }
-                let output = match &block.content {
-                    Some(ToolOutput::Text(text)) => text.clone(),
-                    Some(ToolOutput::Blocks(blocks)) => blocks
-                        .iter()
-                        .filter_map(|block| block.value()?.fields.text.as_deref())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    None => String::new(),
-                };
-                Some((block.tool_use_id.as_deref()?, output))
+                let id = block.tool_use_id.as_deref()?;
+                let output = block.content.as_ref().map_or_default(ToolOutput::text);
+                Some((id, output))
             })
             .collect()
     }
@@ -612,6 +632,20 @@ impl<T> Decoded<T> {
     }
 }
 
+impl ToolOutput {
+    /// Preserve the order of text blocks and skip non-text content.
+    fn text(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|block| block.value()?.fields.text.as_deref())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+
 impl ResetTime {
     /// Return the reset as whole Unix seconds, truncating a fractional
     /// value. A missing, null or invalid reset has no time.
@@ -689,6 +723,20 @@ fn retry_deadline(reset: Option<u64>, now: u64) -> u64 {
         Some(time) if time > now && u32::try_from(time).is_ok() => time + MARGIN,
         _ => now + FALLBACK,
     }
+}
+
+/// Decode only string tags. A derived enum also accepts objects such as
+/// `{"error":null}`, which are malformed in a provider's type field.
+///
+/// # Errors
+///
+/// Propagates deserializer failures.
+fn deserialize_event_kind<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<EventKind>, D::Error> {
+    deserialize_optional_field::<_, String>(deserializer)?
+        .map(|name| EventKind::deserialize(name.into_deserializer()))
+        .transpose()
 }
 
 /// Treat malformed optional fields like absent fields.

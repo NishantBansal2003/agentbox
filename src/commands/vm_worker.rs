@@ -20,9 +20,9 @@ impl VmWorkerArgs {
     /// # Errors
     ///
     /// Reports invalid state, lock failures and SDK launch errors.
-    pub fn execute(&self) -> Result<u8, CommandError> {
+    pub fn execute(self) -> Result<u8, CommandError> {
         vm::ensure_private_directory(&self.state)?;
-        let state = RunState::from_dir(self.state.clone());
+        let state = RunState::from_dir(self.state);
         let _worker = vm::lock_path(&state.worker_lock())?;
         let request = state.plan()?;
         let disk = request

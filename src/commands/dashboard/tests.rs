@@ -2,11 +2,234 @@
 
 use super::*;
 use std::io::Write as _;
+use std::net::TcpStream;
+use std::thread;
 
 const CALL: &[u8] =
     br#"{"type":"assistant","message":{"model":"m","content":[{"type":"tool_use","name":"Bash"}]}}"#;
 /// Unix seconds of the time that the event fixtures carry.
 const WRITTEN: u64 = 1_798_024_744;
+
+#[test]
+fn serve_rejects_other_routes_and_hosts() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let address = server.server_addr().to_ip().unwrap();
+    let host = address.to_string();
+    thread::scope(|scope| {
+        scope.spawn(|| serve(&server, None));
+        let responses = [
+            ("POST /", host.as_str()),
+            ("GET /?a", &host),
+            ("GET /other", &host),
+            ("GET /", "localhost"),
+        ]
+        .map(|(route, name)| request_page(address, route, name));
+        server.unblock();
+        for response in responses {
+            let response = response.unwrap();
+            assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+            assert!(response.ends_with("\r\n\r\n"), "{response}");
+        }
+    });
+}
+
+#[test]
+fn serve_lists_retained_runs() {
+    let home = retained_run();
+    let registry = home.path().join("state/agentbox/gondolin-runs");
+    fs::write(registry.join("notes.txt"), "not a registry entry").unwrap();
+    fs::create_dir(registry.join("ignored.json")).unwrap();
+    let html = dashboard_page(&home);
+    let task = home.path().join("run");
+    for expected in [
+        "<title>run · Stopped</title>".to_owned(),
+        "<div class=top><h2>run</h2><span class=\"phase stopped\">Stopped</span>".to_owned(),
+        format!(
+            "<p class=state><b>Stopped.</b></p><dl class=steps><dt>Continue</dt><dd><code \
+             class=copy>agentbox resume {}</code></dd></dl>",
+            task.display()
+        ),
+    ] {
+        assert!(html.contains(&expected), "{expected} missing from {html}");
+    }
+}
+
+#[test]
+fn serve_sorts_tasks_and_skips_stale_records() {
+    let home = retained_run();
+    let registry = home.path().join("state/agentbox/gondolin-runs");
+    let broken = home.path().join("a<b>");
+    let state = RunState::new(&broken.join(crate::vm::STATE_DIR));
+    fs::create_dir_all(state.dir()).unwrap();
+    fs::write(state.launch_plan(), "{").unwrap();
+    runs::write_json(&registry.join("z.json"), &broken).unwrap();
+    runs::write_json(&registry.join("old.json"), &home.path().join("old")).unwrap();
+    let html = dashboard_page(&home);
+    assert!(html.contains("<title>Agentbox · 0 running</title>"));
+    assert_eq!(html.matches("<section id=task-").count(), 2);
+    let (first, second) = html.split_once("<section id=task-1>").unwrap();
+    assert!(first.contains("<section id=task-0>"));
+    assert!(first.contains("<h2>a&lt;b&gt;</h2>"));
+    assert!(first.contains("<pre>cannot read the saved launch plan"));
+    assert!(second.contains("<h2>run</h2>"));
+}
+
+#[test]
+fn serve_reports_corrupt_registry() {
+    let home = retained_run();
+    fs::write(
+        home.path().join("state/agentbox/gondolin-runs/run.json"),
+        "{",
+    )
+    .unwrap();
+    let response = dashboard_response(&home);
+    assert!(response.starts_with("HTTP/1.1 500 "));
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    let error = serde_json::from_str::<PathBuf>("{").unwrap_err();
+    assert_eq!(
+        body,
+        format!("<p>cannot read the Agentbox run registry: {error}</p>")
+    );
+}
+
+#[test]
+fn serve_selected_task_survives_a_disconnected_client() {
+    let home = retained_run();
+    let task = home.path().join("run");
+    fs::write(task.join("out/DONE"), []).unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let address = server.server_addr().to_ip().unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    write!(
+        client,
+        "GET / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    drop(client);
+    let response = thread::scope(|scope| {
+        scope.spawn(|| serve(&server, Some(&task)));
+        let result = request_page(address, "GET /", &address.to_string());
+        server.unblock();
+        result.unwrap()
+    });
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(response.contains("<title>run · Done</title>"));
+    assert!(response.contains("<p class=state><b>Finished.</b></p>"));
+    assert!(response.contains(&format!("<code class=copy>{}/out</code>", task.display())));
+}
+
+#[test]
+fn serve_highlights_a_blocker() {
+    let home = retained_run();
+    fs::write(home.path().join("run/out/BLOCKERS.md"), "needs <a> key").unwrap();
+    let html = dashboard_page(&home);
+    assert!(
+        html.contains("<div class=alert><b>Blocker</b><pre>needs &lt;a&gt; key</pre></div>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn serve_tells_how_to_continue_an_exited_run() {
+    let home = retained_run();
+    let task = home.path().join("run");
+    let state = task.join(".agentbox-gondolin/run");
+    fs::remove_file(state.join("stop")).unwrap();
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(state.join("output.log"))
+        .unwrap();
+    writeln!(
+        log,
+        r#"{{"type":"result","is_error":true,"result":"API Error: 502 dns lookup failed"}}"#
+    )
+    .unwrap();
+    writeln!(log, "Gondolin execution failed: <vm> exited").unwrap();
+    let path = task.display();
+    for (code, expected) in [
+        (
+            "77",
+            format!(
+                "<b>The agent's sign-in has expired.</b></p><dl class=steps><dt>Sign in</dt><dd>\
+                 <code class=copy>agentbox login {path}</code></dd><dt>Continue</dt>"
+            ),
+        ),
+        (
+            "75",
+            "<b>Stopped after its last allowed turn without finishing.</b>".to_owned(),
+        ),
+        (
+            "1",
+            format!(
+                "<b>Exited with code 1.</b></p><div class=problems><div><span class=label>Last \
+                 turn failed</span><div><code>API Error: 502 dns lookup failed</code></div></div>\
+                 <div><span class=label>Sandbox's last message</span><div><code>Gondolin \
+                 execution failed: &lt;vm&gt; exited</code></div></div></div><dl class=steps>\
+                 <dt>Read the log</dt><dd><code class=copy>agentbox logs {path}</code></dd><dt>\
+                 Continue</dt><dd><code class=copy>agentbox resume {path}</code></dd></dl>"
+            ),
+        ),
+    ] {
+        fs::write(state.join("exit"), code).unwrap();
+        let html = dashboard_page(&home);
+        assert!(
+            html.contains(&expected),
+            "{code}: {expected} missing from {html}"
+        );
+    }
+}
+
+#[test]
+fn serve_shows_progress() {
+    let home = retained_run();
+    fs::write(home.path().join("run/out/PROGRESS.md"), "unit 01 <done>\n").unwrap();
+    let html = dashboard_page(&home);
+    assert!(html.contains("<h3>Progress</h3>"), "{html}");
+    assert!(
+        html.contains("<li><time></time><span>unit 01 &lt;done&gt;</span></li>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn serve_shows_vm_use_only_while_running() {
+    let home = retained_run();
+    let state = RunState::of_task(&home.path().join("run")).unwrap();
+    let lock = crate::vm::lock_path(&state.worker_lock()).unwrap();
+    let running = dashboard_page(&home);
+    drop(lock);
+    let stopped = dashboard_page(&home);
+    let vm = "<div class=card><h3>VM</h3>";
+    assert!(running.contains(vm), "{running}");
+    assert!(!stopped.contains(vm), "{stopped}");
+}
+
+#[test]
+fn serve_refreshes_without_closing_expanded_parts() {
+    let home = tempfile::tempdir().unwrap();
+    let html = dashboard_page(&home);
+    for expected in [
+        "<noscript><meta http-equiv=refresh content=3></noscript>",
+        "for (const d of page.querySelectorAll('details')) d.open = open.has(key(d));",
+        "document.body.replaceWith(page.body);",
+        "if (!getSelection().isCollapsed) return;",
+        "if (top) box.scrollTop = top;",
+        "<p id=offline>",
+        "<footer>Page updated ",
+        " · times in Asia/Kolkata</footer>",
+    ] {
+        assert!(html.contains(expected), "{expected} missing from {html}");
+    }
+    assert_eq!(html.matches("http-equiv=refresh").count(), 1, "{html}");
+}
+
+#[test]
+fn serve_handles_a_missing_registry() {
+    let home = tempfile::tempdir().unwrap();
+    let html = dashboard_page(&home);
+    assert!(html.contains("<title>Agentbox</title>"), "{html}");
+    assert!(html.contains("No retained runs"), "{html}");
+}
 
 #[test]
 fn update_counts_each_line_once() {
@@ -184,6 +407,36 @@ fn record_event_gives_a_resumed_subagent_the_model_of_its_first_call() {
 }
 
 #[test]
+fn record_event_updates_the_resumed_task() {
+    let summary = summarize(&[
+        task_started("x", "local_agent", "first"),
+        task_finished("x", "completed"),
+        task_started("x", "local_agent", "resume"),
+        r#"{"type":"system","subtype":"task_progress","task_id":"x","description":"Running ls"}"#
+            .into(),
+        task_finished("x", "failed"),
+    ]);
+    let states: Vec<_> = summary
+        .tasks
+        .iter()
+        .map(|task| {
+            (
+                task.progress.as_deref(),
+                task.status.as_deref(),
+                task.finished,
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (None, Some("completed"), true),
+            (Some("Running ls"), Some("failed"), true),
+        ]
+    );
+}
+
+#[test]
 fn record_event_tracks_the_turn_and_its_session_start() {
     let summary = summarize(&[
         r#"{"agentbox":"running","agent":"claude","turn":2}"#.into(),
@@ -315,6 +568,14 @@ fn record_event_lists_a_codex_item_once() {
         );
     }
     assert_eq!(summary.activity, "command_execution");
+}
+
+#[test]
+fn record_event_updates_activity_for_completion_without_a_start() {
+    let summary =
+        summarize(&[r#"{"type":"item.completed","item":{"type":"command_execution"}}"#.into()]);
+    assert_eq!(summary.activity, "command_execution");
+    assert_eq!(summary.recent_tools.len(), 0);
 }
 
 #[test]
@@ -1126,6 +1387,7 @@ fn split_time_needs_a_leading_rfc_3339_time_and_text() {
             Some((3600, "unit 01 done")),
         ),
         ("1970-01-01T06:30:00+05:30  done", Some((3600, "done"))),
+        ("1970-01-01T01:00+00 done", Some((3600, "done"))),
         ("1970-01-01T01:00:00Z ", None),
         ("1970-01-01T01:00:00Z", None),
         ("1970-01-01 01:00:00Z done", None),
@@ -1164,16 +1426,11 @@ fn render_vm_shows_use_against_the_limits() {
 
 #[test]
 fn render_vm_calls_growth_below_a_tenth_of_a_gib_unchanged() {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the test sizes are small and positive"
-    )]
-    let bytes = |size: f64| (size * GIB).ceil() as u64;
+    const HALF_TENTH_GIB: u64 = (1_u64 << 30).div_ceil(20);
     for (grown, expected) in [
         (0, " · unchanged in the last 10 min · "),
-        (bytes(0.05) - 1, " · unchanged in the last 10 min · "),
-        (bytes(0.05), " · grew 0.1 GiB in the last 10 min · "),
+        (HALF_TENTH_GIB - 1, " · unchanged in the last 10 min · "),
+        (HALF_TENTH_GIB, " · grew 0.1 GiB in the last 10 min · "),
     ] {
         let usage = VmUse {
             disk: Some(0),
@@ -1455,10 +1712,14 @@ fn sample_measures_the_process_that_runs_the_disk() {
     disk.as_file().write_all(&[1; 8192]).unwrap();
     disk.as_file().sync_all().unwrap();
     let drive = format!("file={},format=raw", disk.path().display());
-    let mut vm = std::process::Command::new("sh")
-        .args(["-c", "sleep 30", &drive])
+    let mut vm = std::process::Command::new("/bin/sh")
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .args(["-c", "printf x; read -r line", &drive])
         .spawn()
         .unwrap();
+    vm.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
     let mut monitor = VmMonitor::default();
     let first = monitor.sample(disk.path(), Some(1), 100);
     let second = monitor.sample(disk.path(), Some(1), 100);
@@ -1634,4 +1895,82 @@ fn plan(fields: &str) -> Request {
         r#"{{"sdk":"/s","image":"/i","command":[],"references":[],"host_path_references":[]{separator}{fields}}}"#
     ))
     .unwrap()
+}
+
+fn retained_run() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    let task = home.path().join("run");
+    let state = RunState::new(&task.join(crate::vm::STATE_DIR));
+    fs::create_dir_all(state.dir()).unwrap();
+    let mut request = plan("");
+    request.output = Some(task.join("out"));
+    request.disk = Some(task.join("disk.ext4"));
+    fs::create_dir(task.join("out")).unwrap();
+    runs::write_json(&state.launch_plan(), &request).unwrap();
+    fs::write(state.log(), []).unwrap();
+    fs::write(state.stop_marker(), []).unwrap();
+    let registry = home.path().join("state/agentbox/gondolin-runs");
+    fs::create_dir_all(&registry).unwrap();
+    runs::write_json(&registry.join("run.json"), &task).unwrap();
+    home
+}
+
+fn dashboard_page(home: &tempfile::TempDir) -> String {
+    let response = dashboard_response(home);
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    response
+}
+
+// Run the listener in a private process so registry and time zone changes
+// never affect concurrent tests.
+fn dashboard_response(home: &tempfile::TempDir) -> String {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .env_clear()
+        .env("XDG_STATE_HOME", home.path().join("state"))
+        .env("TZ", "Asia/Kolkata")
+        .env("AGENTBOX_TEST_PAGE", home.path().join("page"))
+        .args([
+            "--exact",
+            "commands::dashboard::tests::serve_page_in_private_registry",
+            "--ignored",
+        ]);
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        child.env("LLVM_PROFILE_FILE", profile);
+    }
+    let result = child.output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    fs::read_to_string(home.path().join("page")).unwrap()
+}
+
+#[test]
+#[ignore = "dashboard_page runs this test with a private registry and timezone"]
+fn serve_page_in_private_registry() {
+    let Some(page) = std::env::var_os("AGENTBOX_TEST_PAGE") else {
+        return;
+    };
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let address = server.server_addr().to_ip().unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| serve(&server, None));
+        let response = request_page(address, "GET /", &address.to_string());
+        server.unblock();
+        let response = response.unwrap();
+        assert!(response.contains("Content-Type: text/html; charset=utf-8\r\n"));
+        fs::write(page, response).unwrap();
+    });
+}
+
+/// Send one request, returning socket errors or a read timeout.
+fn request_page(address: std::net::SocketAddr, route: &str, host: &str) -> io::Result<String> {
+    const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+    let mut stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
+    write!(
+        stream,
+        "{route} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
 }

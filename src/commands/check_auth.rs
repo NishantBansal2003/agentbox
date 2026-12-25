@@ -14,6 +14,8 @@ pub const CHECK_AUTH_COMMAND: &str = "__check-claude-auth";
 pub struct CheckAuthArgs {}
 
 /// The auth method reported by Claude's status command.
+/// An untagged struct variant rejects positional arrays such as
+/// `["claude.ai"]`, which a plain Serde struct would accept.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum AuthStatus {

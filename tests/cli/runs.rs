@@ -1,31 +1,237 @@
 //! Manage retained Gondolin runs through the public CLI.
 
-use super::{agentbox_command, assert_command_failure, run_agentbox, setup};
+use crate::common::{Sandbox, Step, WAIT, assert_command_failure, wait_until};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::PathBuf;
 use std::process::{Child, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
-use tempfile::TempDir;
+
+const STATE: &str = "run/.agentbox-gondolin/run";
+const WORKER: &[&str] = &["__vm-worker", STATE];
+const PRELUDE: &str = r#"unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN OPENAI_BASE_URL
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
+unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ENABLE_CLAUDEAI_MCP_SERVERS=false
+if [ -f "$AGENTBOX_OUT/DONE" ]; then exit 0; fi
+"#;
+
+#[derive(Deserialize)]
+struct Launch {
+    command: Vec<String>,
+    source: Option<PathBuf>,
+    background: Background,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Background {
+    stop_marker: PathBuf,
+    control: PathBuf,
+    model: Option<String>,
+    effort: Option<String>,
+    nested_kvm: bool,
+    kernel_args: Vec<String>,
+}
+
+#[test]
+fn start_background_request() {
+    for provider in ["claude", "codex"] {
+        let home = fixture();
+        let state = home.path().join(STATE);
+        let claude = provider == "claude";
+        if claude {
+            fs::write(
+                home.path().join("run/run.toml"),
+                "agent='claude'\nmodel='opus'\neffort='high'\ndevices.kvm=true\n\
+                 [recovery]\nattempts=3\ntimeout_seconds=60\nresume_session=false\n\
+                 [gondolin]\nsdk='../sdk.mjs'\nimage='../image'\nkernel_args=['a','b']",
+            )
+            .unwrap();
+        }
+        assert_success(&home, &["start", "run"]);
+        assert_success(&home, &["stop", "run"]);
+        let launch: Launch = serde_json::from_str(&home.launch()).unwrap();
+        let auth = if claude {
+            "(cd /tmp && claude auth status --json) | /data/control/agentbox __check-claude-auth\n"
+        } else {
+            ""
+        };
+        let shell = format!("{PRELUDE}{auth}exec /data/control/agentbox __supervise \"$@\"");
+        let mut command = vec!["/bin/sh", "-ec", &shell, "agentbox"];
+        if claude {
+            command.extend([
+                "3",
+                "60",
+                "fresh",
+                "/data/control/PROMPT.md",
+                "claude",
+                "-p",
+                "--dangerously-skip-permissions",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ]);
+        } else {
+            command.extend([
+                "8",
+                "3600",
+                "resume",
+                "/data/control/PROMPT.md",
+                "codex",
+                "exec",
+                "-c",
+                "forced_login_method=chatgpt",
+                "-c",
+                "cli_auth_credentials_store=file",
+                "--ignore-user-config",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--json",
+                "-",
+            ]);
+        }
+        assert_eq!(launch.command, command, "{provider}");
+        assert_eq!(
+            launch.source,
+            (!claude).then(|| home.path().join("run/project")),
+            "{provider}"
+        );
+        let bg = launch.background;
+        assert_eq!(bg.control, state.join("control"), "{provider}");
+        assert_eq!(bg.stop_marker, state.join("stop"), "{provider}");
+        assert_eq!(bg.model.as_deref(), claude.then_some("opus"), "{provider}");
+        assert_eq!(bg.effort.as_deref(), claude.then_some("high"), "{provider}");
+        assert_eq!(bg.nested_kvm, claude, "{provider}");
+        let kernel: &[&str] = if claude { &["a", "b"] } else { &[] };
+        assert_eq!(bg.kernel_args, kernel, "{provider}");
+    }
+}
+
+#[test]
+fn start_registers_canonical_task() {
+    for (xdg, base) in [("state", "state"), ("relative", ".local/state")] {
+        let home = fixture();
+        let root = home.path();
+        symlink("run", root.join("alias")).unwrap();
+        let mut cmd = home.command(&["start", "alias"]);
+        if xdg == "relative" {
+            cmd.env("XDG_STATE_HOME", xdg);
+        }
+        let index = home.expect(&Step::new("node", "output", 0));
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{xdg}: {output:?}");
+        let state = root.join(STATE);
+        wait_until(|| fs::read(state.join("exit")).is_ok_and(|bytes| bytes == b"0"));
+        assert_eq!(home.call(index).argv[4], home.launch(), "{xdg}");
+        let task = root.join("run");
+        let key = Sha256::digest(task.as_os_str().as_encoded_bytes());
+        let registry = root.join(base).join("agentbox/gondolin-runs");
+        assert_eq!(
+            fs::metadata(&registry).unwrap().mode() & 0o777,
+            0o700,
+            "{xdg}"
+        );
+        assert_eq!(
+            fs::read(registry.join(format!("{key:x}.json"))).unwrap(),
+            serde_json::to_vec(&task).unwrap(),
+            "{xdg}"
+        );
+    }
+}
+
+#[test]
+fn start_registry_errors() {
+    let home = fixture();
+    let output = home
+        .command(&["start", "run"])
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .unwrap();
+    assert_eq!(
+        assert_command_failure(&output),
+        "cannot manage Gondolin run: no host state directory is configured\n"
+    );
+    let home = fixture();
+    let registry = home.path().join("state/agentbox/gondolin-runs");
+    fs::create_dir_all(&registry).unwrap();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        assert_command_failure(&home.run(&["start", "run"])),
+        format!(
+            "Gondolin state must be a private directory owned by the current user: {}\n",
+            registry.display()
+        )
+    );
+}
+
+#[test]
+fn start_retained_files() {
+    let home = fixture();
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    let state = home.path().join(STATE);
+    for file in ["transition.lock", "worker.lock", "ready", "stop"] {
+        assert_eq!(fs::read(state.join(file)).unwrap(), b"", "{file}");
+    }
+    assert_eq!(fs::read(state.join("exit")).unwrap(), b"143");
+    assert_eq!(
+        fs::metadata(state.join("output.log")).unwrap().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read(state.join("control/PROMPT.md")).unwrap(),
+        b"Run the tests."
+    );
+    let copied = fs::read(state.join("control/agentbox")).unwrap();
+    assert!(
+        copied == fs::read(env!("CARGO_BIN_EXE_agentbox")).unwrap(),
+        "control binary differs from the running executable"
+    );
+}
 
 #[test]
 fn start_stop_and_resume_reuse_the_saved_plan() {
     let home = fixture();
     assert_success(&home, &["start", "run"]);
-    assert!(
-        home.path()
-            .join("run/.agentbox-gondolin/run/ready")
-            .is_file()
+    assert!(home.path().join(STATE).join("ready").is_file());
+    assert_eq!(
+        assert_command_failure(&home.run(&["start", "run"])),
+        "cannot manage Gondolin run: task already has a running VM\n"
     );
-    assert!(
-        assert_command_failure(&run_agentbox(&home, &["start", "run"]))
-            .contains("task already has a running VM")
+    assert_eq!(
+        assert_command_failure(&home.run(&["resume", "run"])),
+        "cannot manage Gondolin run: only an unfinished, stopped VM can be resumed\n"
     );
     assert_success(&home, &["stop", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    assert_eq!(
+        assert_command_failure(&home.run(&["start", "run"])),
+        "cannot manage Gondolin run: task already has a retained run; use resume\n"
+    );
+    let state = home.path().join(STATE);
+    let original = home.launch();
+    fs::write(
+        state.join("launch.json"),
+        original.replacen('{', r#"{"extra":true,"#, 1),
+    )
+    .unwrap();
+    fs::write(state.join("ready"), "stale").unwrap();
+    symlink("PROGRESS.md", home.path().join("run/out/DONE")).unwrap();
+    fs::write(home.path().join("run/out/PROGRESS.md"), "progress").unwrap();
     assert_success(&home, &["resume", "run"]);
+    assert_eq!(home.launch(), original);
+    assert_eq!(fs::read(state.join("ready")).unwrap(), b"");
+    assert!(!state.join("stop").exists());
+    assert!(!state.join("exit").exists());
     assert_success(&home, &["stop", "run"]);
-    let logs = run_agentbox(&home, &["logs", "run"]);
+    let logs = home.run(&["logs", "run"]);
     assert!(logs.status.success(), "{logs:?}");
     assert_eq!(
         logs.stdout,
@@ -42,7 +248,7 @@ fn start_reports_unavailable_resource_limits() {
         let without_limits = original.split("[limits]").next().unwrap();
         fs::write(&manifest, format!("{without_limits}\n[limits]\n{limit}\n")).unwrap();
         assert!(
-            assert_command_failure(&run_agentbox(&home, &["start", "run"]))
+            assert_command_failure(&home.run(&["start", "run"]))
                 .contains("cannot apply configured swap, process limits"),
             "{limit}"
         );
@@ -50,23 +256,32 @@ fn start_reports_unavailable_resource_limits() {
 }
 
 #[test]
-fn log_follow_includes_output_written_while_running() {
+fn logs_follow_includes_output_written_while_running() {
     let home = fixture();
     assert_success(&home, &["start", "run"]);
-    let logs = |args: &[&str]| {
-        agentbox_command(&home, args)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
+    let logs = |args: &[&str]| home.command(args).stdout(Stdio::piped()).spawn().unwrap();
     let initial = wait(logs(&["logs", "run"]));
     assert!(initial.status.success(), "{initial:?}");
     let mut follow = logs(&["logs", "--follow", "run"]);
-    thread::sleep(Duration::from_millis(200));
+    let mut pipe = follow.stdout.take().unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut first = [0; 16];
+        pipe.read_exact(&mut first).unwrap();
+        send.send(first).unwrap();
+        let mut rest = Vec::new();
+        pipe.read_to_end(&mut rest).unwrap();
+        rest
+    });
+    let first = recv
+        .recv_timeout(WAIT)
+        .unwrap_or_else(|_| stalled(&mut follow));
+    assert_eq!(&first, b"fixture started\n");
     let early_exit = follow.try_wait().unwrap();
     assert_success(&home, &["stop", "run"]);
     assert_eq!(early_exit, None);
-    let output = wait(follow);
+    let mut output = wait(follow);
+    output.stdout = [first.to_vec(), reader.join().unwrap()].concat();
     assert_eq!(output.stdout, b"fixture started\nfixture stopped\n");
 }
 
@@ -102,12 +317,12 @@ fn resume_reports_an_invalid_manifest() {
     assert_success(&home, &["start", "run"]);
     assert_success(&home, &["stop", "run"]);
     fs::write(home.path().join("run/run.toml"), "invalid").unwrap();
-    let output = run_agentbox(&home, &["resume", "run"]);
+    let output = home.run(&["resume", "run"]);
     assert!(
         assert_command_failure(&output).contains("run.toml"),
         "{output:?}"
     );
-    let logs = run_agentbox(&home, &["logs", "run"]);
+    let logs = home.run(&["logs", "run"]);
     assert_eq!(logs.stdout, b"fixture started\nfixture stopped\n");
 }
 
@@ -117,7 +332,7 @@ fn resume_refuses_completed_runs() {
     assert_success(&home, &["start", "run"]);
     assert_success(&home, &["stop", "run"]);
     fs::write(home.path().join("run/out/DONE"), "").unwrap();
-    let output = run_agentbox(&home, &["resume", "run"]);
+    let output = home.run(&["resume", "run"]);
     assert!(
         assert_command_failure(&output).contains("only an unfinished, stopped VM can be resumed")
     );
@@ -128,12 +343,8 @@ fn resume_reports_a_launch_plan_from_another_version() {
     let home = fixture();
     assert_success(&home, &["start", "run"]);
     assert_success(&home, &["stop", "run"]);
-    fs::write(
-        home.path().join("run/.agentbox-gondolin/run/launch.json"),
-        "{}",
-    )
-    .unwrap();
-    let output = run_agentbox(&home, &["resume", "run"]);
+    fs::write(home.path().join(STATE).join("launch.json"), "{}").unwrap();
+    let output = home.run(&["resume", "run"]);
     assert!(
         assert_command_failure(&output).starts_with(
             "cannot read the saved launch plan; start a new task if another Agentbox \
@@ -148,75 +359,165 @@ fn start_rejects_a_socket_in_shared_input() {
     let home = fixture();
     let _socket =
         std::os::unix::net::UnixListener::bind(home.path().join("run/project/input.sock")).unwrap();
-    let output = run_agentbox(&home, &["start", "run"]);
+    let output = home.run(&["start", "run"]);
     assert!(assert_command_failure(&output).contains("sandbox input contains a special file"));
 }
 
-pub fn fixture() -> TempDir {
-    let home = setup();
+#[test]
+fn vm_worker_exit_record() {
+    let home = fixture();
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    let state = home.path().join(STATE);
+    for code in [23, 1] {
+        fs::remove_file(state.join("ready")).unwrap();
+        let output = if code == 23 {
+            let index = home.expect(&Step::new("node", "output", code));
+            let result = home.run(WORKER);
+            assert_eq!(home.call(index).argv[4], home.launch());
+            assert_eq!(result.stderr, b"");
+            result
+        } else {
+            fs::remove_file(home.path().join("bin/node")).unwrap();
+            let result = home.run(WORKER);
+            assert!(
+                assert_command_failure(&result)
+                    .starts_with("cannot run the Gondolin SDK through Node.js: ")
+            );
+            result
+        };
+        assert_eq!(output.status.code(), Some(i32::from(code)), "{code}");
+        assert_eq!(output.stdout, b"", "{code}");
+        assert_eq!(fs::read(state.join("ready")).unwrap(), b"", "{code}");
+        assert_eq!(
+            fs::read_to_string(state.join("exit")).unwrap(),
+            code.to_string(),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn vm_worker_missing_disk() {
+    let home = fixture();
+    let state = home.path().join(STATE);
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        state.join("launch.json"),
+        r#"{"sdk":"s","image":"i","command":[],"references":[],"host_path_references":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        assert_command_failure(&home.run(WORKER)),
+        "cannot manage Gondolin run: missing retained VM disk\n"
+    );
+    assert!(!state.join("ready").exists());
+    assert!(!state.join("exit").exists());
+    assert_eq!(
+        assert_command_failure(&home.run(&["resume", "run"])),
+        "cannot manage Gondolin run: VM worker exited before launch; see agentbox logs\n"
+    );
+    assert_eq!(
+        fs::read(state.join("output.log")).unwrap(),
+        b"ERROR [agentbox] cannot manage Gondolin run: missing retained VM disk\n"
+    );
+}
+
+#[test]
+fn logs_read_bytes_without_decoding_the_plan() {
+    let home = fixture();
+    let state = home.path().join(STATE);
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("launch.json"), b"{").unwrap();
+    let log = state.join("output.log");
+    assert!(
+        assert_command_failure(&home.run(&["logs", "run"]))
+            .starts_with("cannot create private Gondolin state: ")
+    );
+    let bytes = b"raw\xff\0\npartial";
+    fs::write(log, bytes).unwrap();
+    for args in [&["logs", "run"][..], &["logs", "run", "-f"]] {
+        let output = home.run(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(output.stdout, bytes, "{args:?}");
+        assert_eq!(output.stderr, b"", "{args:?}");
+    }
+}
+
+#[test]
+fn resume_missing_state() {
+    let home = fixture();
+    for command in ["stop", "resume", "logs"] {
+        assert_eq!(
+            assert_command_failure(&home.run(&[command, "run"])),
+            "cannot manage Gondolin run: no retained Gondolin run for this task\n",
+            "{command}"
+        );
+    }
+}
+
+/// Create a configured Codex task with local VM assets.
+pub fn fixture() -> Sandbox {
+    let home = Sandbox::new();
     let root = home.path();
     fs::write(root.join("sdk.mjs"), "").unwrap();
     fs::create_dir(root.join("image")).unwrap();
     fs::write(root.join("run/run.toml"), "agent = 'codex'\nworkspace.path = 'project'\n[gondolin]\nsdk = '../sdk.mjs'\nimage = '../image'\n[limits]\nmemory_gib = 1\nswap_gib = 0\n").unwrap();
-    let node = root.join("node");
-    fs::write(
-        &node,
-        r#"#!/usr/bin/python3
-import json
-import pathlib
-import sys
-import time
-
-request = json.loads(sys.argv[5])
-assert request["background"]["control"]
-assert request["disk"]
-assert "__supervise" in request["command"][2]
-stop_marker = pathlib.Path(request["background"]["stop_marker"])
-print("fixture started", flush=True)
-while not stop_marker.exists():
-    time.sleep(0.02)
-print("fixture stopped", flush=True)
-sys.exit(143)
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(node, fs::Permissions::from_mode(0o700)).unwrap();
     home
 }
 
-fn set_limits(home: &TempDir, limits: &str) {
+fn set_limits(home: &Sandbox, limits: &str) {
     let manifest = home.path().join("run/run.toml");
     let original = fs::read_to_string(&manifest).unwrap();
     let without_limits = original.split("[limits]").next().unwrap();
     fs::write(&manifest, format!("{without_limits}[limits]\n{limits}\n")).unwrap();
 }
 
-fn saved_limits(home: &TempDir) -> [Option<u16>; 3] {
+fn saved_limits(home: &Sandbox) -> [Option<u16>; 3] {
     #[derive(Deserialize)]
     struct Plan {
         memory_gib: Option<u16>,
         cpus: Option<u16>,
         disk_gib: Option<u16>,
     }
-    let plan = fs::read(home.path().join("run/.agentbox-gondolin/run/launch.json")).unwrap();
-    let plan: Plan = serde_json::from_slice(&plan).unwrap();
+    let plan: Plan = serde_json::from_str(&home.launch()).unwrap();
     [plan.memory_gib, plan.cpus, plan.disk_gib]
 }
 
 fn wait(mut child: Child) -> Output {
-    let started = Instant::now();
+    let deadline = std::time::Instant::now() + WAIT;
     while child.try_wait().unwrap().is_none() {
-        if started.elapsed() >= Duration::from_secs(3) {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("CLI did not finish");
+        if std::time::Instant::now() >= deadline {
+            stalled(&mut child);
         }
-        thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     child.wait_with_output().unwrap()
 }
 
-pub fn assert_success(home: &TempDir, args: &[&str]) {
-    let result = run_agentbox(home, args);
+/// Reap a stalled log reader before failing the test.
+fn stalled(child: &mut Child) -> ! {
+    let _ = child.kill();
+    child.wait().unwrap();
+    panic!("logs failed to respond within {WAIT:?}");
+}
+
+/// Run a successful lifecycle command and check each worker launch.
+pub fn assert_success(home: &Sandbox, args: &[&str]) {
+    let call = matches!(args[0], "start" | "resume")
+        .then(|| home.expect(&Step::new("node", "worker", 143)));
+    let result = home.run(args);
     assert!(result.status.success(), "{args:?}: {result:?}");
+    assert_eq!(result.stdout, b"");
+    assert_eq!(result.stderr, b"");
+    if let Some(index) = call {
+        wait_until(|| {
+            fs::read(home.path().join("run/.agentbox-gondolin/run/output.log"))
+                .is_ok_and(|bytes| bytes.ends_with(b"fixture started\n"))
+        });
+        let node = home.call(index);
+        assert_eq!(node.argv[4], home.launch());
+        assert_eq!(node.stdin, b"");
+    }
 }

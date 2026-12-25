@@ -32,25 +32,26 @@ impl ExecArgs {
     /// # Errors
     ///
     /// Reports invalid task settings, inaccessible assets and launch errors.
-    pub fn execute(&self) -> Result<u8, CommandError> {
+    pub fn execute(self) -> Result<u8, CommandError> {
         let config = Config::load(&self.task_dir)?;
         vm::check_resource_limits(&config)?;
         if config.devices.kvm {
             return Err(GondolinError::UnsupportedSettings.into());
         }
-        let mut request = Request::task(&config, &self.sdk, &self.image, self.command.clone())?;
+        let mut request = Request::task(&config, &self.sdk, &self.image, self.command)?;
         let project = request.project();
         let state = vm::checked_state_path(&config, &request.image, project, &request.references)?;
-        let storage = self
+        let (disk, _lock) = self
             .persist
             .then(|| vm::persistent_disk(&state, &config, &request.image, project, None))
-            .transpose()?;
+            .transpose()?
+            .unzip();
         fs::create_dir_all(&config.output_dir).map_err(|source| GondolinError::Output {
             path: config.output_dir.clone(),
             source,
         })?;
         vm::check_tree(&config.output_dir)?;
-        request.disk = storage.as_ref().map(|(disk, _lock)| disk.clone());
+        request.disk = disk;
         Ok(vm::run(&request)?)
     }
 }

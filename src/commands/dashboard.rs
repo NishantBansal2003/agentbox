@@ -1,7 +1,7 @@
 //! Serve a local dashboard for retained Gondolin runs.
 
 use super::CommandError;
-use crate::runner::LogEvent;
+use crate::runner::{EventKind, LogEvent};
 use crate::runs::{self, RunState, Status};
 use crate::vm::Request;
 use clap::Args;
@@ -267,7 +267,6 @@ struct Quota {
 }
 
 /// One tool call shown under recent tool calls or recent errors.
-#[derive(Clone)]
 struct ToolCall {
     /// Who made the call: `lead`, or the subagent's name.
     agent: String,
@@ -379,27 +378,33 @@ impl DashboardArgs {
         }
         let server =
             Server::http(ADDRESS).map_err(|err| DashboardError::Listen(err.to_string()))?;
-        // Keep each task's summary between refreshes and read only new lines.
-        let mut summaries = HashMap::new();
-        for request in server.incoming_requests() {
-            let same_host = request
-                .headers()
-                .iter()
-                .any(|header| header.field.equiv("Host") && header.value.as_str() == ADDRESS);
-            if !same_host || request.method() != &Method::Get || request.url() != "/" {
-                let _ = request.respond(Response::empty(404));
-                continue;
-            }
-            let page = render(self.task_dir.as_ref(), &mut summaries);
-            let status = if page.is_ok() { 200 } else { 500 };
-            let html = page.unwrap_or_else(|err| format!("<p>{}</p>", escape(&err.to_string())));
-            let mut response = Response::from_string(html).with_status_code(status);
-            if let Ok(header) = Header::from_bytes("Content-Type", "text/html; charset=utf-8") {
-                response.add_header(header);
-            }
-            let _ = request.respond(response);
-        }
+        serve(&server, self.task_dir.as_ref());
         Ok(())
+    }
+}
+
+/// Respond to requests addressed to this listener until it closes.
+fn serve(server: &Server, task: Option<&PathBuf>) {
+    let address = server.server_addr().to_string();
+    // Keep each task's summary between refreshes and read only new lines.
+    let mut summaries = HashMap::new();
+    for request in server.incoming_requests() {
+        let same_host = request
+            .headers()
+            .iter()
+            .any(|header| header.field.equiv("Host") && header.value.as_str() == address);
+        if !same_host || request.method() != &Method::Get || request.url() != "/" {
+            let _ = request.respond(Response::empty(404));
+            continue;
+        }
+        let page = render(task, &mut summaries);
+        let status = if page.is_ok() { 200 } else { 500 };
+        let html = page.unwrap_or_else(|err| format!("<p>{}</p>", escape(&err.to_string())));
+        let mut response = Response::from_string(html).with_status_code(status);
+        if let Ok(header) = Header::from_bytes("Content-Type", "text/html; charset=utf-8") {
+            response.add_header(header);
+        }
+        let _ = request.respond(response);
     }
 }
 
@@ -527,12 +532,12 @@ fn render_task(
         summary.render_work(&mut work, now, running);
         summary.render_quotas(&mut side, now, zone);
     }
-    let usage = plan
-        .as_ref()
-        .and_then(|plan| Some((plan.disk.as_deref().filter(|_| running)?, plan.cpus)))
-        .map(|(disk, cpus)| cache.vm.sample(disk, cpus, now));
-    if let (Some(usage), Some(plan)) = (&usage, &plan) {
-        render_vm(&mut side, usage, plan);
+    if running
+        && let Some(plan) = &plan
+        && let Some(disk) = &plan.disk
+    {
+        let usage = cache.vm.sample(disk, plan.cpus, now);
+        render_vm(&mut side, &usage, plan);
     }
     render_columns(html, &work, &side);
     html.push_str("</section>");
@@ -627,73 +632,81 @@ impl RunSummary {
         if self.run_started.is_none() {
             self.run_started = log_event.written_at();
         }
-        match log_event.event_type.as_deref() {
-            Some("rate_limit_event") => self.record_quotas(log_event),
-            Some("result" | "turn.completed") => {
+        match log_event.kind {
+            Some(EventKind::RateLimitEvent) => self.record_quotas(log_event),
+            Some(EventKind::Result | EventKind::TurnCompleted) => {
                 self.turn_error = log_event.turn_error().as_deref().map(keep_error);
                 self.activity = "turn ended".into();
             }
-            Some("error" | "turn.failed") => {
+            Some(EventKind::Error | EventKind::TurnFailed) => {
                 self.turn_error = log_event.turn_error().as_deref().map(keep_error);
             }
-            Some("system" | "thread.started") if log_event.is_session_start() => {
+            Some(EventKind::System | EventKind::ThreadStarted) if log_event.is_session_start() => {
                 if let Some(model) = &log_event.model {
                     self.lead_model = Some(model.clone());
                 }
                 self.activity = "session started".into();
                 self.turn_started = log_event.written_at();
             }
-            Some("system") => self.record_task(log_event),
-            Some("item.started" | "item.completed") => {
+            Some(EventKind::System) => self.record_task(log_event),
+            Some(EventKind::ItemStarted) => {
                 let item = log_event.item_type().unwrap_or("working");
-                self.activity = item.into();
-                // A completed item repeats the call its start already listed.
-                if log_event.event_type.as_deref() == Some("item.started") {
-                    self.record_tool_call(ToolCall {
-                        agent: "lead".into(),
-                        tool: item.to_owned(),
-                        id: None,
-                        command: None,
-                        at: None,
-                        error: None,
-                    });
-                }
-            }
-            Some("assistant") => {
-                self.record_model(log_event);
-                let Some(tool) = log_event.assistant_tool() else {
-                    self.activity = "responding".into();
-                    return;
-                };
-                self.activity = tool.into();
-                let started =
-                    log_event.parent_tool_use_id().is_none() && matches!(tool, "Agent" | "Task");
-                if started
-                    && let (Some(id), Some(name)) = (
-                        log_event.assistant_tool_id(),
-                        log_event.assistant_tool_command(),
-                    )
-                {
-                    self.subagents.insert(id.to_owned(), cut(name, AGENT_CHARS));
-                }
+                item.clone_into(&mut self.activity);
                 self.record_tool_call(ToolCall {
-                    agent: self.agent_name(log_event.parent_tool_use_id()),
-                    tool: tool.to_owned(),
-                    id: log_event.assistant_tool_id().map(str::to_owned),
-                    command: log_event
-                        .assistant_tool_command()
-                        .map(|text| cut(text, COMMAND_CHARS)),
-                    at: log_event.written_at(),
+                    agent: "lead".into(),
+                    tool: item.to_owned(),
+                    id: None,
+                    command: None,
+                    at: None,
                     error: None,
                 });
             }
-            Some("user") => {
+            Some(EventKind::ItemCompleted) => {
+                // The start already added this call to the history.
+                self.activity = log_event.item_type().unwrap_or("working").into();
+            }
+            Some(EventKind::Assistant) => self.record_assistant(log_event),
+            Some(EventKind::User) => {
                 for (id, output) in log_event.tool_errors() {
                     self.record_tool_error(id, &output);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Track the assistant's model even when its message has no tool call.
+    fn record_assistant(&mut self, event: &LogEvent) {
+        let parent = event.parent_tool_use_id();
+        if let Some(model) = event.assistant_model() {
+            if let Some(parent) = parent {
+                self.subagent_models
+                    .insert(parent.to_owned(), model.to_owned());
+            } else {
+                self.lead_model = Some(model.to_owned());
+            }
+        }
+        let Some(tool) = event.assistant_tool() else {
+            self.activity = "responding".into();
+            return;
+        };
+        tool.clone_into(&mut self.activity);
+        let id = event.assistant_tool_id();
+        let command = event.assistant_tool_command();
+        if parent.is_none()
+            && matches!(tool, "Agent" | "Task")
+            && let (Some(id), Some(name)) = (id, command)
+        {
+            self.subagents.insert(id.to_owned(), cut(name, AGENT_CHARS));
+        }
+        self.record_tool_call(ToolCall {
+            agent: self.agent_name(parent),
+            tool: tool.to_owned(),
+            id: id.map(str::to_owned),
+            command: command.map(|text| cut(text, COMMAND_CHARS)),
+            at: event.written_at(),
+            error: None,
+        });
     }
 
     /// Remember a non-empty plain-text log line, without control characters,
@@ -752,8 +765,9 @@ impl RunSummary {
             });
             return;
         }
+        // A resumed task reuses its ID. Keep the earlier run intact.
         if let Some((id, progress)) = log_event.task_progress() {
-            if let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) {
+            if let Some(task) = self.tasks.iter_mut().rfind(|task| task.id == id) {
                 task.progress = progress.map(|text| cut(text, LINE_CHARS));
             }
             return;
@@ -761,7 +775,7 @@ impl RunSummary {
         let Some((id, status, summary)) = log_event.task_finished() else {
             return;
         };
-        let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
+        let Some(task) = self.tasks.iter_mut().rfind(|task| task.id == id) else {
             return;
         };
         task.finished = true;
@@ -810,20 +824,6 @@ impl RunSummary {
         {
             call.error = Some(keep_error(output));
         }
-    }
-
-    /// Record the model that wrote an assistant message, as the lead's or as
-    /// that of the subagent the parent call started.
-    fn record_model(&mut self, log_event: &LogEvent) {
-        let Some(model) = log_event.assistant_model() else {
-            return;
-        };
-        let Some(parent) = log_event.parent_tool_use_id() else {
-            self.lead_model = Some(model.to_owned());
-            return;
-        };
-        self.subagent_models
-            .insert(parent.to_owned(), model.to_owned());
     }
 
     /// Return the model of a subagent's latest message.
@@ -1311,24 +1311,19 @@ fn render_settings(
         "<dl><dt>Task folder</dt><dd><code class=copy>{}</code></dd>",
         escape(&task.to_string_lossy())
     );
-    if let Some(plan) = plan {
-        match (&plan.checkout, &plan.source) {
-            (Some(checkout), _) => {
-                let _ = write!(
-                    html,
-                    "<dt>Project</dt><dd><code>{}</code></dd>",
-                    escape(&checkout.to_string_lossy())
-                );
-            }
-            (None, Some(source)) => {
-                let _ = write!(
-                    html,
-                    "<dt>Project</dt><dd>copied from <code>{}</code></dd>",
-                    escape(&source.to_string_lossy())
-                );
-            }
-            (None, None) => {}
-        }
+    if let Some(plan) = plan
+        && let Some(project) = plan.checkout.as_ref().or(plan.source.as_ref())
+    {
+        let prefix = if plan.checkout.is_some() {
+            ""
+        } else {
+            "copied from "
+        };
+        let _ = write!(
+            html,
+            "<dt>Project</dt><dd>{prefix}<code>{}</code></dd>",
+            escape(&project.to_string_lossy())
+        );
     }
     let background = plan.and_then(|plan| plan.background.as_ref());
     render_models(

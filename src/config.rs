@@ -280,10 +280,6 @@ impl Config {
     ///
     /// Rejects unreadable manifests, invalid settings and invalid mount paths.
     pub fn load(task_dir: &Path) -> Result<Self, ConfigError> {
-        // With exactly this much RAM, QEMU places the initramfs so it ends on
-        // the last byte of memory, where microvm keeps its ACPI tables. The
-        // corrupted tables stop the guest from booting.
-        const UNBOOTABLE_MEMORY_GIB: u16 = 2;
         let manifest = task_dir.join("run.toml");
         let text = fs::read_to_string(&manifest).map_err(|source| ConfigError::Read {
             path: manifest.clone(),
@@ -293,41 +289,12 @@ impl Config {
             path: manifest,
             source,
         })?;
-        let agent = Agent::parse(&config.agent).ok_or(ConfigError::Agent(config.agent))?;
-
-        if config.limits.swap_gib.is_some() && config.limits.memory_gib.is_none() {
-            return Err(ConfigError::SwapWithoutMemory);
-        }
-        if config.limits.memory_gib.map(NonZeroU16::get) == Some(UNBOOTABLE_MEMORY_GIB) {
-            return Err(ConfigError::UnbootableMemory);
-        }
-
-        if config.model.as_deref().is_some_and(|model| {
-            model.is_empty()
-                || model.starts_with('-')
-                || model.contains(char::is_whitespace)
-                || model.contains(char::is_control)
-        }) {
-            return Err(ConfigError::Model);
-        }
-        if config.effort.as_deref().is_some_and(|effort| {
-            effort.is_empty() || !effort.bytes().all(|byte| byte.is_ascii_lowercase())
-        }) {
-            return Err(ConfigError::Effort);
-        }
-
+        let agent = config.validate()?;
         let workspace = config.workspace.resolve_workspace(task_dir)?;
         let gondolin = config
             .gondolin
-            .map(|assets| {
-                Ok::<_, ConfigError>(Gondolin {
-                    sdk: resolve_manifest_path(task_dir, &assets.sdk)?,
-                    image: resolve_manifest_path(task_dir, &assets.image)?,
-                    kernel_args: assets.kernel_args,
-                })
-            })
+            .map(|assets| assets.resolve(task_dir))
             .transpose()?;
-
         let prompt = task_dir.join("PROMPT.md");
         if !prompt.is_file() {
             return Err(ConfigError::Prompt(prompt));
@@ -358,6 +325,52 @@ impl Config {
     }
 }
 
+impl Gondolin {
+    /// Resolve the two asset paths, failing if home expansion fails.
+    fn resolve(self, task_dir: &Path) -> Result<Self, ConfigError> {
+        Ok(Self {
+            sdk: resolve_manifest_path(task_dir, &self.sdk)?,
+            image: resolve_manifest_path(task_dir, &self.image)?,
+            ..self
+        })
+    }
+}
+
+impl Manifest {
+    /// Reject an unknown agent or invalid limits and provider settings
+    /// before inspecting any task files.
+    fn validate(&self) -> Result<Agent, ConfigError> {
+        // With exactly this much RAM, QEMU places the initramfs so it ends on
+        // the last byte of memory, where microvm keeps its ACPI tables. The
+        // corrupted tables stop the guest from booting.
+        const UNBOOTABLE_MEMORY_GIB: u16 = 2;
+        let agent =
+            Agent::parse(&self.agent).ok_or_else(|| ConfigError::Agent(self.agent.clone()))?;
+
+        if self.limits.swap_gib.is_some() && self.limits.memory_gib.is_none() {
+            return Err(ConfigError::SwapWithoutMemory);
+        }
+        if self.limits.memory_gib.map(NonZeroU16::get) == Some(UNBOOTABLE_MEMORY_GIB) {
+            return Err(ConfigError::UnbootableMemory);
+        }
+
+        if self.model.as_deref().is_some_and(|model| {
+            model.is_empty()
+                || model.starts_with('-')
+                || model.contains(char::is_whitespace)
+                || model.contains(char::is_control)
+        }) {
+            return Err(ConfigError::Model);
+        }
+        if self.effort.as_deref().is_some_and(|effort| {
+            effort.is_empty() || !effort.bytes().all(|byte| byte.is_ascii_lowercase())
+        }) {
+            return Err(ConfigError::Effort);
+        }
+        Ok(agent)
+    }
+}
+
 impl WorkspaceManifest {
     /// Resolve the optional project and reference paths relative to the task.
     ///
@@ -365,24 +378,68 @@ impl WorkspaceManifest {
     ///
     /// Returns an error if a path or reference name is invalid.
     fn resolve_workspace(self, task_dir: &Path) -> Result<Workspace, ConfigError> {
-        let references = resolve_references(task_dir, self.references)?;
-        let directory = self
-            .path
-            .map(|path| {
-                if path.as_os_str().is_empty() {
-                    return Err(ConfigError::EmptyPath);
-                }
-                let directory = resolve_manifest_path(task_dir, &path)?;
-                if !directory.is_dir() {
-                    return Err(ConfigError::Workspace(directory));
-                }
-                Ok(directory)
-            })
-            .transpose()?;
+        let references = self
+            .references
+            .into_iter()
+            .map(|(name, reference)| reference.resolve(task_dir, name))
+            .collect::<Result<_, _>>()?;
+        let directory = if let Some(path) = self.path {
+            if path.as_os_str().is_empty() {
+                return Err(ConfigError::EmptyPath);
+            }
+            let directory = resolve_manifest_path(task_dir, &path)?;
+            if !directory.is_dir() {
+                return Err(ConfigError::Workspace(directory));
+            }
+            Some(directory)
+        } else {
+            None
+        };
         Ok(Workspace {
             directory,
             mode: self.mode,
             references,
+        })
+    }
+}
+
+impl ReferenceManifest {
+    /// Reject invalid names, inaccessible directories and host paths that
+    /// would hide a guest system directory.
+    fn resolve(self, task_dir: &Path, name: String) -> Result<Reference, ConfigError> {
+        let (path, host_path) = match self {
+            Self::Path(path) => (path, false),
+            Self::Options(options) => (options.path, options.host_path),
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(ConfigError::Name(name));
+        }
+        if path.as_os_str().is_empty() {
+            return Err(ConfigError::Reference(name, path));
+        }
+        let reference_dir = resolve_manifest_path(task_dir, &path)?;
+        if !reference_dir.is_dir() {
+            return Err(ConfigError::Reference(name, reference_dir));
+        }
+        // A reference shown at its host path must not cover the guest's own
+        // system directories or Agentbox's mounts.
+        if host_path {
+            let canonical = canonical_path(&reference_dir)?;
+            if GUEST_SYSTEM_PATHS
+                .iter()
+                .any(|system| canonical.starts_with(system))
+            {
+                return Err(ConfigError::GuestPath(name, canonical));
+            }
+        }
+        Ok(Reference {
+            name,
+            directory: reference_dir,
+            host_path,
         })
     }
 }
@@ -460,56 +517,6 @@ impl Default for Recovery {
             resume_session: true,
         }
     }
-}
-
-/// Resolve reference directories in mount-name order for deterministic checks.
-///
-/// # Errors
-///
-/// Returns an error for an invalid mount name, an inaccessible directory, or
-/// a host path that would hide a guest system directory.
-fn resolve_references(
-    task_dir: &Path,
-    references: BTreeMap<String, ReferenceManifest>,
-) -> Result<Vec<Reference>, ConfigError> {
-    let mut resolved = Vec::with_capacity(references.len());
-    for (name, reference) in references {
-        let (path, host_path) = match reference {
-            ReferenceManifest::Path(path) => (path, false),
-            ReferenceManifest::Options(options) => (options.path, options.host_path),
-        };
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return Err(ConfigError::Name(name));
-        }
-        if path.as_os_str().is_empty() {
-            return Err(ConfigError::Reference(name, path));
-        }
-        let reference_dir = resolve_manifest_path(task_dir, &path)?;
-        if !reference_dir.is_dir() {
-            return Err(ConfigError::Reference(name, reference_dir));
-        }
-        // A reference shown at its host path must not cover the guest's own
-        // system directories or Agentbox's mounts.
-        if host_path {
-            let canonical = canonical_path(&reference_dir)?;
-            if GUEST_SYSTEM_PATHS
-                .iter()
-                .any(|system| canonical.starts_with(system))
-            {
-                return Err(ConfigError::GuestPath(name, canonical));
-            }
-        }
-        resolved.push(Reference {
-            name,
-            directory: reference_dir,
-            host_path,
-        });
-    }
-    Ok(resolved)
 }
 
 /// Expand a leading `~` or resolve the path against the task directory.

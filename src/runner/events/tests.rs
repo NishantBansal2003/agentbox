@@ -88,6 +88,10 @@ fn is_provider_event_requires_an_event_name_and_no_supervisor_phase() {
         ),
         (r#"{"type":"new.provider.event","agentbox":42}"#, false),
         (r#"{"type":42}"#, false),
+        (r#"{"type":{"error":null}}"#, false),
+        (r#"{"type":null}"#, false),
+        (r#"{"type":["result"]}"#, false),
+        (r#"{"type":""}"#, true),
     ] {
         let event = LogEvent::parse(line.as_bytes()).unwrap();
         assert_eq!(event.is_provider_event(), expected, "{line}");
@@ -215,6 +219,13 @@ fn written_at_reads_rfc_3339_times() {
         (r#""2026-12-23T16:49:04+05:30""#, Some(1_798_024_744)),
         (r#""1969-12-31T23:59:59Z""#, None),
         (r#""2026-12-23 11:19:04""#, None),
+        (r#""2024-03-10T02:05-04""#, None),
+        (
+            r#""2026-12-23T11:19:04.123456789123Z""#,
+            Some(1_798_024_744),
+        ),
+        (r#""2026-12-23T11:19:04Z[UTC]""#, None),
+        (r#""2016-12-31T23:59:60Z""#, Some(1_483_228_799)),
         ("1798024744", None),
     ] {
         let line = format!(r#"{{"type":"system","written_at":{time}}}"#);
@@ -235,6 +246,10 @@ fn written_at_falls_back_to_the_message_timestamp() {
             Some(1_798_024_744),
         ),
         (r#"{"type":"assistant","timestamp":"soon"}"#, None),
+        (
+            r#"{"written_at":"bad","timestamp":"2026-12-23T11:19:04Z"}"#,
+            None,
+        ),
     ] {
         let event = LogEvent::parse(line.as_bytes()).unwrap();
         assert_eq!(event.written_at(), expected, "{line}");

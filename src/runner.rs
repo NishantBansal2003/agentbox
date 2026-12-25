@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 mod checkpoint;
 mod events;
 mod process;
-pub use events::{LogEvent, Outcome, SupervisorEvent};
+pub use events::{EventKind, LogEvent, Outcome, SupervisorEvent};
 
 /// Hidden CLI entry point the sandbox uses to start the supervisor.
 pub const SUPERVISE_COMMAND: &str = "__supervise";
@@ -126,18 +126,15 @@ impl Runner {
         let seconds: NonZeroU32 = turn_timeout.parse().map_err(|_| RunnerError::Arguments)?;
         let output_dir = env::var_os("AGENTBOX_OUT").ok_or(RunnerError::Arguments)?;
         fs::create_dir_all(env::var_os("HOME").ok_or(RunnerError::Arguments)?)?;
+        let nonempty_env = |key: &str| env::var(key).ok().filter(|value| !value.is_empty());
         Ok(Self {
             agent,
             args: provider_flags
                 .iter()
                 .map(|flag| String::from(*flag))
                 .collect(),
-            model: env::var("AGENTBOX_MODEL")
-                .ok()
-                .filter(|model| !model.is_empty()),
-            effort: env::var("AGENTBOX_EFFORT")
-                .ok()
-                .filter(|effort| !effort.is_empty()),
+            model: nonempty_env("AGENTBOX_MODEL"),
+            effort: nonempty_env("AGENTBOX_EFFORT"),
             prompt: prompt_path.into(),
             output_dir: output_dir.into(),
             attempts,

@@ -32,6 +32,7 @@ impl LogsArgs {
             io::copy(&mut log, &mut output).map_err(GondolinError::State)?;
             output.flush().map_err(GondolinError::State)?;
             if !self.follow || !state.active()? {
+                // The worker may have written between EOF and lock release.
                 io::copy(&mut log, &mut output).map_err(GondolinError::State)?;
                 return Ok(());
             }

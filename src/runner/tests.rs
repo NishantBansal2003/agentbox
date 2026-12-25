@@ -7,7 +7,7 @@ use tempfile::TempDir;
 
 const SESSION: &str = "b0043530-ee60-4cd2-9d06-871d2be1b637";
 const INCOMPLETE: u8 = 75;
-const COUNT_TURNS: &str = r#"n=$(( $(cat "$AGENTBOX_OUT/turns" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$AGENTBOX_OUT/turns""#;
+const COUNT_TURNS: &str = r#"n=$(( $(/bin/cat "$AGENTBOX_OUT/turns" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$AGENTBOX_OUT/turns""#;
 
 struct RunFixture {
     root: TempDir,
@@ -30,7 +30,7 @@ fn run_turns_saved_limit() {
 fn run_turns_claude_resume() {
     let mut fixture = RunFixture::new();
     let init = format!(
-        r#"test "$(cat)" = 'literal $HOME'
+        r#"test "$(/bin/cat)" = 'literal $HOME'
 echo '{{"type":"system","subtype":"init","session_id":"{SESSION}"}}'"#
     );
     assert_eq!(fixture.run_claude(&init, 1), (INCOMPLETE, vec![]));
@@ -43,7 +43,7 @@ echo '{{"type":"system","subtype":"init","session_id":"{SESSION}"}}'"#
     let args = Agent::Claude.start_args().join(" ");
     let finish = format!(
         r#"shift 2; test "$*" = "{args} --resume {SESSION}"
-touch "$AGENTBOX_OUT/DONE""#
+/bin/touch "$AGENTBOX_OUT/DONE""#
     );
     assert_eq!(fixture.run_claude(&finish, 1), (0, vec![]));
     assert_eq!(fixture.run_claude("exit 9", 1), (0, vec![]));
@@ -106,7 +106,7 @@ fn run_turns_error_after_successful_exit() {
 fn run_turns_timeout() {
     let mut fixture = RunFixture::new();
     fixture.timeout = Duration::from_millis(50);
-    assert_eq!(fixture.run_claude("sleep 30", 1), (1, vec![]));
+    assert_eq!(fixture.run_claude("/bin/sleep 30", 1), (1, vec![]));
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn run_turns_login_required() {
 #[test]
 fn run_turns_quota_rejection() {
     let body = r#"if test -f "$AGENTBOX_OUT/limited"; then exit 0; fi
-touch "$AGENTBOX_OUT/limited"
+/bin/touch "$AGENTBOX_OUT/limited"
 echo '{"type":"turn.failed","error":{"code":"usage_limit_reached","resets_at":1300}}'"#;
     assert_eq!(
         RunFixture::new().run_claude(body, 1),
@@ -151,7 +151,7 @@ fn run_turns_reset_boundaries() {
     ] {
         let body = format!(
             r#"if test -f "$AGENTBOX_OUT/limited"; then exit 0; fi
-touch "$AGENTBOX_OUT/limited"
+/bin/touch "$AGENTBOX_OUT/limited"
 echo '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{reset}}}}}'"#
         );
         assert_eq!(
@@ -170,7 +170,7 @@ fn run_turns_reset_diagnostics() {
     ] {
         let body = format!(
             r#"if test -f "$AGENTBOX_OUT/limited"; then exit 0; fi
-touch "$AGENTBOX_OUT/limited"
+/bin/touch "$AGENTBOX_OUT/limited"
 echo '{message}' >&2; exit 1"#
         );
         assert_eq!(
@@ -230,8 +230,9 @@ fn run_turns_stalled_turns() {
 
 #[test]
 fn run_turns_progress_update_restores_the_turn_budget() {
-    let body =
-        format!(r#"{COUNT_TURNS}; if [ "$n" = 2 ]; then touch "$AGENTBOX_OUT/PROGRESS.md"; fi"#);
+    let body = format!(
+        r#"{COUNT_TURNS}; if [ "$n" = 2 ]; then /bin/touch "$AGENTBOX_OUT/PROGRESS.md"; fi"#
+    );
     assert_eq!(
         RunFixture::new().run_claude(&body, 3),
         (INCOMPLETE, vec![10, 10, 10, 10])
@@ -241,7 +242,7 @@ fn run_turns_progress_update_restores_the_turn_budget() {
 #[test]
 fn run_turns_progress_update_restarts_error_backoff() {
     let body = format!(
-        r#"{COUNT_TURNS}; if [ "$n" = 2 ]; then touch "$AGENTBOX_OUT/PROGRESS.md"; fi; exit 9"#
+        r#"{COUNT_TURNS}; if [ "$n" = 2 ]; then /bin/touch "$AGENTBOX_OUT/PROGRESS.md"; fi; exit 9"#
     );
     assert_eq!(
         RunFixture::new().run_claude(&body, 2),
@@ -290,6 +291,8 @@ impl RunFixture {
         let launch = || {
             let mut shell = Command::new("/bin/sh");
             shell
+                .env_clear()
+                .env("PATH", sandbox_dir)
                 .current_dir(sandbox_dir)
                 .args(["-euc", body, agent.name()]);
             shell

@@ -80,6 +80,8 @@ impl StartArgs {
         });
         runs::write_json(&state.launch_plan(), &request)?;
         runs::register(config.canonical_task_dir())?;
+        // The worker acquires the disk lock before signalling readiness.
+        // Keep the transition lock until that handoff is complete.
         drop(disk_lock);
         state.spawn_worker(false)?;
         Ok(())
@@ -115,12 +117,6 @@ fn supervisor_args(config: &Config) -> Vec<String> {
         format!("{GUEST_CONTROL}/{CONTROL_PROMPT}"),
         config.agent.name().into(),
     ];
-    args.extend(
-        config
-            .agent
-            .start_args()
-            .iter()
-            .map(|arg| (*arg).to_owned()),
-    );
+    args.extend(config.agent.start_args().into_iter().map(str::to_owned));
     args
 }
