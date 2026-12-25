@@ -1183,7 +1183,7 @@ fn cpu_fraction(ticks: u64, elapsed: Duration, ticks_per_second: u64, cpus: u16)
     let ticks = f64::from(u32::try_from(ticks).ok()?);
     let ticks_per_second = f64::from(u32::try_from(ticks_per_second).ok()?);
     let capacity = elapsed.as_secs_f64() * ticks_per_second * f64::from(cpus);
-    (capacity > 0.0).then(|| ticks / capacity)
+    (capacity > 0.0).then_some(ticks / capacity)
 }
 
 /// Append the task's name and phase, and when the agent last wrote output,
