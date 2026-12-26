@@ -1,8 +1,8 @@
 //! Command-line entry point for agentbox runs.
 
 use crate::commands::{
-    CHECK_AUTH_COMMAND, CheckArgs, CheckAuthArgs, CommandError, DashboardArgs, ExecArgs,
-    HealthArgs, LoginArgs, LogsArgs, ResumeArgs, StartArgs, StopArgs, SuperviseArgs, VmWorkerArgs,
+    CheckArgs, CommandError, DashboardArgs, ExecArgs, GuestSetupArgs, HealthArgs, LoginArgs,
+    LogsArgs, ResumeArgs, StartArgs, StopArgs, SuperviseArgs, VmWorkerArgs,
 };
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -10,8 +10,12 @@ use std::process::ExitCode;
 mod agent;
 mod commands;
 mod config;
+mod guest;
 mod runner;
 mod runs;
+#[cfg(test)]
+#[path = "../tests/common/scenario.rs"]
+mod scenario;
 mod vm;
 
 // Clap turns `///` comments into help text, so the parser types and hidden
@@ -52,12 +56,11 @@ enum Commands {
     /// Show the dashboard for a task directory or all existing Agentbox
     /// sandboxes.
     Dashboard(DashboardArgs),
+    #[command(name = guest::SETUP, hide = true, disable_help_flag = true)]
+    GuestSetup(GuestSetupArgs),
     // Guest entry point for provider turns and session recovery.
     #[command(name = runner::SUPERVISE_COMMAND, hide = true, disable_help_flag = true)]
     Supervise(SuperviseArgs),
-    // Guest preflight check for Claude subscription authentication.
-    #[command(name = CHECK_AUTH_COMMAND, hide = true, disable_help_flag = true)]
-    CheckAuth(CheckAuthArgs),
     // Host entry point that owns the detached VM and its locks.
     #[command(name = runs::VM_WORKER_COMMAND, hide = true)]
     VmWorker(VmWorkerArgs),
@@ -101,8 +104,8 @@ impl Commands {
             Self::Health(args) => args.execute()?,
             Self::Logs(args) => args.execute()?,
             Self::Dashboard(args) => args.execute()?,
+            Self::GuestSetup(args) => return args.execute().map(ExitCode::from),
             Self::Supervise(args) => return args.execute().map(ExitCode::from),
-            Self::CheckAuth(args) => return args.execute().map(ExitCode::from),
             Self::VmWorker(args) => return args.execute().map(ExitCode::from),
         }
         Ok(ExitCode::SUCCESS)

@@ -32,6 +32,8 @@ impl ResumeArgs {
         if state.active()? || runs::artifact(request.output.as_deref(), DONE)?.is_some() {
             return Err(lifecycle_error("only an unfinished, stopped VM can be resumed").into());
         }
+        // The embedded bridge must speak the same protocol as guest setup.
+        vm::install_binary(&state.control())?;
         request.apply_limits(&config.limits);
         runs::write_json(&state.launch_plan(), &request)?;
         state.spawn_worker(true)?;

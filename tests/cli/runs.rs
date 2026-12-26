@@ -1,6 +1,6 @@
 //! Manage retained Gondolin runs through the public CLI.
 
-use crate::common::{Sandbox, Step, WAIT, assert_command_failure, wait_until};
+use crate::common::{Action, Sandbox, Step, WAIT, assert_command_failure, wait_until};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -11,12 +11,6 @@ use std::process::{Child, Output, Stdio};
 
 const STATE: &str = "run/.agentbox-gondolin/run";
 const WORKER: &[&str] = &["__vm-worker", STATE];
-const PRELUDE: &str = r#"unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN OPENAI_BASE_URL
-unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
-unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
-export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ENABLE_CLAUDEAI_MCP_SERVERS=false
-if [ -f "$AGENTBOX_OUT/DONE" ]; then exit 0; fi
-"#;
 
 #[derive(Deserialize)]
 struct Launch {
@@ -54,13 +48,7 @@ fn start_background_request() {
         assert_success(&home, &["start", "run"]);
         assert_success(&home, &["stop", "run"]);
         let launch: Launch = serde_json::from_str(&home.launch()).unwrap();
-        let auth = if claude {
-            "(cd /tmp && claude auth status --json) | /data/control/agentbox __check-claude-auth\n"
-        } else {
-            ""
-        };
-        let shell = format!("{PRELUDE}{auth}exec /data/control/agentbox __supervise \"$@\"");
-        let mut command = vec!["/bin/sh", "-ec", &shell, "agentbox"];
+        let mut command = vec!["/data/control/agentbox", "__supervise"];
         if claude {
             command.extend([
                 "3",
@@ -123,7 +111,7 @@ fn start_registers_canonical_task() {
         if xdg == "relative" {
             cmd.env("XDG_STATE_HOME", xdg);
         }
-        let index = home.expect(&Step::new("node", "output", 0));
+        let index = home.expect(&Step::new("node", Action::Output, 0));
         let output = cmd.output().unwrap();
         assert!(output.status.success(), "{xdg}: {output:?}");
         let state = root.join(STATE);
@@ -223,9 +211,15 @@ fn start_stop_and_resume_reuse_the_saved_plan() {
     )
     .unwrap();
     fs::write(state.join("ready"), "stale").unwrap();
+    let binary = state.join("control/agentbox");
+    fs::write(&binary, "old agentbox").unwrap();
     symlink("PROGRESS.md", home.path().join("run/out/DONE")).unwrap();
     fs::write(home.path().join("run/out/PROGRESS.md"), "progress").unwrap();
     assert_success(&home, &["resume", "run"]);
+    assert!(
+        fs::read(binary).unwrap() == fs::read(env!("CARGO_BIN_EXE_agentbox")).unwrap(),
+        "stale guest binary"
+    );
     assert_eq!(home.launch(), original);
     assert_eq!(fs::read(state.join("ready")).unwrap(), b"");
     assert!(!state.join("stop").exists());
@@ -343,15 +337,29 @@ fn resume_reports_a_launch_plan_from_another_version() {
     let home = fixture();
     assert_success(&home, &["start", "run"]);
     assert_success(&home, &["stop", "run"]);
-    fs::write(home.path().join(STATE).join("launch.json"), "{}").unwrap();
-    let output = home.run(&["resume", "run"]);
-    assert!(
-        assert_command_failure(&output).starts_with(
-            "cannot read the saved launch plan; start a new task if another Agentbox \
+    let state = home.path().join(STATE);
+    let previous = home
+        .launch()
+        .replace(r#""login":false"#, r#""login_environment":null"#)
+        .replace(
+            r#""command":["/data/control/agentbox""#,
+            r#""command":["/bin/sh","-ec","old prelude","agentbox","/data/control/agentbox""#,
+        );
+    assert!(previous.contains("/bin/sh"));
+    let binary = state.join("control/agentbox");
+    fs::write(&binary, "old agentbox").unwrap();
+    for plan in ["{}", &previous] {
+        fs::write(state.join("launch.json"), plan).unwrap();
+        let output = home.run(&["resume", "run"]);
+        assert!(
+            assert_command_failure(&output).starts_with(
+                "cannot read the saved launch plan; start a new task if another Agentbox \
              version started this run:"
-        ),
-        "{output:?}"
-    );
+            ),
+            "{output:?}"
+        );
+        assert_eq!(fs::read(&binary).unwrap(), b"old agentbox");
+    }
 }
 
 #[test]
@@ -372,7 +380,7 @@ fn vm_worker_exit_record() {
     for code in [23, 1] {
         fs::remove_file(state.join("ready")).unwrap();
         let output = if code == 23 {
-            let index = home.expect(&Step::new("node", "output", code));
+            let index = home.expect(&Step::new("node", Action::Output, code));
             let result = home.run(WORKER);
             assert_eq!(home.call(index).argv[4], home.launch());
             assert_eq!(result.stderr, b"");
@@ -405,7 +413,7 @@ fn vm_worker_missing_disk() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(
         state.join("launch.json"),
-        r#"{"sdk":"s","image":"i","command":[],"references":[],"host_path_references":[]}"#,
+        r#"{"sdk":"s","image":"i","command":[],"login":false,"references":[],"host_path_references":[]}"#,
     )
     .unwrap();
     assert_eq!(
@@ -506,7 +514,7 @@ fn stalled(child: &mut Child) -> ! {
 /// Run a successful lifecycle command and check each worker launch.
 pub fn assert_success(home: &Sandbox, args: &[&str]) {
     let call = matches!(args[0], "start" | "resume")
-        .then(|| home.expect(&Step::new("node", "worker", 143)));
+        .then(|| home.expect(&Step::new("node", Action::Worker, 143)));
     let result = home.run(args);
     assert!(result.status.success(), "{args:?}: {result:?}");
     assert_eq!(result.stdout, b"");

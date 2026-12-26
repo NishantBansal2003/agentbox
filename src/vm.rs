@@ -1,29 +1,27 @@
 //! Launch Gondolin VMs through the Node bridge and keep their host state safe.
 
 use crate::config::{Config, Gondolin, Limits, WorkspaceMode};
+use crate::guest::Launch;
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+use rustix::process::{Pid, Signal, kill_process};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::io;
 use std::num::NonZeroU16;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
 
 /// Node script that drives the Gondolin SDK, embedded in the binary.
 const BRIDGE: &str = include_str!("../scripts/gondolin-exec.mjs");
 
 /// Directory in each task that holds Agentbox's private host state.
 pub const STATE_DIR: &str = ".agentbox-gondolin";
-/// Clear image-provided credentials before starting a provider.
-pub const SUBSCRIPTION_ENV: &str = r"unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN OPENAI_BASE_URL
-unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN
-unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
-export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 ENABLE_CLAUDEAI_MCP_SERVERS=false
-";
 
 /// Failures at the host side of the Gondolin bridge.
 #[derive(Debug, thiserror::Error)]
@@ -135,9 +133,8 @@ pub struct Request {
     pub disk_gib: Option<u16>,
     /// Number of guest virtual CPUs, or Gondolin's default when absent.
     pub cpus: Option<u16>,
-    /// Shell prelude for subscription login. Its presence selects the login
-    /// workspace and allows terminal attachment when stdin and stdout are TTYs.
-    pub login_environment: Option<String>,
+    /// Select isolated sign-in and attach a terminal when available.
+    pub login: bool,
     /// Settings sent only for start and resume through the detached worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
@@ -185,7 +182,7 @@ impl Request {
             memory_gib: None,
             disk_gib: None,
             cpus: None,
-            login_environment: None,
+            login: false,
             background: None,
         };
         request.apply_limits(&config.limits);
@@ -330,6 +327,22 @@ pub fn ensure_private_directory(state: &Path) -> Result<(), GondolinError> {
     Ok(())
 }
 
+/// Publish the current executable atomically in a private control share.
+///
+/// # Errors
+///
+/// Reports insecure directories and failures to copy or replace the binary.
+pub fn install_binary(control: &Path) -> Result<(), GondolinError> {
+    ensure_private_directory(control)?;
+    let binary = env::current_exe().map_err(GondolinError::State)?;
+    let staged = tempfile::NamedTempFile::new_in(control).map_err(GondolinError::State)?;
+    fs::copy(binary, staged.path()).map_err(GondolinError::State)?;
+    staged
+        .persist(control.join("agentbox"))
+        .map_err(|e| GondolinError::State(e.error))?;
+    Ok(())
+}
+
 /// Take an exclusive, non-blocking lock on a file, creating it if needed.
 ///
 /// # Errors
@@ -437,7 +450,39 @@ pub fn check_tree(directory: &Path) -> Result<(), GondolinError> {
 ///
 /// Reports state directory, JSON serialization or child process failures.
 pub fn run(request: &Request) -> Result<u8, GondolinError> {
-    let state = tempfile::tempdir().map_err(GondolinError::State)?;
+    // Bound the delay between a signal to the parent and Node's shutdown.
+    const SIGNAL_POLL: Duration = Duration::from_millis(20);
+    // One VM per launcher. Keep the first signal even if both arrive
+    // before the next poll, and let Node finish closing QEMU under lock.
+    static FIRST_SIGNAL: AtomicI32 = AtomicI32::new(0);
+    for signal in [Signal::INT, Signal::TERM] {
+        let number = signal.as_raw();
+        // SAFETY: The handler performs only a lock-free atomic operation.
+        unsafe {
+            signal_hook::low_level::register(number, move || {
+                let _ =
+                    FIRST_SIGNAL.compare_exchange(0, number, Ordering::Relaxed, Ordering::Relaxed);
+            })
+        }
+        .map_err(GondolinError::Launch)?;
+    }
+    let state = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(GondolinError::State)?;
+    let control = if let Some(background) = &request.background {
+        background.control.clone()
+    } else {
+        let control = state.path().join("control");
+        install_binary(&control)?;
+        control
+    };
+    let launch = Launch::new(request, control).map_err(GondolinError::Request)?;
+    fs::write(
+        state.path().join("bridge.json"),
+        serde_json::to_vec(&launch).map_err(GondolinError::Request)?,
+    )
+    .map_err(GondolinError::State)?;
     let request = serde_json::to_string(request).map_err(GondolinError::Request)?;
     let mut node = Command::new("node");
     node.env_clear()
@@ -450,14 +495,34 @@ pub fn run(request: &Request) -> Result<u8, GondolinError> {
     if let Some(path) = env::var_os("PATH") {
         node.env("PATH", path);
     }
-    let status = node
+    let mut child = node
         .args(["--input-type=module", "--eval", BRIDGE, "--", &request])
-        .status()
+        .spawn()
         .map_err(GondolinError::Launch)?;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(GondolinError::Launch)? {
+            break status;
+        }
+        if let Some(signal) = Signal::from_named_raw(FIRST_SIGNAL.load(Ordering::Relaxed)) {
+            let _ = kill_process(Pid::from_child(&child), signal);
+            break child.wait().map_err(GondolinError::Launch)?;
+        }
+        std::thread::sleep(SIGNAL_POLL);
+    };
+    drop(state);
+    let signal = FIRST_SIGNAL.load(Ordering::Relaxed);
+    if signal != 0 {
+        signal_hook::low_level::emulate_default_handler(signal).map_err(GondolinError::Launch)?;
+    }
+    Ok(exit_code(status))
+}
+
+/// Use the shell convention for a signalled VM bridge or guest utility.
+pub fn exit_code(status: std::process::ExitStatus) -> u8 {
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    Ok(u8::try_from(code).unwrap_or(1))
+    u8::try_from(code).unwrap_or(1)
 }
 
 /// Report a run state that prevents the requested operation.

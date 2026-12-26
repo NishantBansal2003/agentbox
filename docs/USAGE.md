@@ -186,13 +186,14 @@ The agent finds this one at `/refs/plan`. For more on sharing tools, see
 
 ### What stays protected
 
-- Your credentials, tokens and sockets never enter the VM, so the agent can't
-  use your accounts.
+- Agentbox doesn't share host credentials, tokens or sockets. `agentbox login`
+  stores your subscription sign-in on the task's VM disk, where the agent
+  can read it.
 - On your host, the agent writes only to `out/`, plus your checkout in host
   mode. Review those changes before trusting them.
-- The agent reaches the network over HTTP and HTTPS only, and services on your
-  host are blocked. Anything you share can still leave over the network, so
-  share only what the task needs.
+- The VM can reach any public host over HTTP or HTTPS. Services on your
+  host are blocked. Untrusted code could send your subscription sign-in
+  or anything you share to an outside server. Share only what the task needs.
 
 ## Write better prompts
 
@@ -343,6 +344,20 @@ reference also can't sit inside your checkout.
 Docker, Go, Rust, JDK 21, Maven, Node.js, tmux and common build tools. It also
 has the libraries a host-built AFL++ with Nyx mode needs. Use an Ubuntu 26.04
 host, so programs built on your host also run in the VM.
+
+Every VM runs the host's Agentbox binary, including `login` and `exec`.
+The guest needs the same CPU architecture, a compatible ELF loader and
+compatible libraries (including glibc for a GNU build). The control share
+must allow execution. If the binary cannot start, check the loader error
+and rebuild Agentbox for a compatible system. There is no shell fallback.
+
+For `login` and `exec`, Agentbox mounts a temporary directory containing
+only that binary read-only at `/data/control`. Login receives no project,
+prompt, references, output directory or task environment. Background
+runs also share the saved prompt. Each `resume` replaces the saved binary
+with the current host executable before starting the worker. It keeps the
+original prompt and agent settings and reapplies the current resource limits.
+Start a new task for runs saved before the direct supervisor command.
 
 To build your own image instead, include Claude Code or Codex, a shell, Git, CA
 certificates and `resize2fs`, and match your host's processor and C library.

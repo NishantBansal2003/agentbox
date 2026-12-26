@@ -1,0 +1,369 @@
+//! Prepare the guest filesystem, then replace this process with the target.
+
+use super::CommandError;
+use crate::agent::{REMOVE_ENV, SET_ENV};
+use crate::config::{validate_guest_path, validate_reference_name};
+use crate::guest::{BINARY, HOME, Setup, Workspace};
+use clap::Args;
+use std::env;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Internal arguments supplied by the host in one SDK call.
+#[derive(Debug, Args)]
+pub struct GuestSetupArgs {
+    request: String,
+    #[arg(last = true, required = true)]
+    command: Vec<String>,
+}
+
+/// Failures before the guest target can run.
+#[derive(Debug, thiserror::Error)]
+pub enum SetupError {
+    /// The guest request violates the launch protocol.
+    #[error("invalid guest setup request")]
+    Invalid,
+    /// Prevent accidental setup on the host.
+    #[error("guest setup must run from {BINARY}")]
+    OutsideGuest,
+    /// The guest filesystem or a required utility was unavailable.
+    #[error("cannot prepare guest workspace: {0}")]
+    Workspace(#[from] io::Error),
+    /// Preserve a failing utility's exit code and inherited diagnostics.
+    #[error("guest setup utility exited with status {0}")]
+    Status(u8),
+}
+
+impl GuestSetupArgs {
+    /// Validate the whole request before making any guest changes.
+    ///
+    /// # Errors
+    ///
+    /// Reports malformed input, execution outside the guest and setup errors.
+    pub fn execute(self) -> Result<u8, CommandError> {
+        // Serde also accepts positional arrays for tagged enums.
+        if !self.request.trim_start().starts_with('{') {
+            return Err(SetupError::Invalid.into());
+        }
+        let setup: Setup = serde_json::from_str(&self.request).map_err(|_| SetupError::Invalid)?;
+        let Some((program, args)) = self.command.split_first() else {
+            return Err(SetupError::Invalid.into());
+        };
+        if program.is_empty() {
+            return Err(SetupError::Invalid.into());
+        }
+        if let Setup::Task { binds, .. } = &setup {
+            for (name, path) in binds {
+                validate_reference_name(name)?;
+                validate_guest_path(name, path)?;
+            }
+        }
+        if env::current_exe().ok().as_deref() != Some(Path::new(BINARY)) {
+            return Err(SetupError::OutsideGuest.into());
+        }
+        let mut command = Command::new(program);
+        command.args(args);
+        match prepare(Path::new("/"), setup, &mut command) {
+            Ok(()) => Ok(replace(&mut command)),
+            Err(SetupError::Status(code)) => Ok(code),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// Set the home and working directory after preparing any required shares.
+/// Returns the first filesystem or utility failure.
+fn prepare(root: &Path, setup: Setup, command: &mut Command) -> Result<(), SetupError> {
+    let original = env::current_dir()?;
+    let home = root.join(HOME.trim_start_matches('/'));
+    let (cwd, previous) = match setup {
+        Setup::Login => {
+            for key in REMOVE_ENV {
+                command.env_remove(key);
+            }
+            command.envs(SET_ENV);
+            set_home(command, &home)?;
+            (root.join("tmp"), original)
+        }
+        Setup::Task {
+            workspace,
+            background,
+            binds,
+        } => {
+            for (name, path) in binds {
+                fs::create_dir_all(&path)?;
+                run(Command::new("/usr/bin/mount")
+                    .args(["--bind", &format!("/data/refs/{name}")])
+                    .arg(path))?;
+            }
+            let (project, base) = match workspace {
+                Workspace::Host => (root.join("data/project"), original),
+                Workspace::Temporary => project_in(root, "tmp")?,
+                Workspace::Persistent => project_in(root, "var/lib/agentbox")?,
+            };
+            if background {
+                set_home(command, &home)?;
+                background_links(root, &project)?;
+                (root.join("workspace/project"), project)
+            } else {
+                (project, base)
+            }
+        }
+    };
+    command
+        .current_dir(&cwd)
+        .env("PWD", &cwd)
+        .env("OLDPWD", previous);
+    Ok(())
+}
+
+/// Create the private subscription directory or reuse an existing login.
+/// Returns directory creation errors.
+fn set_home(command: &mut Command, home: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home)?;
+    command.env("HOME", home);
+    Ok(())
+}
+
+/// Return the project and its parent, propagating staging failures.
+fn project_in(root: &Path, base: &str) -> Result<(PathBuf, PathBuf), SetupError> {
+    let base = root.join(base);
+    let project = seed(&base, &root.join("data/source"))?;
+    Ok((project, base))
+}
+
+/// Publish a complete project once. Dropping the staging directory cleans
+/// up partial copies on utility or rename failure.
+fn seed(base: &Path, source: &Path) -> Result<PathBuf, SetupError> {
+    let project = base.join("project");
+    if project.is_dir() {
+        return Ok(project);
+    }
+    fs::create_dir_all(base)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".project.")
+        .tempdir_in(base)?;
+    if source.is_dir() {
+        run(Command::new("/usr/bin/cp")
+            .arg("-RP")
+            .arg(source.join("."))
+            .arg(staging.path()))?;
+    }
+    fs::rename(staging.path(), &project)?;
+    Ok(project)
+}
+
+/// Keep the stable paths used by prompts and checkpoints. Propagates
+/// directory creation and link replacement errors.
+fn background_links(root: &Path, project: &Path) -> io::Result<()> {
+    let data = root.join("data");
+    let workspace = root.join("workspace");
+    fs::create_dir_all(&workspace)?;
+    link(&data.join("out"), &workspace.join("out"))?;
+    link(project, &workspace.join("project"))?;
+    // Gondolin can already expose the references in a real directory.
+    let refs = root.join("refs");
+    if data.join("refs").is_dir() && !refs.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        link(&data.join("refs"), &refs)?;
+    }
+    link(&data.join("control/PROMPT.md"), &root.join("PROMPT.md"))
+}
+
+/// Replace the link itself without following a previous target.
+/// Returns errors removing or creating the directory entry.
+fn link(target: &Path, path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    symlink(target, path)
+}
+
+/// Propagate utility failures without capturing their output.
+fn run(command: &mut Command) -> Result<(), SetupError> {
+    let status = command.status()?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(SetupError::Status(crate::vm::exit_code(status)))
+}
+
+/// On success the target inherits the terminal, file descriptors and PID.
+/// Only a failed exec returns here.
+fn replace(command: &mut Command) -> u8 {
+    let error = command.exec();
+    log::error!("cannot run guest command: {error}");
+    if error.kind() == io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn prepare_subscription_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("codex");
+        prepare(dir.path(), Setup::Login, &mut command).unwrap();
+        let home = dir.path().join("var/lib/agentbox/auth");
+        assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new("HOME")], Some(home.as_os_str()));
+        for key in REMOVE_ENV {
+            assert_eq!(env[std::ffi::OsStr::new(key)], None);
+        }
+        for (key, value) in SET_ENV {
+            assert_eq!(env[std::ffi::OsStr::new(key)], Some(value.as_ref()));
+        }
+        assert_eq!(command.get_current_dir().unwrap(), dir.path().join("tmp"));
+        assert!(!dir.path().join("workspace").exists());
+    }
+
+    #[test]
+    fn prepare_workspace_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (workspace, background, project) in [
+            (Workspace::Temporary, false, "tmp/project"),
+            (Workspace::Host, true, "data/project"),
+            (Workspace::Persistent, true, "var/lib/agentbox/project"),
+        ] {
+            let mut command = Command::new("agent");
+            let setup = Setup::Task {
+                workspace,
+                background,
+                binds: vec![],
+            };
+            prepare(root, setup, &mut command).unwrap();
+            let cwd = root.join(if background {
+                "workspace/project"
+            } else {
+                project
+            });
+            assert_eq!(command.get_current_dir().unwrap(), cwd);
+            let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+            assert_eq!(env[std::ffi::OsStr::new("PWD")], Some(cwd.as_os_str()));
+            assert_eq!(env.contains_key(std::ffi::OsStr::new("HOME")), background);
+            if !background {
+                assert!(cwd.is_dir());
+                assert!(!root.join("workspace").exists());
+                continue;
+            }
+            assert_eq!(fs::read_link(cwd).unwrap(), root.join(project));
+            for (name, source) in [
+                ("workspace/out", "data/out"),
+                ("PROMPT.md", "data/control/PROMPT.md"),
+            ] {
+                assert_eq!(fs::read_link(root.join(name)).unwrap(), root.join(source));
+            }
+            if root.join("data/refs").exists() {
+                assert_eq!(
+                    fs::read_link(root.join("refs")).unwrap(),
+                    root.join("data/refs")
+                );
+            } else {
+                assert!(!root.join("refs").is_symlink());
+                fs::create_dir_all(root.join("data/refs")).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn background_links_preserves_gondolin_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("data/refs")).unwrap();
+        fs::create_dir_all(root.join("refs/docs")).unwrap();
+        fs::write(root.join("refs/docs/value"), "reference").unwrap();
+        for _ in 0..2 {
+            background_links(root, &root.join("data/project")).unwrap();
+            assert!(fs::symlink_metadata(root.join("refs")).unwrap().is_dir());
+            assert_eq!(
+                fs::read(root.join("refs/docs/value")).unwrap(),
+                b"reference"
+            );
+        }
+    }
+
+    #[test]
+    fn seed_preserves_symlinks_and_private_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("private");
+        let source = dir.path().join("user's files");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join(".file"), "original").unwrap();
+        symlink(".file", source.join("link")).unwrap();
+        let project = seed(&base, &source).unwrap();
+        assert_eq!(
+            fs::read_link(project.join("link")).unwrap(),
+            Path::new(".file")
+        );
+        assert_eq!(fs::read(project.join(".file")).unwrap(), b"original");
+        fs::write(project.join(".file"), "private").unwrap();
+        assert_eq!(seed(&base, &source).unwrap(), project);
+        assert_eq!(fs::read(project.join(".file")).unwrap(), b"private");
+        assert_eq!(fs::read(source.join(".file")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn seed_removes_staging_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::write(&project, "obstruction").unwrap();
+        assert!(matches!(
+            seed(dir.path(), &project),
+            Err(SetupError::Workspace(_))
+        ));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(project).unwrap(), b"obstruction");
+    }
+
+    #[test]
+    fn background_links_rejects_obstructing_directories() {
+        for path in ["workspace/out", "workspace/project", "PROMPT.md"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let obstruction = root.join(path);
+            fs::create_dir_all(&obstruction).unwrap();
+            let error = background_links(root, &root.join("data/project")).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::IsADirectory, "{path}");
+            assert_eq!(fs::read_dir(obstruction).unwrap().count(), 0, "{path}");
+        }
+    }
+
+    #[test]
+    fn run_propagates_utility_failure() {
+        assert!(matches!(
+            run(&mut Command::new("/usr/bin/false")),
+            Err(SetupError::Status(1))
+        ));
+    }
+
+    #[test]
+    fn run_preserves_signal_status() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            crate::vm::exit_code(std::process::ExitStatus::from_raw(2)),
+            130
+        );
+    }
+
+    #[test]
+    fn replace_reports_missing_and_unexecutable_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(replace(&mut Command::new(dir.path().join("missing"))), 127);
+        assert_eq!(replace(&mut Command::new(dir.path())), 126);
+    }
+}

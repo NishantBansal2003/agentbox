@@ -2,7 +2,7 @@
 
 use super::CommandError;
 use crate::config::Config;
-use crate::vm::{self, GondolinError, Request, SUBSCRIPTION_ENV};
+use crate::vm::{self, GondolinError, Request};
 use clap::Args;
 use std::path::PathBuf;
 
@@ -55,7 +55,7 @@ impl LoginArgs {
             Some(config.agent.name()),
         )?;
         request.disk = Some(disk);
-        request.login_environment = Some(SUBSCRIPTION_ENV.to_owned());
+        request.login = true;
         let status = vm::run(&request)?;
         if status != 0 {
             return Err(GondolinError::LoginExit(status).into());

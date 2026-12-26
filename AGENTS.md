@@ -16,6 +16,10 @@ commit split before editing. Keep unrelated changes out of the diff.
 ## Rust
 
 - Use Rust 2024.
+- Write program logic, tests and test fakes in Rust. Use JavaScript only
+  for the Gondolin SDK bridge, SDK tests and the dashboard's inline browser
+  script. Use shell only for Gondolin's guest image hooks and small
+  developer scripts such as scripts/check.sh.
 - Avoid explicit lifetime annotations.
 - Keep code flat. Use early returns, `?` and `let ... else` instead of
   nested branches. When a `match` or `if` would nest more than two levels,

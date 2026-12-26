@@ -2,13 +2,14 @@
 
 use self::checkpoint::Checkpoint;
 use crate::agent::Agent;
+use serde::Deserialize;
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -31,6 +32,20 @@ pub enum RunnerError {
     /// A run file, provider process or output stream failed.
     #[error("recovery failed: {0}")]
     Io(#[from] io::Error),
+}
+
+/// The auth method reported by Claude's status command.
+/// An untagged struct variant rejects positional arrays such as
+/// `["claude.ai"]`, which a plain Serde struct would accept.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AuthStatus {
+    /// JSON object printed by Claude's auth status command.
+    Report {
+        /// Provider authentication method. Subscription sign-in uses claude.ai.
+        #[serde(rename = "authMethod")]
+        method: String,
+    },
 }
 
 /// Settings and clock for one invocation of the guest supervisor.
@@ -86,12 +101,51 @@ struct Backoff {
 /// Panics if a provider worker panics or a piped stream is missing.
 pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
     let runner = Runner::from_environment(args)?;
+    let home = env::var_os("HOME").ok_or(RunnerError::Arguments)?;
+    if runner.output_dir.join(DONE).is_file() {
+        return Ok(0);
+    }
+    if matches!(runner.agent, Agent::Claude) && !claude_signed_in() {
+        return Ok(login_required(io::stdout().lock())?);
+    }
+    fs::create_dir_all(home)?;
     Ok(runner.run_turns(
-        || Command::new(runner.agent.name()),
+        || runner.agent.command(),
         |delay| thread::sleep(Duration::from_secs(delay)),
         io::stdout(),
         io::stderr(),
     )?)
+}
+
+/// The subscription report decides login even if Claude exits nonzero.
+/// Run outside the project so local configuration cannot affect sign-in.
+fn claude_signed_in() -> bool {
+    let result = Agent::Claude
+        .command()
+        .args(["auth", "status", "--json"])
+        .current_dir("/tmp")
+        .env("PWD", "/tmp")
+        .stderr(Stdio::inherit())
+        .output();
+    let report = match result {
+        Ok(output) => output.stdout,
+        Err(error) => {
+            log::warn!("cannot run claude auth status: {error}");
+            return false;
+        }
+    };
+    serde_json::from_slice::<AuthStatus>(&report)
+        .is_ok_and(|AuthStatus::Report { method }| method == "claude.ai")
+}
+
+/// Report an expired subscription. Fails if the event cannot be written.
+fn login_required(output: impl Write) -> io::Result<u8> {
+    SupervisorEvent {
+        agentbox: "login_required",
+        ..SupervisorEvent::default()
+    }
+    .write(output)?;
+    Ok(77)
 }
 
 impl Runner {
@@ -100,8 +154,7 @@ impl Runner {
     ///
     /// # Errors
     ///
-    /// Rejects invalid arguments, missing required environment variables
-    /// or an agent home that cannot be created.
+    /// Rejects invalid arguments or a missing output directory setting.
     fn from_environment(args: &[OsString]) -> Result<Self, RunnerError> {
         let decoded_args = args
             .iter()
@@ -125,7 +178,6 @@ impl Runner {
         let attempts = attempt_limit.parse().map_err(|_| RunnerError::Arguments)?;
         let seconds: NonZeroU32 = turn_timeout.parse().map_err(|_| RunnerError::Arguments)?;
         let output_dir = env::var_os("AGENTBOX_OUT").ok_or(RunnerError::Arguments)?;
-        fs::create_dir_all(env::var_os("HOME").ok_or(RunnerError::Arguments)?)?;
         let nonempty_env = |key: &str| env::var(key).ok().filter(|value| !value.is_empty());
         Ok(Self {
             agent,
@@ -222,14 +274,7 @@ impl Runner {
                 .write(&mut output)?;
             }
             match outcome {
-                Outcome::Login => {
-                    SupervisorEvent {
-                        agentbox: "login_required",
-                        ..SupervisorEvent::default()
-                    }
-                    .write(&mut output)?;
-                    return Ok(77);
-                }
+                Outcome::Login => return login_required(&mut output),
                 Outcome::Limited(until) => {
                     // A quota rejection delays the current turn without
                     // spending a retry.

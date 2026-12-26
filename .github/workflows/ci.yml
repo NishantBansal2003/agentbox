@@ -21,13 +21,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install Taplo
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL https://github.com/tamasfe/taplo/releases/latest/download/taplo-linux-x86_64.gz |
-            gzip -dc > "$RUNNER_TEMP/bin/taplo"
-          chmod +x "$RUNNER_TEMP/bin/taplo"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: taplo@0.10.0
 
       - run: ./scripts/check.sh

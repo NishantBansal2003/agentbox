@@ -1,6 +1,6 @@
 //! Gondolin CLI argument routing and host environment isolation.
 
-use crate::common::{Sandbox, Step, assert_command_failure};
+use crate::common::{Action, Sandbox, Step, assert_command_failure};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,8 +39,8 @@ struct Request {
     disk_gib: Option<u16>,
     /// Virtual CPU count forwarded from the manifest.
     cpus: Option<u16>,
-    /// Shell setup is absent on operator commands.
-    login_environment: Option<String>,
+    /// Login uses a private workspace.
+    login: bool,
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
             ),
         )
         .unwrap();
-        let index = home.expect(&Step::new("node", "request", 23));
+        let index = home.expect(&Step::new("node", Action::Request, 23));
         let output = home
             .command(ARGS)
             .env("GH_TOKEN", "synthetic-token")
@@ -84,7 +84,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
         );
         assert_eq!(request.sdk, root.join("sdk.mjs"), "{mode}");
         assert_eq!(request.image, root.join("image"), "{mode}");
-        assert_eq!(request.login_environment, None, "{mode}");
+        assert!(!request.login, "{mode}");
         assert_eq!(request.command, ["printf", "a b"], "{mode}");
         assert_eq!(request.output, Some(root.join("run/out")), "{mode}");
         assert_eq!(request.source.as_ref(), source, "{mode}");
@@ -108,7 +108,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
 #[test]
 fn exec_preserves_arguments_and_streams() {
     let home = super::runs::fixture();
-    let mut step = Step::new("node", "output", 42);
+    let mut step = Step::new("node", Action::Output, 42);
     step.stdout = b"out\xff".to_vec();
     step.stderr = b"error\n".to_vec();
     let index = home.expect(&step);
@@ -184,7 +184,7 @@ fn exec_rejects_nested_special_files_but_skips_symlinks() {
         );
         fs::rename(&socket, task.join("outside")).unwrap();
         symlink(task.join("outside"), &socket).unwrap();
-        let index = home.expect(&Step::new("node", "request", 0));
+        let index = home.expect(&Step::new("node", Action::Request, 0));
         let output = home.run(ARGS);
         assert_eq!(output.status.code(), Some(0), "{share}");
         assert_eq!(
@@ -244,7 +244,7 @@ fn exec_reports_a_signalled_bridge() {
     fs::write(root.join("sdk.mjs"), "").unwrap();
     fs::create_dir(root.join("image")).unwrap();
     fs::write(root.join("run/run.toml"), "agent = 'codex'\n").unwrap();
-    home.expect(&Step::new("node", "signal", 0));
+    home.expect(&Step::new("node", Action::Signal, 0));
 
     let output = home.run(ARGS);
     assert_eq!(output.status.code(), Some(143), "{output:?}");
@@ -257,8 +257,8 @@ fn exec_keeps_a_stable_disk_and_excludes_concurrent_use() {
     fs::write(root.join("sdk.mjs"), "").unwrap();
     fs::create_dir(root.join("image")).unwrap();
     fs::write(root.join("run/run.toml"), "agent = 'codex'\n").unwrap();
-    home.expect(&Step::new("node", "request", 0));
-    home.expect(&Step::new("node", "request", 0));
+    home.expect(&Step::new("node", Action::Request, 0));
+    home.expect(&Step::new("node", Action::Request, 0));
     let mut args = ARGS.to_vec();
     args.insert(1, "--persist");
 
@@ -382,7 +382,7 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
         "agent = 'codex'\nworkspace.path = 'project'\n[limits]\nmemory_gib = 3\nswap_gib = 0\ndisk_gib = 20\n",
     )
     .unwrap();
-    home.expect(&Step::new("node", "request", 0));
+    home.expect(&Step::new("node", Action::Request, 0));
 
     let output = home.run(&["login", "run", "--vm-sdk", "sdk.mjs", "--vm-image", "image"]);
     assert!(output.status.success(), "{output:?}");
@@ -410,12 +410,8 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
             .starts_with(root.join("run/.agentbox-gondolin"))
     );
     assert_eq!(request.disk_gib, Some(20));
-    assert!(
-        request
-            .login_environment
-            .unwrap()
-            .contains("unset OPENAI_API_KEY")
-    );
+    assert!(request.login);
+    assert!(!home.call(0).cwd.exists());
     assert!(!root.join("run/out").exists());
 }
 
@@ -424,7 +420,7 @@ fn login_shares_the_provider_disk_with_start() {
     let home = super::runs::fixture();
     let root = home.path();
     fs::write(root.join("run/run.toml"),"agent='claude'\nworkspace.path='project'\ndevices.kvm=true\n[gondolin]\nsdk='../sdk.mjs'\nimage='../image'").unwrap();
-    let index = home.expect(&Step::new("node", "output", 0));
+    let index = home.expect(&Step::new("node", Action::Output, 0));
     let result = home.run(&["login", "run"]);
     assert_eq!(result.status.code(), Some(0));
     assert_eq!(result.stdout, b"");
@@ -437,6 +433,7 @@ fn login_shares_the_provider_disk_with_start() {
     let disk = root.join(format!("run/.agentbox-gondolin/{digest:x}.ext4"));
     let request: Request = serde_json::from_str(&login.argv[4]).unwrap();
     assert_eq!(request.command, ["claude", "auth", "login", "--claudeai"]);
+    assert!(request.login);
     assert_eq!(request.disk, Some(disk.clone()));
     super::runs::assert_success(&home, &["start", "run"]);
     super::runs::assert_success(&home, &["stop", "run"]);
@@ -452,15 +449,78 @@ fn login_uses_asset_overrides_and_reports_bridge_failure() {
         "agent='codex'\n[gondolin]\nsdk='missing'\nimage='missing'",
     )
     .unwrap();
-    let index = home.expect(&Step::new("node", "output", 23));
+    let index = home.expect(&Step::new("node", Action::Output, 23));
     let output = home.run(&["login", "run", "--vm-sdk", "sdk.mjs", "--vm-image", "image"]);
     assert_eq!(
         assert_command_failure(&output),
         "Gondolin subscription login exited with status 23\n"
     );
+    assert!(!home.call(index).cwd.exists());
     let assets: Request = serde_json::from_str(&home.call(index).argv[4]).unwrap();
     assert_eq!(assets.sdk, home.path().join("sdk.mjs"));
     assert_eq!(assets.image, home.path().join("image"));
+}
+
+#[test]
+fn login_cleans_up_on_interrupt() {
+    use std::os::unix::process::ExitStatusExt;
+    for signal in [2, 15] {
+        let home = super::runs::fixture();
+        let index = home.expect(&Step::new("node", Action::Interrupt, signal));
+        let output = home.run(&["login", "run"]);
+        assert_eq!(
+            output.status.signal(),
+            Some(i32::from(signal)),
+            "{output:?}"
+        );
+        assert_eq!(output.stderr, b"", "{signal}");
+        assert!(!home.call(index).cwd.exists(), "{signal}");
+    }
+}
+
+#[test]
+fn login_handles_one_terminal_interrupt_gracefully() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let home = super::runs::fixture();
+    let index = home.expect(&Step::new("node", Action::TerminalInterrupt, 2));
+    let output = home
+        .command(&["login", "run"])
+        .process_group(0)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.signal(), Some(2), "{output:?}");
+    assert_eq!(output.stdout, b"flushed\n");
+    assert_eq!(output.stderr, b"");
+    assert!(!home.call(index).cwd.exists());
+}
+
+#[test]
+fn login_waits_for_graceful_shutdown_after_repeated_signals() {
+    use std::os::unix::process::ExitStatusExt;
+    for signal in [2, 15] {
+        let home = super::runs::fixture();
+        let index = home.expect(&Step::new("node", Action::RepeatedInterrupt, signal));
+        let output = home.run(&["login", "run"]);
+        assert_eq!(
+            output.status.signal(),
+            Some(i32::from(signal)),
+            "{output:?}"
+        );
+        assert_eq!(output.stdout, b"flushed\n", "{signal}");
+        assert_eq!(output.stderr, b"", "{output:?}");
+        assert!(!home.call(index).cwd.exists(), "{signal}");
+    }
+}
+
+#[test]
+fn login_cleans_up_when_node_is_missing() {
+    let home = super::runs::fixture();
+    fs::remove_file(home.path().join("bin/node")).unwrap();
+    let output = home.run(&["login", "run"]);
+    assert!(
+        assert_command_failure(&output).contains("cannot run the Gondolin SDK through Node.js")
+    );
+    assert_eq!(fs::read_dir(home.path().join("tmp")).unwrap().count(), 0);
 }
 
 #[test]
@@ -481,5 +541,44 @@ fn login_in_a_vm_rejects_unsupported_limits() {
                 .contains("cannot apply configured swap, process limits"),
             "{limits}"
         );
+    }
+}
+
+#[test]
+fn guest_setup_validates_before_side_effects() {
+    let home = Sandbox::new();
+    let run = |json: &str, target: &str| home.run(&["__guest-setup", json, "--", target]);
+    let invalid = "invalid guest setup request\n";
+    let task = r#"{"mode":"task","options":{"workspace":"host","background":false,"binds":[]}}"#;
+    for input in [
+        "{",
+        r#"{"task":["host",false,[]]}"#,
+        r#"["login",null]"#,
+        r#"["task",{"workspace":"host","background":false,"binds":[]}]"#,
+        r#"{"mode":"login","remove":[],"set":{}}"#,
+        r#"{"mode":"task","options":{"workspace":"host","background":false,"binds":[],"env":{}}}"#,
+        r#"{"mode":"task","options":{"workspace":"other","background":false,"binds":[]}}"#,
+    ] {
+        assert_eq!(
+            assert_command_failure(&run(input, "missing")),
+            invalid,
+            "{input}"
+        );
+    }
+    assert_eq!(assert_command_failure(&run(task, "")), invalid);
+    assert_eq!(
+        assert_command_failure(&run(task, "missing")),
+        "guest setup must run from /data/control/agentbox\n"
+    );
+    let marker = home.path().join("never created");
+    for path in ["relative", "/", "/etc", "/tmp/../bin", "/tmp/./a", "/a\0x"] {
+        let binds =
+            serde_json::to_string(&[("first", marker.to_str().unwrap()), ("bad", path)]).unwrap();
+        let input = task.replace("[]", &binds);
+        assert_eq!(
+            assert_command_failure(&run(&input, "missing")),
+            format!("reference \"bad\" at {path} would hide a guest system directory\n")
+        );
+        assert!(!marker.exists());
     }
 }

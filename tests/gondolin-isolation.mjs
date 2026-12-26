@@ -9,6 +9,8 @@ import { join, resolve } from 'node:path';
 
 const [binary, sdk, image] = process.argv.slice(2);
 assert.ok(binary && sdk && image, 'Pass the Agentbox binary, SDK and local image paths');
+// Allow time for VM boot and shutdown without waiting indefinitely for EOF.
+const OPEN_STDIN_TIMEOUT_MS = 120_000;
 
 const fixture = await mkdtemp(join(tmpdir(), 'agentbox-gondolin-'));
 let hostRequests = 0;
@@ -48,6 +50,9 @@ plain = "plain"
   const { port } = server.address();
   const response = await fetch(`http://127.0.0.1:${port}`);
   assert.equal(await response.text(), 'synthetic host credential service');
+
+  // Keep the write end open until exec exits on its own.
+  assert.equal(await run(fixture, 'exit 0', [], 'pipe'), 0);
 
   assert.equal(await run(fixture, `
       set -eu
@@ -98,7 +103,7 @@ plain = "plain"
   await rm(fixture, { recursive: true, force: true });
 }
 
-async function run(task, command, options = []) {
+async function run(task, command, options = [], stdin = 'ignore') {
   const child = spawn(resolve(binary), [
     'exec', '--sdk', resolve(sdk), '--image', resolve(image), ...options, task, '--', '/bin/sh', '-c', command,
   ], {
@@ -108,10 +113,20 @@ async function run(task, command, options = []) {
       AWS_ACCESS_KEY_ID: 'fixture key',
       SSH_AUTH_SOCK: join(fixture, 'private/credential'),
     },
-    stdio: ['ignore', 'inherit', 'inherit'],
+    stdio: [stdin, 'inherit', 'inherit'],
   });
+  let timeout;
   return new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('exit', resolve);
+    if (child.stdin) {
+      timeout = setTimeout(() => {
+        child.kill('SIGTERM');
+        reject(new Error('agentbox exec timed out with stdin open'));
+      }, OPEN_STDIN_TIMEOUT_MS);
+    }
+  }).finally(() => {
+    clearTimeout(timeout);
+    child.stdin?.destroy();
   });
 }

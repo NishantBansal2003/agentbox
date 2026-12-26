@@ -1,11 +1,10 @@
 //! Exercise the guest entry point using fake providers.
 
-use crate::common::{Sandbox, Step};
+use crate::common::{Action, Sandbox, Step};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::process::Output;
 use std::time::{Duration, Instant};
 
 const SESSION: &str = "b0043530-ee60-4cd2-9d06-871d2be1b637";
@@ -70,14 +69,64 @@ struct StatusEvent {
 }
 
 #[test]
-fn check_claude_auth_accepts_subscription() {
-    let output = run_claude_auth(r#"{"authMethod":"claude.ai","loggedIn":true}"#);
+fn supervise_accepts_subscription_despite_nonzero_status() {
+    let root = Sandbox::new();
+    fs::write(root.path().join("prompt"), "task").unwrap();
+    let mut auth = subscription();
+    auth.code = 9;
+    auth.stderr = b"auth diagnostic\n".to_vec();
+    root.expect(&auth);
+    let turn = root.expect(&Step::new("claude", Action::Done, 0));
+    let mut command = root.command(FRESH);
+    let removed = [
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "CODEX_ACCESS_TOKEN",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ];
+    for key in removed {
+        command.env(key, "fixture");
+    }
+    let output = command.output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        output.stdout,
+        format!("{RUNNING}{{\"agentbox\":\"done\"}}\n").as_bytes()
+    );
+    assert_eq!(output.stderr, auth.stderr);
+    assert_eq!(root.call(turn).argv, ["--append-system-prompt", NOTE]);
+    for index in [0, turn] {
+        let env = root.call(index).env;
+        for key in removed {
+            assert!(!env.contains_key(key), "{index} {key}");
+        }
+    }
 }
 
 #[test]
-fn check_claude_auth_reports_invalid_status() {
+fn supervise_missing_claude_reports_login_required() {
+    let root = Sandbox::new();
+    fs::remove_file(root.path().join("bin/claude")).unwrap();
+    let output = root.run(FRESH);
+    assert_eq!(output.status.code(), Some(77));
+    assert_eq!(output.stdout, b"{\"agentbox\":\"login_required\"}\n");
+    assert!(
+        output
+            .stderr
+            .starts_with(b"WARN  [agentbox::runner] cannot run claude auth status: "),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn supervise_reports_invalid_auth_status() {
     for status_json in [
         r#"{"authMethod":"api_key"}"#,
         r#"{"authMethod":"Claude.ai"}"#,
@@ -88,7 +137,12 @@ fn check_claude_auth_reports_invalid_status() {
         r#"{"authMethod":"claude.ai""#,
         "",
     ] {
-        let output = run_claude_auth(status_json);
+        let root = Sandbox::new();
+        let mut auth = subscription();
+        auth.stdout = status_json.as_bytes().to_vec();
+        root.expect(&auth);
+        let output = root.run(FRESH);
+        assert_eq!(output.stderr, b"", "{status_json}");
         assert_eq!(output.status.code(), Some(77), "{status_json}: {output:?}");
         assert_eq!(
             output.stdout, b"{\"agentbox\":\"login_required\"}\n",
@@ -98,17 +152,14 @@ fn check_claude_auth_reports_invalid_status() {
 }
 
 #[test]
-fn check_claude_auth_write_failure() {
+fn supervise_auth_event_write_failure() {
     let root = Sandbox::new();
+    root.expect(&Step::new("claude", Action::Output, 0));
     let full = fs::OpenOptions::new()
         .write(true)
         .open("/dev/full")
         .unwrap();
-    let output = root
-        .command(&["__check-claude-auth"])
-        .stdout(full)
-        .output()
-        .unwrap();
+    let output = root.command(FRESH).stdout(full).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, b"");
     assert!(
@@ -186,15 +237,17 @@ fn supervise_setup_failure() {
     ] {
         let root = Sandbox::new();
         let dir = root.path();
+        let mut auth = subscription();
         match path {
             "out" => fs::write(dir.join(path), []).unwrap(),
             ".claude-state.json" => fs::create_dir(dir.join(path)).unwrap(),
             "bin/claude" => {
                 fs::write(dir.join("prompt"), "task").unwrap();
-                fs::remove_file(dir.join(path)).unwrap();
+                auth.action = Action::RemoveSelf;
             }
             _ => {}
         }
+        root.expect(&auth);
         let output = root.run(FRESH);
         assert_eq!(output.status.code(), Some(1), "{path}");
         assert_eq!(
@@ -237,7 +290,7 @@ fn supervise_applies_optional_model_and_effort() {
             ("fresh", "", "high"),
             ("fresh", "", ""),
         ] {
-            let index = root.expect(&Step::new(agent, "options", 0));
+            let index = expect_turn(&root, &Step::new(agent, Action::Options, 0));
             let output = root
                 .command(&[])
                 .env("HOME", root.path().join("home"))
@@ -288,7 +341,7 @@ fn supervise_passes_environment_note() {
         ("codex", &["exec", "--json", "-"][..], "-c"),
     ] {
         for mode in ["fresh", "resume"] {
-            let index = root.expect(&Step::new(agent, "note", 0));
+            let index = expect_turn(&root, &Step::new(agent, Action::Note, 0));
             let output = root
                 .command(&[])
                 .env("HOME", root.path().join("home"))
@@ -347,9 +400,9 @@ fn supervise_recovers_session_from_checkpoint() {
         (r#"{"session":"--help"}"#, String::new()),
     ] {
         fs::write(dir.join(".claude-state.json"), state).unwrap();
-        let mut step = Step::new("claude", "resume", 0);
+        let mut step = Step::new("claude", Action::Resume, 0);
         step.stdout = b"{broken\n".to_vec();
-        let index = root.expect(&step);
+        let index = expect_turn(&root, &step);
         let output = root
             .command(&[])
             .env("HOME", root.path().join("home"))
@@ -391,10 +444,10 @@ fn supervise_recovers_session_from_checkpoint() {
 fn supervise_saves_session_and_streams_literal_bytes() {
     let root = Sandbox::new();
     fs::write(root.path().join("prompt"), b"prompt\xff").unwrap();
-    let mut step = Step::new("claude", "output", 0);
+    let mut step = Step::new("claude", Action::Output, 0);
     step.stdout = include_bytes!("../fixtures/claude-session-init.jsonl").to_vec();
     step.stdout.extend_from_slice(b"\xffnot JSON");
-    let index = root.expect(&step);
+    let index = expect_turn(&root, &step);
     let output = root
         .command(FRESH)
         .args(["--help", "", "--json"])
@@ -419,6 +472,7 @@ fn supervise_existing_done_skips_prompt_and_provider() {
     let root = Sandbox::new();
     fs::create_dir(root.path().join("out")).unwrap();
     fs::write(root.path().join("out/DONE"), []).unwrap();
+    fs::create_dir(root.path().join(".claude-state.json")).unwrap();
     let output = root.run(FRESH);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(output.stdout, b"");
@@ -435,10 +489,10 @@ fn supervise_classifies_only_the_diagnostic_tail() {
     ] {
         let root = Sandbox::new();
         fs::write(root.path().join("prompt"), "task").unwrap();
-        let mut step = Step::new("claude", "output", 1);
+        let mut step = Step::new("claude", Action::Output, 1);
         step.stderr = login.to_vec();
         step.stderr.resize(TAIL + extra, b'x');
-        let index = root.expect(&step);
+        let index = expect_turn(&root, &step);
         let output = root.run(FRESH);
         assert_eq!(
             root.call(index).argv,
@@ -459,7 +513,7 @@ fn supervise_classifies_only_the_diagnostic_tail() {
 fn supervise_reports_turn_timeout() {
     let root = Sandbox::new();
     let dir = root.path();
-    let index = root.expect(&Step::new("claude", "timeout", 0));
+    let index = expect_turn(&root, &Step::new("claude", Action::Timeout, 0));
     fs::write(dir.join("prompt"), "task").unwrap();
     let started = Instant::now();
     let output = root.run(&["__supervise", "1", "1", "fresh", "prompt", "claude"]);
@@ -484,7 +538,7 @@ fn supervise_incomplete_run() {
     // A successful final turn without DONE must reach the CLI as incomplete.
     let root = Sandbox::new();
     let dir = root.path();
-    let index = root.expect(&Step::new("claude", "output", 0));
+    let index = expect_turn(&root, &Step::new("claude", Action::Output, 0));
     fs::write(dir.join("prompt"), "task").unwrap();
     let output = root.run(FRESH);
     assert_eq!(root.call(index).argv, ["--append-system-prompt", NOTE]);
@@ -492,6 +546,15 @@ fn supervise_incomplete_run() {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
-fn run_claude_auth(status_json: &str) -> Output {
-    Sandbox::new().input(&["__check-claude-auth"], status_json.as_bytes())
+fn subscription() -> Step {
+    let mut auth = Step::new("claude", Action::Output, 0);
+    auth.stdout = br#"{"authMethod":"claude.ai","loggedIn":true}"#.to_vec();
+    auth
+}
+
+fn expect_turn(root: &Sandbox, step: &Step) -> usize {
+    if step.program == "claude" {
+        root.expect(&subscription());
+    }
+    root.expect(step)
 }

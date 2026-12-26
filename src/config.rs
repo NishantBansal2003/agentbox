@@ -403,6 +403,36 @@ impl WorkspaceManifest {
     }
 }
 
+/// Reject names that cannot be used as a single guest mount component.
+pub fn validate_reference_name(name: &str) -> Result<(), ConfigError> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(ConfigError::Name(name.to_owned()));
+    }
+    Ok(())
+}
+
+/// Reject noncanonical destinations and mounts over guest system paths.
+pub fn validate_guest_path(name: &str, path: &Path) -> Result<(), ConfigError> {
+    if !path.is_absolute()
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || path.as_os_str() != path.components().collect::<PathBuf>().as_os_str()
+        || path == Path::new("/")
+        || GUEST_SYSTEM_PATHS
+            .iter()
+            .any(|system| path.starts_with(system))
+    {
+        return Err(ConfigError::GuestPath(name.to_owned(), path.to_owned()));
+    }
+    Ok(())
+}
+
 impl ReferenceManifest {
     /// Reject invalid names, inaccessible directories and host paths that
     /// would hide a guest system directory.
@@ -411,13 +441,7 @@ impl ReferenceManifest {
             Self::Path(path) => (path, false),
             Self::Options(options) => (options.path, options.host_path),
         };
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return Err(ConfigError::Name(name));
-        }
+        validate_reference_name(&name)?;
         if path.as_os_str().is_empty() {
             return Err(ConfigError::Reference(name, path));
         }
@@ -429,12 +453,7 @@ impl ReferenceManifest {
         // system directories or Agentbox's mounts.
         if host_path {
             let canonical = canonical_path(&reference_dir)?;
-            if GUEST_SYSTEM_PATHS
-                .iter()
-                .any(|system| canonical.starts_with(system))
-            {
-                return Err(ConfigError::GuestPath(name, canonical));
-            }
+            validate_guest_path(&name, &canonical)?;
         }
         Ok(Reference {
             name,

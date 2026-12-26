@@ -1,12 +1,12 @@
 //! Isolated CLI runs and scripted external programs.
 
-use serde::{Deserialize, Serialize};
+mod scenario;
+use scenario::Call;
+pub use scenario::{Action, Step};
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,36 +21,6 @@ pub struct Sandbox {
     queued: Cell<usize>,
 }
 
-/// One response consumed by the next invocation.
-#[derive(Serialize, Deserialize)]
-pub struct Step {
-    /// Expected executable name.
-    pub program: String,
-    /// Operation performed by the fake before returning.
-    pub action: String,
-    /// Raw transcript bytes.
-    pub stdout: Vec<u8>,
-    /// Raw diagnostics.
-    pub stderr: Vec<u8>,
-    /// Process status.
-    pub code: u8,
-}
-
-/// Recorded process input, before any scripted action.
-#[derive(Deserialize, Debug)]
-pub struct Call {
-    /// Executable selected on PATH.
-    pub program: String,
-    /// Arguments without argv[0].
-    pub argv: Vec<String>,
-    /// Working directory.
-    pub cwd: PathBuf,
-    /// Environment visible to the fake.
-    pub env: BTreeMap<String, String>,
-    /// Unmodified prompt or operator input.
-    pub stdin: Vec<u8>,
-}
-
 impl Sandbox {
     /// Create task inputs, leaving output and registry absent.
     pub fn new() -> Self {
@@ -58,12 +28,8 @@ impl Sandbox {
         let dir = root.path();
         fs::create_dir_all(dir.join("run/project")).unwrap();
         fs::write(dir.join("run/PROMPT.md"), "Run the tests.").unwrap();
-        fs::create_dir(dir.join("bin")).unwrap();
         fs::create_dir(dir.join("tmp")).unwrap();
-        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/fake.py");
-        for program in ["node", "claude", "codex"] {
-            symlink(fake, dir.join("bin").join(program)).unwrap();
-        }
+        scenario::install(dir, &["node", "claude", "codex"]);
         Self {
             root,
             queued: Cell::new(0),
@@ -116,19 +82,14 @@ impl Sandbox {
     /// Queue a response and return its index in the invocation log.
     pub fn expect(&self, step: &Step) -> usize {
         let i = self.queued.get();
-        fs::write(
-            self.path().join(format!("step-{i}")),
-            serde_json::to_vec(step).unwrap(),
-        )
-        .unwrap();
+        scenario::queue(self.path(), i, step);
         self.queued.set(i + 1);
         i
     }
 
     /// Read a completed invocation by its scenario index.
     pub fn call(&self, index: usize) -> Call {
-        let log = fs::read_to_string(self.path().join("calls")).unwrap();
-        serde_json::from_str(log.lines().nth(index).unwrap()).unwrap()
+        scenario::call(self.path(), index)
     }
 
     /// Read the saved launch request exactly as transmitted to Node.
@@ -184,23 +145,19 @@ impl Drop for Sandbox {
                 }
                 assert_eq!(call.env.len(), 6);
             } else {
-                assert_eq!(call.cwd, root);
+                assert_eq!(call.env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
+                assert_eq!(call.env["ENABLE_CLAUDEAI_MCP_SERVERS"], "false");
                 assert_eq!(Path::new(&call.env["AGENTBOX_OUT"]), root.join("out"));
-                assert_eq!(call.stdin, fs::read(root.join("prompt")).unwrap());
+                if call.cwd == Path::new("/tmp") {
+                    assert_eq!(call.program, "claude");
+                    assert_eq!(call.argv, ["auth", "status", "--json"]);
+                    assert_eq!(call.env["PWD"], "/tmp");
+                    assert_eq!(call.stdin, b"");
+                } else {
+                    assert_eq!(call.cwd, root);
+                    assert_eq!(call.stdin, fs::read(root.join("prompt")).unwrap());
+                }
             }
-        }
-    }
-}
-
-impl Step {
-    /// Build a named response without extra output.
-    pub fn new(program: &str, action: &str, code: u8) -> Self {
-        Self {
-            program: program.into(),
-            action: action.into(),
-            stdout: vec![],
-            stderr: vec![],
-            code,
         }
     }
 }

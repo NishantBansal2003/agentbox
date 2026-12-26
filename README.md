@@ -12,13 +12,13 @@ Agentbox uses your Claude or ChatGPT subscription, automatically waits for usage
 
 Inside the VM the agent can install and run anything. Outside it:
 
-- Your credentials and sockets never enter the VM, so the agent can't use your
-  accounts.
+- Agentbox doesn't share host credentials or sockets. `agentbox login` stores
+  your subscription sign-in on the task's VM disk, where the agent can read it.
 - It sees only the workspace and the read-only references you share.
 - It writes only to the task's output folder, plus the checkout in host mode.
-- Network is limited to HTTP and HTTPS, and host services are blocked. Anything
-  you share can still leave over the network, so share only what the task
-  needs.
+- Host services are blocked, but the VM can reach any public host over HTTP
+  or HTTPS. Untrusted code could send your subscription sign-in or anything
+  you share to an outside server.
 - Memory, CPU, and disk stay within the limits you set.
 
 ## Get started

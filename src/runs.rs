@@ -5,7 +5,7 @@ use crate::runner::{DONE, LogEvent};
 use crate::vm::{
     GondolinError, Request, STATE_DIR, ensure_private_directory, lifecycle_error, lock_path,
 };
-use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::env;
@@ -133,7 +133,13 @@ impl RunState {
     /// Reports a lock file that cannot be opened.
     pub fn active(&self) -> Result<bool, GondolinError> {
         match lock_path(&self.worker_lock()) {
-            Ok(_) => Ok(false),
+            // A concurrent fork can keep a duplicate descriptor until exec.
+            // Release the probe before another request checks the same run.
+            Ok(lock) => {
+                flock(&lock, FlockOperation::Unlock)
+                    .map_err(|error| GondolinError::State(error.into()))?;
+                Ok(false)
+            }
             Err(GondolinError::StateBusy(_)) => Ok(true),
             Err(err) => Err(err),
         }
@@ -340,7 +346,7 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<(), GondolinErr
 ///
 /// Reports an unavailable or unsafe registry directory.
 pub fn register(task: &Path) -> Result<(), GondolinError> {
-    let directory = registry()?;
+    let directory = registry().ok_or_else(no_registry)?;
     let parent = directory
         .parent()
         .ok_or_else(|| lifecycle_error("invalid registry path"))?;
@@ -355,8 +361,8 @@ pub fn register(task: &Path) -> Result<(), GondolinError> {
 /// # Errors
 ///
 /// Reports unavailable registry metadata or an invalid record.
-pub fn registered_tasks() -> Result<Vec<PathBuf>, GondolinError> {
-    let entries = match fs::read_dir(registry()?) {
+pub fn registered_tasks(directory: Option<&Path>) -> Result<Vec<PathBuf>, GondolinError> {
+    let entries = match fs::read_dir(directory.ok_or_else(no_registry)?) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(GondolinError::State(err)),
@@ -412,18 +418,17 @@ pub fn artifact(output: Option<&Path>, name: &str) -> Result<Option<File>, Gondo
     Ok(is_file.then_some(file))
 }
 
-/// Return the host directory that holds the run registry.
-///
-/// # Errors
-///
-/// Reports a host without a usable state or home directory.
-fn registry() -> Result<PathBuf, GondolinError> {
+/// Locate the host registry when state or home is configured.
+pub fn registry() -> Option<PathBuf> {
     let base = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .ok_or_else(|| lifecycle_error("no host state directory is configured"))?;
-    Ok(base.join("agentbox/gondolin-runs"))
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))?;
+    Some(base.join("agentbox/gondolin-runs"))
+}
+
+fn no_registry() -> GondolinError {
+    lifecycle_error("no host state directory is configured")
 }
 
 /// Read a printable excerpt of the agent's BLOCKERS.md.

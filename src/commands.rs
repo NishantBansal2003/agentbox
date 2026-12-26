@@ -5,9 +5,9 @@ use crate::runner::RunnerError;
 use crate::vm::GondolinError;
 
 mod check;
-mod check_auth;
 mod dashboard;
 mod exec;
+mod guest_setup;
 mod health;
 mod login;
 mod logs;
@@ -17,10 +17,10 @@ mod stop;
 mod supervise;
 mod vm_worker;
 pub use check::CheckArgs;
-pub use check_auth::{CHECK_AUTH_COMMAND, CheckAuthArgs};
 pub use dashboard::DashboardArgs;
 use dashboard::DashboardError;
 pub use exec::ExecArgs;
+pub use guest_setup::GuestSetupArgs;
 pub use health::HealthArgs;
 pub use login::LoginArgs;
 pub use logs::LogsArgs;
@@ -39,6 +39,9 @@ pub enum CommandError {
     /// The Gondolin command could not be run.
     #[error(transparent)]
     Gondolin(#[from] GondolinError),
+    /// Guest setup failed before handing off to the requested program.
+    #[error(transparent)]
+    Guest(#[from] guest_setup::SetupError),
     /// The recovery supervisor failed.
     #[error(transparent)]
     Runner(#[from] RunnerError),

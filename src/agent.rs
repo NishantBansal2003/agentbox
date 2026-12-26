@@ -4,12 +4,33 @@ use std::fmt;
 use std::process::Command;
 use uuid::Uuid;
 
+/// Image settings that would select another credential or provider.
+pub const REMOVE_ENV: [&str; 11] = [
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+/// Provider settings used for subscription login and every turn.
+pub const SET_ENV: [(&str, &str); 2] = [
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
+];
+
 /// Use `ChatGPT` subscription auth for Codex login, start and resume.
 const CHATGPT_LOGIN: &str = "forced_login_method=chatgpt";
 /// Store Codex login in the guest home for later invocations.
 const CODEX_STORE: &str = "cli_auth_credentials_store=file";
-/// Options shared by Codex exec and exec resume, before the ID and stdin.
-const CODEX_OPTIONS: &[&str] = &[
+/// Resume inserts the subcommand after exec and the ID before stdin.
+const CODEX_START: [&str; 10] = [
+    "exec",
     "-c",
     CHATGPT_LOGIN,
     "-c",
@@ -19,6 +40,7 @@ const CODEX_OPTIONS: &[&str] = &[
     "--skip-git-repo-check",
     "--dangerously-bypass-approvals-and-sandbox",
     "--json",
+    "-",
 ];
 /// Facts about the guest that every agent needs, so task prompts can stay
 /// free of Agentbox details.
@@ -52,6 +74,16 @@ impl Agent {
         Self::ALL.map(|agent| format!("'{agent}'")).join(" or ")
     }
 
+    /// Use the same subscription settings for preflight and provider turns.
+    pub fn command(self) -> Command {
+        let mut command = Command::new(self.name());
+        for name in REMOVE_ENV {
+            command.env_remove(name);
+        }
+        command.envs(SET_ENV);
+        command
+    }
+
     /// Open the provider's first-party subscription sign-in flow.
     pub fn login_args(self) -> &'static [&'static str] {
         match self {
@@ -72,18 +104,21 @@ impl Agent {
         let id = session.to_string();
         match self {
             Self::Claude => command.args(self.start_args()).arg("--resume").arg(id),
-            Self::Codex => command
-                .args(["exec", "resume"])
-                .args(CODEX_OPTIONS)
-                .arg(id)
-                .arg("-"),
+            Self::Codex => {
+                let [exec, ref options @ .., stdin] = CODEX_START;
+                command
+                    .args([exec, "resume"])
+                    .args(options)
+                    .arg(id)
+                    .arg(stdin)
+            }
         };
     }
 
     /// Configure a fresh turn with a prompt on stdin and JSON events on stdout.
-    pub fn start_args(self) -> Vec<&'static str> {
+    pub fn start_args(self) -> &'static [&'static str] {
         match self {
-            Self::Claude => vec![
+            Self::Claude => &[
                 "-p",
                 "--dangerously-skip-permissions",
                 "--setting-sources",
@@ -93,7 +128,7 @@ impl Agent {
                 "stream-json",
                 "--verbose",
             ],
-            Self::Codex => [&["exec"][..], CODEX_OPTIONS, &["-"]].concat(),
+            Self::Codex => &CODEX_START,
         }
     }
 
