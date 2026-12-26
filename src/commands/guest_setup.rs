@@ -2,7 +2,6 @@
 
 use super::CommandError;
 use crate::agent::{REMOVE_ENV, SET_ENV};
-use crate::config::{validate_guest_path, validate_reference_name};
 use crate::guest::{BINARY, HOME, Setup, Workspace};
 use clap::Args;
 use std::env;
@@ -45,23 +44,10 @@ impl GuestSetupArgs {
     ///
     /// Reports malformed input, execution outside the guest and setup errors.
     pub fn execute(self) -> Result<u8, CommandError> {
-        // Serde also accepts positional arrays for tagged enums.
-        if !self.request.trim_start().starts_with('{') {
-            return Err(SetupError::Invalid.into());
-        }
         let setup: Setup = serde_json::from_str(&self.request).map_err(|_| SetupError::Invalid)?;
         let Some((program, args)) = self.command.split_first() else {
             return Err(SetupError::Invalid.into());
         };
-        if program.is_empty() {
-            return Err(SetupError::Invalid.into());
-        }
-        if let Setup::Task { binds, .. } = &setup {
-            for (name, path) in binds {
-                validate_reference_name(name)?;
-                validate_guest_path(name, path)?;
-            }
-        }
         if env::current_exe().ok().as_deref() != Some(Path::new(BINARY)) {
             return Err(SetupError::OutsideGuest.into());
         }

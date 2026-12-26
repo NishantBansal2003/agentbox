@@ -30,7 +30,6 @@ simple_logger = { version = "5", default-features = false, features = [
 ] }
 tempfile = "3"
 thiserror = "2"
-time = { version = "0.3", default-features = false, features = ["parsing"] }
 tiny_http = "0.12"
 toml = { version = "1", default-features = false, features = [
   "parse",
@@ -43,6 +42,7 @@ uuid = { version = "1", default-features = false, features = ["serde"] }
 rustix = { version = "1", features = ["pty"] }
 
 [lints.rust]
+unsafe_code = "forbid"
 warnings = "deny"
 
 [lints.clippy]

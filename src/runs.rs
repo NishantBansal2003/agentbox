@@ -258,12 +258,11 @@ impl Status {
     /// Reports a missing run or invalid status metadata.
     pub fn read(task: &Path) -> Result<Self, GondolinError> {
         let state = RunState::of_task(task)?;
-        let request = state.plan()?;
         let exit_code = state.exit_code()?;
-        let output = request.output.as_deref();
+        let output = task.join("out");
         let phase = if state.active()? {
             "running"
-        } else if artifact(output, DONE)?.is_some() {
+        } else if artifact(&output, DONE)?.is_some() {
             "done"
         } else if state.stop_marker().exists() {
             "stopped"
@@ -278,7 +277,7 @@ impl Status {
             exit_code,
             activity,
             retry_at,
-            blocker: read_blocker(output)?,
+            blocker: read_blocker(&output)?,
         })
     }
 
@@ -346,7 +345,7 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<(), GondolinErr
 ///
 /// Reports an unavailable or unsafe registry directory.
 pub fn register(task: &Path) -> Result<(), GondolinError> {
-    let directory = registry().ok_or_else(no_registry)?;
+    let directory = registry()?;
     let parent = directory
         .parent()
         .ok_or_else(|| lifecycle_error("invalid registry path"))?;
@@ -366,8 +365,8 @@ pub fn record_path(directory: &Path, task: &Path) -> PathBuf {
 /// # Errors
 ///
 /// Reports unavailable registry metadata or an invalid record.
-pub fn registered_tasks(directory: Option<&Path>) -> Result<Vec<PathBuf>, GondolinError> {
-    let entries = match fs::read_dir(directory.ok_or_else(no_registry)?) {
+pub fn registered_tasks(directory: &Path) -> Result<Vec<PathBuf>, GondolinError> {
+    let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(GondolinError::State(err)),
@@ -396,10 +395,7 @@ pub fn registered_tasks(directory: Option<&Path>) -> Result<Vec<PathBuf>, Gondol
 /// # Errors
 ///
 /// Reports an output directory or file that cannot be opened.
-pub fn artifact(output: Option<&Path>, name: &str) -> Result<Option<File>, GondolinError> {
-    let Some(output) = output else {
-        return Ok(None);
-    };
+pub fn artifact(output: &Path, name: &str) -> Result<Option<File>, GondolinError> {
     let directory = match open(
         output,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -424,16 +420,17 @@ pub fn artifact(output: Option<&Path>, name: &str) -> Result<Option<File>, Gondo
 }
 
 /// Locate the host registry when state or home is configured.
-pub fn registry() -> Option<PathBuf> {
+///
+/// # Errors
+///
+/// Reports a missing state and home directory.
+pub fn registry() -> Result<PathBuf, GondolinError> {
     let base = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))?;
-    Some(base.join("agentbox/gondolin-runs"))
-}
-
-fn no_registry() -> GondolinError {
-    lifecycle_error("no host state directory is configured")
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .ok_or_else(|| lifecycle_error("no host state directory is configured"))?;
+    Ok(base.join("agentbox/gondolin-runs"))
 }
 
 /// Read a printable excerpt of the agent's BLOCKERS.md.
@@ -441,7 +438,7 @@ fn no_registry() -> GondolinError {
 /// # Errors
 ///
 /// Reports a file that cannot be read.
-fn read_blocker(output: Option<&Path>) -> Result<Option<String>, GondolinError> {
+fn read_blocker(output: &Path) -> Result<Option<String>, GondolinError> {
     const MAX_BYTES: u64 = 16_384;
     let Some(file) = artifact(output, "BLOCKERS.md")? else {
         return Ok(None);
@@ -460,9 +457,7 @@ fn read_blocker(output: Option<&Path>) -> Result<Option<String>, GondolinError> 
 /// # Errors
 ///
 /// Reports a file that cannot be read.
-pub fn read_progress(
-    output: Option<&Path>,
-) -> Result<Option<(String, Option<u64>)>, GondolinError> {
+pub fn read_progress(output: &Path) -> Result<Option<(String, Option<u64>)>, GondolinError> {
     let Some(mut file) = artifact(output, "PROGRESS.md")? else {
         return Ok(None);
     };

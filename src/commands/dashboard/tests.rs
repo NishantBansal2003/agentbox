@@ -19,7 +19,7 @@ fn serve_rejects_other_routes_and_hosts() {
     let address = server.server_addr().to_ip().unwrap();
     let host = address.to_string();
     thread::scope(|scope| {
-        scope.spawn(|| serve(&server, &Source::Registry(None), &TimeZone::UTC));
+        scope.spawn(|| serve(&server, &Source::Registry(PathBuf::new()), &TimeZone::UTC));
         let responses = [
             ("POST /", host.as_str()),
             ("GET /?a", &host),
@@ -74,6 +74,10 @@ fn serve_sorts_tasks_and_skips_stale_records() {
     let state = RunState::new(&broken.join(crate::vm::STATE_DIR));
     fs::create_dir_all(state.dir()).unwrap();
     fs::write(state.launch_plan(), "{").unwrap();
+    fs::write(state.log(), []).unwrap();
+    fs::create_dir(broken.join("out")).unwrap();
+    fs::write(broken.join("out/PROGRESS.md"), "still here").unwrap();
+    fs::write(broken.join("out/DONE"), "").unwrap();
     runs::write_json(&registry.join("z.json"), &broken).unwrap();
     runs::write_json(&registry.join("old.json"), &home.path().join("old")).unwrap();
     let html = dashboard_page(&home);
@@ -82,7 +86,11 @@ fn serve_sorts_tasks_and_skips_stale_records() {
     let (first, second) = html.split_once("<section id=task-1>").unwrap();
     assert!(first.contains("<section id=task-0>"));
     assert!(first.contains("<h2>a&lt;b&gt;</h2>"));
-    assert!(first.contains("<pre>cannot read the saved launch plan"));
+    assert!(first.contains("Finished."));
+    assert!(first.contains("still here"));
+    assert!(first.contains("a&lt;b&gt;/out"));
+    assert!(!first.contains("<dt>Task folder</dt>"));
+    assert!(!first.contains("<h3>VM</h3>"));
     assert!(second.contains("<h2>run</h2>"));
 }
 
@@ -109,6 +117,11 @@ fn serve_selected_task_survives_a_disconnected_client() {
     let home = retained_run();
     let task = home.path().join("run");
     fs::write(task.join("out/DONE"), []).unwrap();
+    let source = DashboardArgs {
+        task_dir: Some(task.join("../run")),
+    }
+    .source()
+    .unwrap();
     let server = Server::http("127.0.0.1:0").unwrap();
     let address = server.server_addr().to_ip().unwrap();
     let mut client = TcpStream::connect(address).unwrap();
@@ -119,7 +132,7 @@ fn serve_selected_task_survives_a_disconnected_client() {
     .unwrap();
     drop(client);
     let response = thread::scope(|scope| {
-        scope.spawn(|| serve(&server, &Source::Task(task.clone()), &TimeZone::UTC));
+        scope.spawn(|| serve(&server, &source, &TimeZone::UTC));
         let result = request_page(address, "GET /", &address.to_string());
         server.unblock();
         result.unwrap()
@@ -321,7 +334,7 @@ fn dashboard_page(home: &tempfile::TempDir) -> String {
 }
 
 fn dashboard_response(home: &tempfile::TempDir) -> String {
-    let source = Source::Registry(Some(home.path().join("state/agentbox/gondolin-runs")));
+    let source = Source::Registry(home.path().join("state/agentbox/gondolin-runs"));
     let zone = TimeZone::get("Asia/Kolkata").unwrap();
     let server = Server::http("127.0.0.1:0").unwrap();
     let address = server.server_addr().to_ip().unwrap();

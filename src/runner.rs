@@ -35,17 +35,10 @@ pub enum RunnerError {
 }
 
 /// The auth method reported by Claude's status command.
-/// An untagged struct variant rejects positional arrays such as
-/// `["claude.ai"]`, which a plain Serde struct would accept.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum AuthStatus {
-    /// JSON object printed by Claude's auth status command.
-    Report {
-        /// Provider authentication method. Subscription sign-in uses claude.ai.
-        #[serde(rename = "authMethod")]
-        method: String,
-    },
+struct AuthStatus {
+    #[serde(rename = "authMethod")]
+    method: String,
 }
 
 /// Settings and clock for one invocation of the guest supervisor.
@@ -134,8 +127,7 @@ fn claude_signed_in() -> bool {
             return false;
         }
     };
-    serde_json::from_slice::<AuthStatus>(&report)
-        .is_ok_and(|AuthStatus::Report { method }| method == "claude.ai")
+    serde_json::from_slice::<AuthStatus>(&report).is_ok_and(|status| status.method == "claude.ai")
 }
 
 /// Report an expired subscription. Fails if the event cannot be written.

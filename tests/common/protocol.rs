@@ -12,6 +12,8 @@ pub enum Action {
     Output,
     /// Add a disk while cleanup is signing out.
     AddDisk,
+    /// Interrupt cleanup as soon as a disk's report has been written.
+    InterruptAfterReport,
     /// Replace a locked disk guard before the final scan.
     ReplaceLock,
     /// Echo the Node request.

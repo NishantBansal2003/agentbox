@@ -212,25 +212,17 @@ fn exec_refuses_image_overlap_in_both_directions() {
 }
 
 #[test]
-fn exec_rejects_settings_it_cannot_apply() {
+fn exec_rejects_nested_kvm() {
     let home = Sandbox::new();
-    for limits in [
-        "[limits]\nmemory_gib = 3\nswap_gib = 1\n",
-        "[limits]\npids = 16\n",
-        "[devices]\nkvm = true\n",
-    ] {
-        fs::write(
-            home.path().join("run/run.toml"),
-            format!("{CODEX}\n{limits}"),
-        )
-        .unwrap();
-        let output = home.run(ARGS);
-        assert_eq!(
-            assert_command_failure(&output).trim_end(),
-            "Gondolin exec cannot apply configured swap, process limits or nested KVM",
-            "{limits}"
-        );
-    }
+    fs::write(
+        home.path().join("run/run.toml"),
+        format!("{CODEX}\n[devices]\nkvm = true\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        assert_command_failure(&home.run(ARGS)),
+        "Gondolin exec cannot provide nested KVM\n"
+    );
 }
 
 #[test]
@@ -375,7 +367,9 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
     fs::create_dir(root.join("image")).unwrap();
     fs::write(
         root.join("run/run.toml"),
-        format!("{CODEX}\n[workspace]\npath = 'project'\n[limits]\nmemory_gib = 3\nswap_gib = 0\ndisk_gib = 20\n"),
+        format!(
+            "{CODEX}\n[workspace]\npath = 'project'\n[limits]\nmemory_gib = 3\ndisk_gib = 20\n"
+        ),
     )
     .unwrap();
     home.expect(&Step::new("node", Action::Request, 0));
@@ -524,27 +518,6 @@ fn login_cleans_up_when_node_is_missing() {
 }
 
 #[test]
-fn login_in_a_vm_rejects_unsupported_limits() {
-    let home = Sandbox::new();
-    for limits in [
-        "[limits]\nmemory_gib = 3\nswap_gib = 1\n",
-        "[limits]\npids = 16\n",
-    ] {
-        fs::write(
-            home.path().join("run/run.toml"),
-            format!("{CODEX}\n{limits}"),
-        )
-        .unwrap();
-        let output = home.run(&["login", "run"]);
-        assert!(
-            assert_command_failure(&output)
-                .contains("cannot apply configured swap, process limits"),
-            "{limits}"
-        );
-    }
-}
-
-#[test]
 fn guest_setup_validates_before_side_effects() {
     let home = Sandbox::new();
     let run = |json: &str, target: &str| home.run(&["__guest-setup", json, "--", target]);
@@ -553,8 +526,6 @@ fn guest_setup_validates_before_side_effects() {
     for input in [
         "{",
         r#"{"task":["host",false,[]]}"#,
-        r#"["login",null]"#,
-        r#"["task",{"workspace":"host","background":false,"binds":[]}]"#,
         r#"{"mode":"login","remove":[],"set":{}}"#,
         r#"{"mode":"task","options":{"workspace":"host","background":false,"binds":[],"env":{}}}"#,
         r#"{"mode":"task","options":{"workspace":"other","background":false,"binds":[]}}"#,
@@ -565,20 +536,8 @@ fn guest_setup_validates_before_side_effects() {
             "{input}"
         );
     }
-    assert_eq!(assert_command_failure(&run(task, "")), invalid);
     assert_eq!(
         assert_command_failure(&run(task, "missing")),
         "guest setup must run from /data/control/agentbox\n"
     );
-    let marker = home.path().join("never created");
-    for path in ["relative", "/", "/etc", "/tmp/../bin", "/tmp/./a", "/a\0x"] {
-        let binds =
-            serde_json::to_string(&[("first", marker.to_str().unwrap()), ("bad", path)]).unwrap();
-        let input = task.replace("[]", &binds);
-        assert_eq!(
-            assert_command_failure(&run(&input, "missing")),
-            format!("reference \"bad\" at {path} would hide a guest system directory\n")
-        );
-        assert!(!marker.exists());
-    }
 }

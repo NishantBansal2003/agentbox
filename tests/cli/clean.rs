@@ -324,6 +324,22 @@ fn clean_all_disks_and_retain_results() {
 }
 
 #[test]
+fn clean_interrupt_after_first_report_keeps_both_disks() {
+    use std::os::unix::process::ExitStatusExt;
+    let home = task();
+    let state = home.path().join(STATE);
+    fs::write(state.join("b.ext4"), "second").unwrap();
+    let mut first = Step::new("node", Action::InterruptAfterReport, 0);
+    first.stdout = BOTH.as_bytes().to_vec();
+    let index = home.expect(&first);
+    let result = home.run(CLEAN);
+    assert_eq!(result.status.signal(), Some(2), "{result:?}");
+    assert!(home.call(index).argv[4].contains(state.join("a.ext4").to_str().unwrap()));
+    assert_eq!(fs::read(state.join("a.ext4")).unwrap(), b"disk");
+    assert_eq!(fs::read(state.join("b.ext4")).unwrap(), b"second");
+}
+
+#[test]
 fn clean_failed_signout_preserves_current_run_only() {
     for report in [
         EMPTY.replace(

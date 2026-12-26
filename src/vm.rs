@@ -14,7 +14,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 /// Node script that drives the Gondolin SDK, embedded in the binary.
@@ -44,9 +45,9 @@ pub enum GondolinError {
         /// Canonical path whose type failed validation.
         path: PathBuf,
     },
-    /// The selected command cannot apply one of the requested VM settings.
-    #[error("Gondolin exec cannot apply configured swap, process limits or nested KVM")]
-    UnsupportedSettings,
+    /// Foreground commands cannot use nested virtualization.
+    #[error("Gondolin exec cannot provide nested KVM")]
+    NestedKvm,
     /// A filesystem operation on the private state or its artifacts failed.
     #[error("cannot create private Gondolin state: {0}")]
     State(#[source] io::Error),
@@ -323,18 +324,6 @@ pub fn validate_assets(assets: &Gondolin) -> Result<(), GondolinError> {
     Ok(())
 }
 
-/// Reject resource settings the Gondolin backend cannot apply.
-///
-/// # Errors
-///
-/// Reports a nonzero swap limit or a configured process limit.
-pub fn check_resource_limits(config: &Config) -> Result<(), GondolinError> {
-    if config.limits.swap_gib.is_some_and(|swap| swap != 0) || config.limits.pids.is_some() {
-        return Err(GondolinError::UnsupportedSettings);
-    }
-    Ok(())
-}
-
 /// Select and lock a private disk using the task, image and workspace identity.
 /// Login and background tasks pass their provider so they share credentials.
 ///
@@ -542,29 +531,19 @@ pub fn run(request: &Request) -> Result<u8, GondolinError> {
 fn run_bridge(request: &Request, report: Option<fs::File>) -> Result<u8, GondolinError> {
     // Bound the delay between a signal to the parent and Node's shutdown.
     const SIGNAL_POLL: Duration = Duration::from_millis(20);
-    // Keep the first signal even if both arrive
-    // before the next poll, and let Node finish closing QEMU under lock.
-    static FIRST_SIGNAL: AtomicI32 = AtomicI32::new(0);
-    static HANDLERS: std::sync::OnceLock<Result<(), io::Error>> = std::sync::OnceLock::new();
-    if let Err(error) = HANDLERS.get_or_init(|| {
-        for signal in [Signal::INT, Signal::TERM] {
-            let number = signal.as_raw();
-            // SAFETY: The handler performs only a lock-free atomic operation.
-            unsafe {
-                signal_hook::low_level::register(number, move || {
-                    let _ = FIRST_SIGNAL.compare_exchange(
-                        0,
-                        number,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                })
-            }?;
-        }
-        Ok(())
-    }) {
-        return Err(GondolinError::Launch(io::Error::other(error.to_string())));
+    // Keep interrupts pending between disks during cleanup.
+    static SIGNALS: LazyLock<[(Signal, Arc<AtomicBool>); 2]> = LazyLock::new(|| {
+        [Signal::INT, Signal::TERM].map(|signal| (signal, Arc::new(AtomicBool::new(false))))
+    });
+    for (signal, flag) in SIGNALS.iter() {
+        signal_hook::flag::register(signal.as_raw(), Arc::clone(flag))
+            .map_err(GondolinError::Launch)?;
     }
+    let pending = || {
+        SIGNALS
+            .iter()
+            .find_map(|(signal, flag)| flag.load(Ordering::Relaxed).then_some(*signal))
+    };
     let state = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()
@@ -601,20 +580,22 @@ fn run_bridge(request: &Request, report: Option<fs::File>) -> Result<u8, Gondoli
         .args(["--input-type=module", "--eval", BRIDGE, "--", &request])
         .spawn()
         .map_err(GondolinError::Launch)?;
+    let mut forwarded = None;
     let status = loop {
         if let Some(status) = child.try_wait().map_err(GondolinError::Launch)? {
             break status;
         }
-        if let Some(signal) = Signal::from_named_raw(FIRST_SIGNAL.load(Ordering::Relaxed)) {
+        if let Some(signal) = pending() {
+            forwarded = Some(signal);
             let _ = kill_process(Pid::from_child(&child), signal);
             break child.wait().map_err(GondolinError::Launch)?;
         }
         std::thread::sleep(SIGNAL_POLL);
     };
     drop(state);
-    let signal = FIRST_SIGNAL.load(Ordering::Relaxed);
-    if signal != 0 {
-        signal_hook::low_level::emulate_default_handler(signal).map_err(GondolinError::Launch)?;
+    if let Some(signal) = forwarded.or_else(pending) {
+        signal_hook::low_level::emulate_default_handler(signal.as_raw())
+            .map_err(GondolinError::Launch)?;
     }
     Ok(exit_code(status))
 }

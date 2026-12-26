@@ -234,22 +234,6 @@ fn start_stop_and_resume_reuse_the_saved_plan() {
 }
 
 #[test]
-fn start_reports_unavailable_resource_limits() {
-    let home = fixture();
-    let manifest = home.path().join("run/run.toml");
-    let original = fs::read_to_string(&manifest).unwrap();
-    for limit in ["memory_gib = 1\nswap_gib = 1", "pids = 16"] {
-        let without_limits = original.split("[limits]").next().unwrap();
-        fs::write(&manifest, format!("{without_limits}\n[limits]\n{limit}\n")).unwrap();
-        assert!(
-            assert_command_failure(&home.run(&["start", "run"]))
-                .contains("cannot apply configured swap, process limits"),
-            "{limit}"
-        );
-    }
-}
-
-#[test]
 fn logs_follow_includes_output_written_while_running() {
     let home = fixture();
     assert_success(&home, &["start", "run"]);
@@ -474,7 +458,7 @@ pub fn fixture() -> Sandbox {
     fs::write(
         root.join("run/run.toml"),
         format!(
-            "{}\n[workspace]\npath = 'project'\n[limits]\nmemory_gib = 1\nswap_gib = 0\n",
+            "{}\n[workspace]\npath = 'project'\n[limits]\nmemory_gib = 1\n",
             super::CODEX
         ),
     )

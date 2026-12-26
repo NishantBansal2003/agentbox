@@ -170,10 +170,10 @@ pub struct DashboardArgs {
     task_dir: Option<PathBuf>,
 }
 
-/// A missing registry location is reported on GET, after binding.
+/// Display one task or all retained tasks in the host registry.
 enum Source {
     Task(PathBuf),
-    Registry(Option<PathBuf>),
+    Registry(PathBuf),
 }
 
 /// The dashboard could not be opened.
@@ -197,19 +197,25 @@ impl DashboardArgs {
     /// Serve retained VM status on host loopback.
     ///
     /// # Errors
-    /// Reports an unavailable task or listener startup failure.
+    /// Reports an unavailable task, registry location or listener.
     pub fn execute(self) -> Result<(), CommandError> {
-        let source = if let Some(task) = self.task_dir {
-            Status::read(&task)?;
-            Source::Task(task)
-        } else {
-            Source::Registry(runs::registry())
-        };
+        let source = self.source()?;
         let server =
             Server::http(ADDRESS).map_err(|err| DashboardError::Listen(err.to_string()))?;
         let zone = TimeZone::try_system().unwrap_or(TimeZone::UTC);
         serve(&server, &source, &zone);
         Ok(())
+    }
+
+    /// Select a readable task or locate the registry before binding.
+    fn source(self) -> Result<Source, CommandError> {
+        if let Some(task) = self.task_dir {
+            let task = crate::vm::resolve(&task, "task", true)?;
+            Status::read(&task)?;
+            Ok(Source::Task(task))
+        } else {
+            Ok(Source::Registry(runs::registry()?))
+        }
     }
 }
 
@@ -251,7 +257,7 @@ fn render(
 ) -> Result<String, CommandError> {
     let tasks = match source {
         Source::Task(task) => vec![task.clone()],
-        Source::Registry(directory) => runs::registered_tasks(directory.as_deref())?,
+        Source::Registry(directory) => runs::registered_tasks(directory)?,
     };
     // A clock before 1970 shows every reset as due.
     let now = SystemTime::now()
@@ -319,13 +325,13 @@ fn render_task(
         }
     };
     let running = phase == Some("running");
-    let progress = plan
-        .as_ref()
-        .and_then(|plan| runs::read_progress(plan.output.as_deref()).ok().flatten());
-    render_state(html, task, status, plan.as_ref(), summary, now, zone);
+    let progress = runs::read_progress(&task.join("out")).ok().flatten();
+    render_state(html, task, status, summary, now, zone);
     let tiles = run_tiles(summary, progress.as_ref(), running, now, zone);
     render_tiles(html, &tiles);
-    render_settings(html, task, plan.as_ref(), summary);
+    if let Some(plan) = &plan {
+        render_settings(html, task, plan, summary);
+    }
     html.push_str("</div>");
     if let Some(blocker) = status.blocker() {
         let _ = write!(

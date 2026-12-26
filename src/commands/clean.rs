@@ -211,8 +211,7 @@ fn sign_out(
 
 /// Inspect registry parents before targeting the task's exact record.
 fn registry_record(task: &Path) -> Result<PathBuf, CleanError> {
-    let registry = runs::registry()
-        .ok_or_else(|| vm::lifecycle_error("no host state directory is configured"))?;
+    let registry = runs::registry()?;
     directory(registry.parent().expect("registry has a parent"))?;
     directory(&registry)?;
     Ok(runs::record_path(&registry, task))

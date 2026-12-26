@@ -220,13 +220,13 @@ fn check_from_outside_task_directory() {
 }
 
 #[test]
-fn check_validates_without_applying_vm_limits() {
+fn check_accepts_nested_kvm() {
     let home = Sandbox::new();
     fs::write(home.path().join("sdk.mjs"), "").unwrap();
     fs::create_dir(home.path().join("image")).unwrap();
     let output = check_manifest(
         &home,
-        "agent = 'claude'\nlimits.pids = 1\ndevices.kvm = true\n[gondolin]\nsdk = '~/sdk.mjs'\nimage = '~/image'",
+        "agent = 'claude'\ndevices.kvm = true\n[gondolin]\nsdk = '~/sdk.mjs'\nimage = '~/image'",
     );
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(output.stdout, b"run configuration is valid\n");

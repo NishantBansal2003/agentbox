@@ -29,7 +29,6 @@ impl StopArgs {
         const STOP_TIMEOUT: Duration = Duration::from_secs(120);
         let state = RunState::of_task(&self.task_dir)?;
         let _transition = vm::lock_path(&state.transition_lock())?;
-        state.plan()?;
         if !state.active()? {
             return Ok(());
         }

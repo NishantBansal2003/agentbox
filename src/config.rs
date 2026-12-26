@@ -199,12 +199,8 @@ pub struct Limits {
     pub memory_gib: Option<NonZeroU16>,
     /// Minimum guest root disk size in GiB. Gondolin grows smaller disks.
     pub disk_gib: Option<NonZeroU16>,
-    /// Requested swap space in GiB. Gondolin rejects nonzero values.
-    pub swap_gib: Option<u16>,
     /// Number of virtual CPUs assigned to the guest.
     pub cpus: Option<NonZeroU16>,
-    /// Requested process and thread limit. Gondolin rejects this setting.
-    pub pids: Option<NonZeroU32>,
 }
 
 /// Guest capabilities that depend on the host VM backend.
@@ -257,9 +253,6 @@ pub enum ConfigError {
     /// would cover a guest system directory or an Agentbox mount.
     #[error("reference {0:?} at {path} would hide a guest system directory", path = .1.display())]
     GuestPath(String, PathBuf),
-    /// The manifest sets swap without defining the guest memory size.
-    #[error("limits.swap_gib requires limits.memory_gib")]
-    SwapWithoutMemory,
     /// The guest memory size at which the VM cannot boot.
     #[error(
         "limits.memory_gib = 2 cannot boot: QEMU's microvm machine loads the initramfs over \
@@ -402,9 +395,6 @@ impl Manifest {
         let agent =
             Agent::parse(&self.agent).ok_or_else(|| ConfigError::Agent(self.agent.clone()))?;
 
-        if self.limits.swap_gib.is_some() && self.limits.memory_gib.is_none() {
-            return Err(ConfigError::SwapWithoutMemory);
-        }
         self.limits.check_memory()?;
 
         if self.model.as_deref().is_some_and(|model| {
@@ -457,7 +447,7 @@ impl WorkspaceManifest {
 }
 
 /// Reject names that cannot be used as a single guest mount component.
-pub fn validate_reference_name(name: &str) -> Result<(), ConfigError> {
+fn validate_reference_name(name: &str) -> Result<(), ConfigError> {
     if name.is_empty()
         || !name
             .bytes()
@@ -468,15 +458,9 @@ pub fn validate_reference_name(name: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Reject noncanonical destinations and mounts over guest system paths.
-pub fn validate_guest_path(name: &str, path: &Path) -> Result<(), ConfigError> {
-    if !path.is_absolute()
-        || path.as_os_str().as_encoded_bytes().contains(&0)
-        || path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-        || path.as_os_str() != path.components().collect::<PathBuf>().as_os_str()
-        || path == Path::new("/")
+/// Reject mounts over guest system paths.
+fn validate_guest_path(name: &str, path: &Path) -> Result<(), ConfigError> {
+    if path == Path::new("/")
         || GUEST_SYSTEM_PATHS
             .iter()
             .any(|system| path.starts_with(system))

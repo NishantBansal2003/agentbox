@@ -7,7 +7,7 @@ use std::os::unix::fs::symlink;
 fn artifact_opens_a_regular_file() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join(DONE), "").unwrap();
-    assert!(artifact(Some(root.path()), DONE).unwrap().is_some());
+    assert!(artifact(root.path(), DONE).unwrap().is_some());
 }
 
 #[test]
@@ -15,7 +15,7 @@ fn artifact_ignores_a_symlinked_file() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("target"), "").unwrap();
     symlink("target", root.path().join(DONE)).unwrap();
-    assert!(artifact(Some(root.path()), DONE).unwrap().is_none());
+    assert!(artifact(root.path(), DONE).unwrap().is_none());
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn artifact_ignores_a_fifo_without_blocking() {
         0,
     )
     .unwrap();
-    assert!(artifact(Some(root.path()), DONE).unwrap().is_none());
+    assert!(artifact(root.path(), DONE).unwrap().is_none());
 }
 
 #[test]
@@ -38,7 +38,7 @@ fn artifact_rejects_a_symlinked_output_directory() {
     fs::create_dir(root.path().join("real")).unwrap();
     fs::write(root.path().join("real").join(DONE), "").unwrap();
     symlink("real", root.path().join("out")).unwrap();
-    assert!(artifact(Some(&root.path().join("out")), DONE).is_err());
+    assert!(artifact(&root.path().join("out"), DONE).is_err());
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn read_progress_returns_the_whole_file_and_its_time() {
     // Larger than a smaller byte limit would read, well within this one.
     let lines: Vec<_> = (0..20_000).map(|index| format!("line {index}")).collect();
     fs::write(root.path().join("PROGRESS.md"), lines.join("\n") + "\n\n").unwrap();
-    let (text, modified) = read_progress(Some(root.path())).unwrap().unwrap();
+    let (text, modified) = read_progress(root.path()).unwrap().unwrap();
     assert_eq!(text, lines.join("\n"));
     assert!(modified.is_some());
 }
@@ -64,7 +64,7 @@ fn read_progress_reads_whole_lines_within_the_byte_limit() {
     ] {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("PROGRESS.md"), format!("{head}\nlast")).unwrap();
-        let (text, _) = read_progress(Some(root.path())).unwrap().unwrap();
+        let (text, _) = read_progress(root.path()).unwrap().unwrap();
         assert_eq!(text, expected, "{} bytes before the last line", head.len());
     }
 }
@@ -76,7 +76,7 @@ fn read_progress_keeps_line_starting_at_byte_limit() {
     let line = "a".repeat(limit);
     for prefix in ["x\n", "\n", "x"] {
         fs::write(root.path().join("PROGRESS.md"), format!("{prefix}{line}")).unwrap();
-        let progress = read_progress(Some(root.path())).unwrap();
+        let progress = read_progress(root.path()).unwrap();
         let expected = prefix.ends_with('\n').then_some(&line);
         assert_eq!(
             progress.as_ref().map(|(text, _)| text.len()),
@@ -99,19 +99,18 @@ fn read_progress_strips_control_characters() {
         "unit\u{1b}[2J 01\tdone\r\n",
     )
     .unwrap();
-    let (text, _) = read_progress(Some(root.path())).unwrap().unwrap();
+    let (text, _) = read_progress(root.path()).unwrap().unwrap();
     assert_eq!(text, "unit[2J 01\tdone");
 }
 
 #[test]
 fn read_progress_ignores_missing_blank_and_symlinked_files() {
     let root = tempfile::tempdir().unwrap();
-    assert!(read_progress(Some(root.path())).unwrap().is_none());
-    assert!(read_progress(None).unwrap().is_none());
+    assert!(read_progress(root.path()).unwrap().is_none());
     fs::write(root.path().join("PROGRESS.md"), " \n\t\n").unwrap();
-    assert!(read_progress(Some(root.path())).unwrap().is_none());
+    assert!(read_progress(root.path()).unwrap().is_none());
     fs::remove_file(root.path().join("PROGRESS.md")).unwrap();
     fs::write(root.path().join("notes"), "secret").unwrap();
     symlink("notes", root.path().join("PROGRESS.md")).unwrap();
-    assert!(read_progress(Some(root.path())).unwrap().is_none());
+    assert!(read_progress(root.path()).unwrap().is_none());
 }

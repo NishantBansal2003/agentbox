@@ -382,7 +382,7 @@ Relative paths are relative to the task folder, and `~` is your home folder.
 | `effort` | Reasoning effort, such as `"high"` | the agent's default |
 | `gondolin.sdk` | The VM runtime's `dist/src/index.js` | required |
 | `gondolin.image` | The guest image folder | required |
-| `gondolin.kernel_args` | Extra kernel arguments for the VM. `exec` and `login` ignore them. | none |
+| `gondolin.kernel_args` | Extra kernel arguments used only by `start` and `resume` | none |
 | `workspace.path` | Your project | an empty folder |
 | `workspace.mode` | `"copy"` or `"host"` | `"copy"` |
 | `workspace.references` | Read-only folders | none |
@@ -393,8 +393,6 @@ Relative paths are relative to the task folder, and `~` is your home folder.
 | `recovery.attempts` | Turns in a row without progress | 8 |
 | `recovery.timeout_seconds` | Time limit per turn | 3600 |
 | `recovery.resume_session` | Continue the same conversation | `true` |
-
-Leave `limits.swap_gib` and `limits.pids` unset: the VM can't apply them.
 
 Settings are fixed when a task starts. To change them, use a new task folder.
 Each task folder needs its own `agentbox login`, because sign-in is stored

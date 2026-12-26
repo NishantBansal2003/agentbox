@@ -523,7 +523,7 @@ fn render_settings_lists_the_folder_project_models_and_effort() {
         r#""checkout":"/src/lnd","background":{"stop_marker":"/s","control":"/c","model":"opus","effort":"high","nested_kvm":false,"kernel_args":[]}"#,
     );
     let mut html = String::new();
-    render_settings(&mut html, Path::new("/tasks/a<b>"), Some(&plan), None);
+    render_settings(&mut html, Path::new("/tasks/a<b>"), &plan, None);
     assert_eq!(
         html,
         "<dl><dt>Task folder</dt><dd><code class=copy>/tasks/a&lt;b&gt;</code></dd>\
@@ -533,12 +533,12 @@ fn render_settings_lists_the_folder_project_models_and_effort() {
 }
 
 #[test]
-fn render_settings_shows_a_copied_source_and_only_the_folder_without_a_plan() {
+fn render_settings_shows_a_copied_source_and_only_the_folder_without_a_project() {
     let mut html = String::new();
     render_settings(
         &mut html,
         Path::new("/t"),
-        Some(&plan(r#""source":"/src""#)),
+        &plan(r#""source":"/src""#),
         None,
     );
     assert!(
@@ -546,7 +546,7 @@ fn render_settings_shows_a_copied_source_and_only_the_folder_without_a_plan() {
         "{html}"
     );
     let mut html = String::new();
-    render_settings(&mut html, Path::new("/t"), None, None);
+    render_settings(&mut html, Path::new("/t"), &plan(""), None);
     assert_eq!(
         html,
         "<dl><dt>Task folder</dt><dd><code class=copy>/t</code></dd></dl>"

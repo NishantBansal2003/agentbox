@@ -28,9 +28,8 @@ impl ExecArgs {
     /// Reports invalid task settings, inaccessible assets and launch errors.
     pub fn execute(self) -> Result<u8, CommandError> {
         let config = Config::load(&self.task_dir)?;
-        vm::check_resource_limits(&config)?;
         if config.devices.kvm {
-            return Err(GondolinError::UnsupportedSettings.into());
+            return Err(GondolinError::NestedKvm.into());
         }
         let mut request = Request::task(&config, self.command)?;
         let project = request.project();

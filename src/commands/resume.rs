@@ -25,11 +25,10 @@ impl ResumeArgs {
     /// active or complete.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
-        vm::check_resource_limits(&config)?;
         let state = RunState::of_task(&self.task_dir)?;
         let _transition = vm::lock_path(&state.transition_lock())?;
         let mut request = state.plan()?;
-        if state.active()? || runs::artifact(request.output.as_deref(), DONE)?.is_some() {
+        if state.active()? || runs::artifact(&config.output_dir, DONE)?.is_some() {
             return Err(lifecycle_error("only an unfinished, stopped VM can be resumed").into());
         }
         // The embedded bridge must speak the same protocol as guest setup.

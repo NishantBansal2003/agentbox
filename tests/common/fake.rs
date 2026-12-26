@@ -110,6 +110,12 @@ fn main() -> ExitCode {
     let args = &call.argv;
     match step.action {
         Action::Worker | Action::Output | Action::AddDisk | Action::ReplaceLock => {}
+        Action::InterruptAfterReport => {
+            io::stdout().write_all(&step.stdout).unwrap();
+            io::stdout().flush().unwrap();
+            kill_process(rustix::process::getppid().unwrap(), Signal::INT).unwrap();
+            return ExitCode::SUCCESS;
+        }
         Action::Request => print!("{}", args[4]),
         Action::Interrupt => {
             const FORWARD_TIMEOUT: Duration = Duration::from_secs(3);

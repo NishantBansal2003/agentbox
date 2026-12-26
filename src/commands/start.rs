@@ -31,7 +31,6 @@ impl StartArgs {
     /// Reports invalid VM settings, insecure mounts and worker startup failures.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
-        vm::check_resource_limits(&config)?;
         let mut request = Request::task(&config, supervisor_args(&config))?;
         let project = request.project();
         let private_state =

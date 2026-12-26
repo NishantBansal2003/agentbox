@@ -21,7 +21,6 @@ impl LoginArgs {
     /// Reports incompatible settings, unsafe state or a failed login process.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
-        vm::check_resource_limits(&config)?;
         let command = std::iter::once(config.agent.name())
             .chain(config.agent.login_args().iter().copied())
             .map(str::to_owned)

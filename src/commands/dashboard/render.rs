@@ -353,7 +353,7 @@ pub fn render_tiles(html: &mut String, tiles: &[Tile]) {
 pub fn render_settings(
     html: &mut String,
     task: &Path,
-    plan: Option<&Request>,
+    plan: &Request,
     summary: Option<&RunSummary>,
 ) {
     let _ = write!(
@@ -361,9 +361,7 @@ pub fn render_settings(
         "<dl><dt>Task folder</dt><dd><code class=copy>{}</code></dd>",
         escape(&task.to_string_lossy())
     );
-    if let Some(plan) = plan
-        && let Some(project) = plan.checkout.as_ref().or(plan.source.as_ref())
-    {
+    if let Some(project) = plan.checkout.as_ref().or(plan.source.as_ref()) {
         let prefix = if plan.checkout.is_some() {
             ""
         } else {
@@ -375,7 +373,7 @@ pub fn render_settings(
             escape(&project.to_string_lossy())
         );
     }
-    let background = plan.and_then(|plan| plan.background.as_ref());
+    let background = plan.background.as_ref();
     render_models(
         html,
         background.and_then(|background| background.model.as_deref()),
@@ -423,7 +421,6 @@ pub fn render_state(
     html: &mut String,
     task: &Path,
     status: &Status,
-    plan: Option<&Request>,
     summary: Option<&RunSummary>,
     now: u64,
     zone: &TimeZone,
@@ -439,12 +436,11 @@ pub fn render_state(
             summary.render_activity(html, now, zone);
             return;
         }
-        ("done", _) => {
-            let results = plan
-                .and_then(|plan| plan.output.as_deref())
-                .map(|output| ("Results in", output.to_string_lossy().into_owned()));
-            ("Finished.".to_owned(), results.into_iter().collect(), false)
-        }
+        ("done", _) => (
+            "Finished.".to_owned(),
+            vec![("Results in", task.join("out").display().to_string())],
+            false,
+        ),
         ("stopped", _) => ("Stopped.".to_owned(), vec![resume], false),
         ("login-required", _) => (
             "The agent's sign-in has expired.".to_owned(),

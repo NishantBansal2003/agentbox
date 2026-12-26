@@ -14,6 +14,21 @@ fn dashboard_missing_run() {
 }
 
 #[test]
+fn dashboard_requires_a_registry_location_at_startup() {
+    let home = Sandbox::new();
+    let output = home
+        .command(&["dashboard"])
+        .env_remove("HOME")
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .unwrap();
+    assert_eq!(
+        assert_command_failure(&output),
+        "cannot manage Gondolin run: no host state directory is configured\n"
+    );
+}
+
+#[test]
 fn dashboard_listener_unavailable() {
     // A concurrent test can release the port before the child binds.
     // Retry that race once after reaping the unexpected listener.

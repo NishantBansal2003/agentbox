@@ -72,9 +72,7 @@ fn check_invalid_limits() {
     for limits in [
         "cpus = 0",
         "cpus = 1.5",
-        "pids = 0",
         "memory_gib = 0",
-        "memory_gib = 1\nswap_gib = -1",
         "disk_gib = 0",
         "disk_gib = 65536",
     ] {
@@ -146,16 +144,6 @@ fn check_unknown_agent() {
 }
 
 #[test]
-fn check_swap_without_memory() {
-    let task_fixture = create_task_fixture();
-    let error = manifest_error(
-        task_fixture.path(),
-        &format!("{VALID}\n[limits]\nswap_gib = 0"),
-    );
-    assert!(matches!(error, ConfigError::SwapWithoutMemory));
-}
-
-#[test]
 fn check_invalid_model_names() {
     let task_fixture = create_task_fixture();
     for model in ["", "--help", "a b", r"a\u007f"] {
@@ -214,7 +202,7 @@ fn check_invalid_reference_paths() {
 #[test]
 fn check_reference_on_guest_system_path() {
     let task_fixture = create_task_fixture();
-    for path in ["/etc", "/usr/share", "/var/tmp"] {
+    for path in ["/", "/etc", "/usr/share", "/var/tmp"] {
         let error = manifest_error(
             task_fixture.path(),
             &format!("{VALID}\nreferences.tools = {{ path = '{path}', host_path = true }}"),

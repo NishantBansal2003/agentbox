@@ -139,7 +139,6 @@ fn supervise_reports_invalid_auth_status() {
         r#"{"authMethod":"claude.ai"} {}"#,
         r#"{"authMethod":null}"#,
         r#"{"note":"claude.ai"}"#,
-        r#"["claude.ai"]"#,
         r#"{"authMethod":"claude.ai""#,
         "",
     ] {

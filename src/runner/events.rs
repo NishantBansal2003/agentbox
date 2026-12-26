@@ -7,8 +7,6 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::sync::LazyLock;
 use std::time::Duration;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 /// Provider turn result used to decide whether and when to retry.
@@ -534,8 +532,8 @@ impl LogEvent {
     /// seconds.
     pub fn written_at(&self) -> Option<u64> {
         let text = self.written_at.as_deref().or(self.timestamp.as_deref())?;
-        let time = OffsetDateTime::parse(text, &Rfc3339).ok()?;
-        u64::try_from(time.unix_timestamp()).ok()
+        let time = text.parse::<jiff::Timestamp>().ok()?;
+        u64::try_from(time.as_second()).ok()
     }
 
     /// Return a started Claude background task's ID, kind and summary.

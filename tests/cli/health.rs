@@ -46,6 +46,26 @@ fn health_reports_running_and_stopped_workers() {
 }
 
 #[test]
+fn health_and_stop_work_with_an_unreadable_plan() {
+    let home = fixture();
+    assert_success(&home, &["start", "run"]);
+    fs::write(
+        home.path().join("run/.agentbox-gondolin/run/launch.json"),
+        "{",
+    )
+    .unwrap();
+    assert_success(&home, &["stop", "run"]);
+    fs::write(home.path().join("run/out/DONE"), "").unwrap();
+    fs::write(home.path().join("run/out/BLOCKERS.md"), "note").unwrap();
+    let health = home.run(&["health", "run"]);
+    assert_eq!(health.status.code(), Some(0), "{health:?}");
+    assert_eq!(
+        health.stdout,
+        b"phase: done\nexit code: 143\nblocker: note\n"
+    );
+}
+
+#[test]
 fn health_does_not_follow_blocker_symlinks() {
     let home = fixture();
     assert_success(&home, &["start", "run"]);
