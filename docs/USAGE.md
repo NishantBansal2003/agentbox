@@ -202,11 +202,21 @@ The agent sees these paths:
 | Path | What it is |
 | --- | --- |
 | `/workspace/project` | Your project. The agent starts here. |
+| `/workspace/scratch` | Plans, notes, logs and build output on the VM disk. |
 | `$AGENTBOX_OUT` | The task's `out/` folder. |
 | `/refs/<name>` | Each reference. |
 | `/PROMPT.md` | Your prompt. |
 
-Ask the agent to use these files in `$AGENTBOX_OUT`:
+In both copy and host mode, scratch files survive stops and resumes. They
+disappear when you delete the VM disk. Agentbox tells the agent to save
+all results in `$AGENTBOX_OUT`, including patches, crashes and reproducers.
+File locations you specify in the prompt take precedence.
+
+Before creating `DONE`, the agent is asked to review `$AGENTBOX_OUT`, add
+missing results, keep every file the results refer to and remove leftover
+working files. Review the folder yourself before deleting the VM disk.
+
+These files also belong in `$AGENTBOX_OUT`:
 
 - `DONE`: created when the task is finished.
 - `BLOCKERS.md`: anything that needs you. `agentbox health` shows it.

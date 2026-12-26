@@ -165,7 +165,13 @@ fn seed(base: &Path, source: &Path) -> Result<PathBuf, SetupError> {
 fn background_links(root: &Path, project: &Path) -> io::Result<()> {
     let data = root.join("data");
     let workspace = root.join("workspace");
-    fs::create_dir_all(&workspace)?;
+    for path in [&workspace, &workspace.join("scratch")] {
+        if let Err(error) = fs::create_dir(path)
+            && (error.kind() != io::ErrorKind::AlreadyExists || !path.symlink_metadata()?.is_dir())
+        {
+            return Err(error);
+        }
+    }
     link(&data.join("out"), &workspace.join("out"))?;
     link(project, &workspace.join("project"))?;
     // Gondolin can already expose the references in a real directory.
@@ -276,6 +282,38 @@ mod tests {
             } else {
                 assert!(!root.join("refs").is_symlink());
                 fs::create_dir_all(root.join("data/refs")).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn background_links_preserves_scratch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let project = root.join("data/project");
+        let scratch = root.join("workspace/scratch");
+        background_links(root, &project).unwrap();
+        assert!(scratch.symlink_metadata().unwrap().is_dir());
+        fs::write(scratch.join("notes"), "unfinished").unwrap();
+        background_links(root, &project).unwrap();
+        assert_eq!(fs::read(scratch.join("notes")).unwrap(), b"unfinished");
+    }
+
+    #[test]
+    fn background_links_rejects_redirected_or_obstructed_scratch() {
+        for path in ["workspace", "workspace/scratch"] {
+            for link in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let entry = root.join(path);
+                fs::create_dir_all(entry.parent().unwrap()).unwrap();
+                if link {
+                    symlink(root, &entry).unwrap();
+                } else {
+                    fs::write(&entry, "keep").unwrap();
+                }
+                let error = background_links(root, &root.join("data/project")).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{path} {link}");
             }
         }
     }

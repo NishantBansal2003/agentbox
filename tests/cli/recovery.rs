@@ -15,7 +15,13 @@ machine. HTTPS connections pass through a proxy whose certificate authority \
 this machine trusts in /etc/ssl/certs/ca-certificates.crt. Containers and \
 Docker builds do not trust it until you give them that file, for example as \
 a read-only volume or by copying it into the image. /tmp is memory-backed and \
-cleared when the machine stops, so keep lasting work elsewhere.";
+cleared when the machine stops. Only $AGENTBOX_OUT is kept after cleanup. \
+Save all results there, including patches, crashes and reproducers. Keep \
+plans, notes, logs and build output in /workspace/scratch, which survives \
+stops and resumes. Keep PROGRESS.md, BLOCKERS.md and DONE in $AGENTBOX_OUT. \
+Before creating DONE, review $AGENTBOX_OUT, add missing results, keep every \
+file the results refer to and remove leftover working files. Follow any \
+file locations specified in the task prompt.";
 
 const CLAUDE_RESUME: &[&str] = &[
     "-p",
