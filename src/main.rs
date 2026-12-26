@@ -1,8 +1,8 @@
 //! Command-line entry point for agentbox runs.
 
 use crate::commands::{
-    CheckArgs, CommandError, DashboardArgs, ExecArgs, GuestSetupArgs, HealthArgs, LoginArgs,
-    LogsArgs, ResumeArgs, StartArgs, StopArgs, SuperviseArgs, VmWorkerArgs,
+    CheckArgs, CleanArgs, CommandError, DashboardArgs, ExecArgs, GuestLogoutArgs, GuestSetupArgs,
+    HealthArgs, LoginArgs, LogsArgs, ResumeArgs, StartArgs, StopArgs, SuperviseArgs, VmWorkerArgs,
 };
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -56,6 +56,10 @@ enum Commands {
     /// Show the dashboard for a task directory or all existing Agentbox
     /// sandboxes.
     Dashboard(DashboardArgs),
+    /// Sign out and delete private task state while keeping results.
+    Clean(CleanArgs),
+    #[command(name = guest::LOGOUT, hide = true, disable_help_flag = true)]
+    GuestLogout(GuestLogoutArgs),
     #[command(name = guest::SETUP, hide = true, disable_help_flag = true)]
     GuestSetup(GuestSetupArgs),
     // Guest entry point for provider turns and session recovery.
@@ -96,6 +100,8 @@ impl Commands {
     fn execute(self) -> Result<ExitCode, CommandError> {
         match self {
             Self::Check(args) => args.execute()?,
+            Self::Clean(args) => return args.execute(),
+            Self::GuestLogout(args) => args.execute()?,
             Self::Exec(args) => return args.execute().map(ExitCode::from),
             Self::Login(args) => args.execute()?,
             Self::Start(args) => args.execute()?,

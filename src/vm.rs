@@ -1,19 +1,19 @@
 //! Launch Gondolin VMs through the Node bridge and keep their host state safe.
 
 use crate::config::{Config, Gondolin, Limits, WorkspaceMode};
-use crate::guest::Launch;
+use crate::guest::{self, Launch, LogoutOutcome};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use rustix::process::{Pid, Signal, kill_process};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek};
 use std::num::NonZeroU16;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
@@ -133,11 +133,46 @@ pub struct Request {
     pub disk_gib: Option<u16>,
     /// Number of guest virtual CPUs, or Gondolin's default when absent.
     pub cpus: Option<u16>,
-    /// Select isolated sign-in and attach a terminal when available.
+    /// Select isolated subscription setup for login or logout.
     pub login: bool,
+    /// Transient cleanup inputs never accepted from a saved plan.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    logout: Option<Logout>,
     /// Settings sent only for start and resume through the detached worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
+}
+
+/// A retained disk used only as the backing file of a disposable overlay.
+#[derive(Serialize)]
+struct Logout {
+    disk: PathBuf,
+    targets: [Target; 2],
+}
+
+/// The only requests whose responses count toward confirmation.
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    provider: String,
+    method: String,
+    host: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    provider: String,
+    outcome: LogoutOutcome,
+    observations: Vec<Observation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    target: Target,
+    status: u16,
 }
 
 /// Extra settings for running the Agentbox supervisor inside the guest.
@@ -169,7 +204,14 @@ impl Request {
         image: &Path,
         command: Vec<String>,
     ) -> Result<Self, GondolinError> {
-        let mut request = Self {
+        let mut request = Self::isolated(sdk, image, command)?;
+        request.apply_limits(&config.limits);
+        Ok(request)
+    }
+
+    /// Resolve runtime assets without inspecting or sharing a workspace.
+    fn isolated(sdk: &Path, image: &Path, command: Vec<String>) -> Result<Self, GondolinError> {
+        Ok(Self {
             sdk: resolve(sdk, "SDK", false)?,
             image: resolve(image, "image", true)?,
             command,
@@ -184,9 +226,8 @@ impl Request {
             cpus: None,
             login: false,
             background: None,
-        };
-        request.apply_limits(&config.limits);
-        Ok(request)
+            logout: None,
+        })
     }
 
     /// Use the task's memory, CPU and disk limits. Gondolin never shrinks a
@@ -234,6 +275,50 @@ impl Request {
     /// Return the shared project directory in either workspace mode.
     pub fn project(&self) -> Option<&Path> {
         self.source.as_deref().or(self.checkout.as_deref())
+    }
+}
+
+impl Target {
+    fn new(provider: &str, host: &str, path: &str) -> Self {
+        Self {
+            provider: provider.into(),
+            method: "POST".into(),
+            host: host.into(),
+            path: path.into(),
+        }
+    }
+
+    /// Require a matching host response during this provider's invocation.
+    fn confirmed(&self, report: Report) -> Result<bool, GondolinError> {
+        let fail = |reason: &str| lifecycle_error(format!("{}: {reason}", self.provider));
+        if report.provider != self.provider {
+            return Err(fail("unexpected logout report"));
+        }
+        match report.outcome {
+            LogoutOutcome::Absent if report.observations.is_empty() => Ok(false),
+            LogoutOutcome::Exit(0) => {
+                let mut last = None;
+                for observation in report.observations {
+                    if observation.target == *self {
+                        if (200..300).contains(&observation.status) {
+                            return Ok(true);
+                        }
+                        last = Some(observation.status);
+                    }
+                }
+                Err(fail(&last.map_or_else(
+                    || "no matching revocation response".into(),
+                    |status| format!("revocation returned HTTP {status}"),
+                )))
+            }
+            LogoutOutcome::Exit(code) => Err(fail(&format!("logout exited {code}"))),
+            LogoutOutcome::InvalidStore => Err(fail("cannot check credential store")),
+            LogoutOutcome::Unavailable => Err(fail("cannot run provider CLI")),
+            LogoutOutcome::Timeout => Err(fail("logout timed out")),
+            LogoutOutcome::Absent | LogoutOutcome::Failed => {
+                Err(fail("invalid guest logout result"))
+            }
+        }
     }
 }
 
@@ -317,6 +402,15 @@ pub fn ensure_private_directory(state: &Path) -> Result<(), GondolinError> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
         Err(error) => return Err(GondolinError::State(error)),
     }
+    validate_private_directory(state)
+}
+
+/// Reject linked, foreign or non-private state without creating it.
+///
+/// # Errors
+///
+/// Reports inaccessible or unsafe state directories.
+pub fn validate_private_directory(state: &Path) -> Result<(), GondolinError> {
     let metadata = fs::symlink_metadata(state).map_err(GondolinError::State)?;
     if !metadata.is_dir()
         || metadata.uid() != rustix::process::geteuid().as_raw()
@@ -349,9 +443,23 @@ pub fn install_binary(control: &Path) -> Result<(), GondolinError> {
 ///
 /// Reports a lock held by another process or a file that cannot be opened.
 pub fn lock_path(path: &Path) -> Result<rustix::fd::OwnedFd, GondolinError> {
+    open_lock(path, OFlags::CREATE)
+}
+
+/// Lock an existing path without changing state during the preview.
+///
+/// # Errors
+///
+/// Reports missing, inaccessible or busy locks.
+pub fn lock_existing(path: &Path) -> Result<rustix::fd::OwnedFd, GondolinError> {
+    open_lock(path, OFlags::empty())
+}
+
+/// Reject competing holders and symlinks.
+fn open_lock(path: &Path, flags: OFlags) -> Result<rustix::fd::OwnedFd, GondolinError> {
     let lock = open(
         path,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        OFlags::WRONLY | flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )
     .map_err(|error| GondolinError::State(error.into()))?;
@@ -450,21 +558,35 @@ pub fn check_tree(directory: &Path) -> Result<(), GondolinError> {
 ///
 /// Reports state directory, JSON serialization or child process failures.
 pub fn run(request: &Request) -> Result<u8, GondolinError> {
+    run_bridge(request, None)
+}
+
+/// Wait for Node to close the VM before propagating signals or errors.
+fn run_bridge(request: &Request, report: Option<fs::File>) -> Result<u8, GondolinError> {
     // Bound the delay between a signal to the parent and Node's shutdown.
     const SIGNAL_POLL: Duration = Duration::from_millis(20);
-    // One VM per launcher. Keep the first signal even if both arrive
+    // Keep the first signal even if both arrive
     // before the next poll, and let Node finish closing QEMU under lock.
     static FIRST_SIGNAL: AtomicI32 = AtomicI32::new(0);
-    for signal in [Signal::INT, Signal::TERM] {
-        let number = signal.as_raw();
-        // SAFETY: The handler performs only a lock-free atomic operation.
-        unsafe {
-            signal_hook::low_level::register(number, move || {
-                let _ =
-                    FIRST_SIGNAL.compare_exchange(0, number, Ordering::Relaxed, Ordering::Relaxed);
-            })
+    static HANDLERS: std::sync::OnceLock<Result<(), io::Error>> = std::sync::OnceLock::new();
+    if let Err(error) = HANDLERS.get_or_init(|| {
+        for signal in [Signal::INT, Signal::TERM] {
+            let number = signal.as_raw();
+            // SAFETY: The handler performs only a lock-free atomic operation.
+            unsafe {
+                signal_hook::low_level::register(number, move || {
+                    let _ = FIRST_SIGNAL.compare_exchange(
+                        0,
+                        number,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                })
+            }?;
         }
-        .map_err(GondolinError::Launch)?;
+        Ok(())
+    }) {
+        return Err(GondolinError::Launch(io::Error::other(error.to_string())));
     }
     let state = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
@@ -494,6 +616,9 @@ pub fn run(request: &Request) -> Result<u8, GondolinError> {
         .current_dir(state.path());
     if let Some(path) = env::var_os("PATH") {
         node.env("PATH", path);
+    }
+    if let Some(file) = report {
+        node.stdin(Stdio::null()).stdout(file).stderr(Stdio::null());
     }
     let mut child = node
         .args(["--input-type=module", "--eval", BRIDGE, "--", &request])
@@ -528,4 +653,60 @@ pub fn exit_code(status: std::process::ExitStatus) -> u8 {
 /// Report a run state that prevents the requested operation.
 pub fn lifecycle_error(message: impl Into<String>) -> GondolinError {
     GondolinError::Lifecycle(message.into())
+}
+
+/// Boot one disk read-only and collect providers with confirmed sign-outs.
+///
+/// # Errors
+///
+/// Reject missing assets, VM failures and incomplete or unconfirmed reports.
+pub fn sign_out(
+    assets: &Gondolin,
+    limits: &Limits,
+    disk: &Path,
+) -> Result<Vec<String>, GondolinError> {
+    // Two bounded observation lists and the guest outcomes fit in 8 KiB.
+    const REPORT_LIMIT: u64 = 8192;
+    let mut request = Request::isolated(
+        &assets.sdk,
+        &assets.image,
+        vec![guest::BINARY.into(), guest::LOGOUT.into()],
+    )?;
+    request.apply_limits(limits);
+    request.disk_gib = None;
+    request.login = true;
+    request.logout = Some(Logout {
+        disk: disk.to_owned(),
+        targets: [
+            Target::new("claude", "platform.claude.com", "/v1/oauth/token/revoke"),
+            Target::new("codex", "auth.openai.com", "/oauth/revoke"),
+        ],
+    });
+    let mut file = tempfile::tempfile().map_err(GondolinError::State)?;
+    let writer = file.try_clone().map_err(GondolinError::State)?;
+    let code = run_bridge(&request, Some(writer))?;
+    if code != 0 {
+        return Err(lifecycle_error(format!(
+            "logout VM did not start (exit {code}). Check KVM, SDK and image. The disk may be damaged"
+        )));
+    }
+
+    if file.metadata().map_err(GondolinError::State)?.len() > REPORT_LIMIT {
+        return Err(lifecycle_error("oversized logout report"));
+    }
+    file.rewind().map_err(GondolinError::State)?;
+    let reports: Vec<Report> = serde_json::from_reader(file.take(REPORT_LIMIT))
+        .map_err(|_| lifecycle_error("invalid logout report"))?;
+    let mut confirmed = Vec::new();
+    let targets = request.logout.expect("logout request").targets;
+    let complete = reports.len() == targets.len();
+    for (target, report) in targets.into_iter().zip(reports) {
+        if target.confirmed(report)? {
+            confirmed.push(target.provider);
+        }
+    }
+    if !complete {
+        return Err(lifecycle_error("incomplete logout report"));
+    }
+    Ok(confirmed)
 }

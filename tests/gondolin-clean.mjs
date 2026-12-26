@@ -1,0 +1,49 @@
+// Run with node tests/gondolin-clean.mjs <agentbox>. This file doubles as
+// the SDK so the bridge can be interrupted deterministically during startup.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+export class RealFSProvider {}
+export class ReadonlyProvider {}
+export const loadGuestAssets = () => ({});
+export const createHttpHooks = () => ({});
+export const VM = {
+  create({ sandbox, startTimeoutMs }) {
+    const disk = sandbox.imagePath.rootfsPath;
+    const log = event => appendFileSync(disk, event + '\n');
+    return {
+      start() {
+        log('start ' + startTimeoutMs);
+        if (disk.endsWith('/interrupt.ext4')) process.emit('SIGINT');
+      },
+      exec(argv) {
+        log(argv.at(-1));
+        return { ok: true, stdoutBuffer: Buffer.alloc(0), json: () => ({ exit: 0 }) };
+      },
+      async close() { log('close'); },
+    };
+  },
+};
+
+if (process.argv[1] === import.meta.filename) {
+  const task = mkdtempSync(join(tmpdir(), 'agentbox-logout-'));
+  try {
+    const state = join(task, '.agentbox-gondolin');
+    mkdirSync(state, { mode: 0o700 });
+    writeFileSync(join(task, 'run.toml'), `[gondolin]\nsdk="${import.meta.filename}"\nimage="."`);
+    for (const name of ['interrupt', 'unconfirmed']) {
+      const disk = join(state, name + '.ext4');
+      writeFileSync(disk, '');
+      const result = spawnSync(process.argv[2], ['clean', '-y', task], { env: { HOME: task, PATH: process.env.PATH } });
+      assert.equal(result.status, 1, result.stderr.toString());
+      assert.equal(readFileSync(disk, 'utf8'), name === 'interrupt'
+        ? 'start 30000\nclose\n' : 'start 30000\nclaude\nclose\n');
+      rmSync(disk);
+    }
+  } finally {
+    rmSync(task, { recursive: true, force: true });
+  }
+}

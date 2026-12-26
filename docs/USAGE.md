@@ -146,6 +146,62 @@ keep the values the task started with. A finished task can't be resumed.
 
 When the task ends, read its results in `security-scan/out/`.
 
+## Clean up a task
+
+Stop the task and let any login or exec command finish. Save the log outside
+the task's private state if you want to keep it.
+
+```sh
+agentbox stop ./security-scan
+agentbox logs ./security-scan > security-scan.log
+agentbox clean ./security-scan
+```
+
+Review the preview before answering `y` or `yes`. `DONE` is the agent's
+claim that the results are complete. Check the files yourself, especially
+when the listing omits entries. **Cleanup cannot be undone.** In copy mode
+you lose project edits that the agent didn't save in `out/`. Use `-y` or
+`--yes` to skip the question, including when stdin isn't a terminal. The
+preview and sign-out checks still run.
+
+Agentbox signs out every retained task disk, including disks from earlier
+settings, then removes the disks, scratch files, log, saved run and dashboard
+record. It keeps `run.toml`, `PROMPT.md`, your project, references and all
+results, including `out/BLOCKERS.md`. A regular `out/DONE` marks a finished
+task. Cleanup removes that file and `out/PROGRESS.md` so you can run
+`login` and `start` again. Old results stay in `out/`. An unfinished task
+keeps everything in `out/`, including working files, and cannot be resumed
+after cleanup. Disk deletion is not a secure erase.
+
+For each installed sign-in, Agentbox runs the provider's logout in a
+temporary disk overlay. It requires exit code zero and an HTTP 2xx response
+observed by the host at that provider's revocation endpoint. This means the
+server accepted the request. An issued access token may still work until
+it expires. A hostile agent could have copied the token, submitted another
+token or tampered with the logout.
+
+If sign-out fails or cannot be confirmed, the command exits 1 and keeps the
+current task for a retry. It stops at the first failure. The VM has 30
+seconds to boot before the separate 60-second logout deadline per provider.
+Restore connectivity, KVM, the SDK, image or
+`run.toml` as needed, then run `clean` again. Earlier remote revocations
+cannot be undone. The printed manual deletion command can leave a token
+valid and removes only private state. Agentbox never runs that command.
+A task with no disks needs no VM or manifest.
+
+After an interruption, rerun `clean` to finish removing signed-out state.
+If you started a new run meanwhile, the preview shows both directories.
+The previous one is removed first. The new run's record, signals and disks
+remain until its own sign-out succeeds. Avoid starting a new command during
+cleanup. The final disk check cannot exclude a new disk created between
+that check and the rename.
+
+If you suspect compromise, revoke the task's Claude Code sign-in under
+[Claude Code settings](https://claude.ai/settings/claude-code) or Settings →
+Account → Where you're logged in. [ChatGPT Active sessions](https://help.openai.com/en/articles/20001257-managing-active-sessions-in-chatgpt)
+excludes Codex CLI. [Contact OpenAI Support](https://help.openai.com/en/articles/6614161-how-can-i-contact-support)
+about an exposed Codex sign-in. Never send token values.
+
 ## Choose what the agent can access
 
 The agent can install and run anything inside its VM without asking. Outside

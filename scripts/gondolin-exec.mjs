@@ -15,7 +15,7 @@ const SYNC_TIMEOUT_MS = 5000;
 const request = JSON.parse(process.argv[1]);
 const { control, command, env, sandbox, rootfs } = JSON.parse(await readFile('bridge.json', 'utf8'));
 const { VM, RealFSProvider, ReadonlyProvider, ShadowProvider, createShadowPathPredicate,
-  loadGuestAssets } = await import(pathToFileURL(request.sdk));
+  createHttpHooks, loadGuestAssets } = await import(pathToFileURL(request.sdk));
 
 const abort = new AbortController();
 let interrupted;
@@ -25,10 +25,22 @@ for (const [signal, status] of Object.entries(SIGNAL_EXIT_CODES)) {
     if (interrupted) return;
     interrupted = status;
     abort.abort();
+    if (request.logout && vm) closing = vm.close();
   });
 }
 
 let vm;
+let closing;
+let active;
+// Bound the metadata collected during each CLI's retries.
+const MAX_RESPONSES = 16;
+// Only a small status enum is expected from the helper.
+const MAX_OUTCOME_BYTES = 128;
+// Allow time for cold boot and the control share to become ready.
+const BOOT_TIMEOUT_MS = 30_000;
+// One deadline per provider, including retries.
+const LOGOUT_TIMEOUT_MS = 60_000;
+const logout = request.logout;
 // The detached worker receives agentbox stop through a host-side marker file.
 const stopPoll = request.background ? setInterval(() => {
   if (!existsSync(request.background.stop_marker)) return;
@@ -37,13 +49,53 @@ const stopPoll = request.background ? setInterval(() => {
 }, STOP_POLL_MS) : undefined;
 try {
   if (request.disk !== null) await prepareDisk(request.disk, request.image);
+  if (logout) {
+    sandbox.imagePath = { ...await loadGuestAssets(request.image), rootfsPath: logout.disk };
+  }
+  abort.signal.throwIfAborted();
   vm = await VM.create({
-    sandbox, rootfs,
+    startTimeoutMs: logout ? BOOT_TIMEOUT_MS : undefined,
+    sandbox, rootfs: logout ? { mode: 'cow' } : rootfs,
+    httpHooks: logout ? createHttpHooks({ onResponse, isRequestAllowed: () => !interrupted }).httpHooks : undefined,
     // Keep only /tmp in memory. Gondolin's defaults also put /root, /var/tmp,
     // /var/cache and /var/log there, which loses work on stop and uses RAM.
     tmpfs: { '/tmp': {} },
     vfs: { mounts: shareMounts() },
   });
+  if (logout) {
+    // Gondolin queues exec until boot and ignores a previously aborted signal.
+    abort.signal.throwIfAborted();
+    await vm.start();
+    const reports = [];
+    for (const target of logout.targets) {
+      abort.signal.throwIfAborted();
+      const report = await observeLogout(target);
+      reports.push(report);
+      // Avoid touching a second sign-in after failure. Rust verifies the reports.
+      const { outcome, observations } = report;
+      if (outcome === 'absent' && !observations.length) continue;
+      if (outcome?.exit !== 0 || !observations.some(r => r.status >= 200 && r.status < 300)) break;
+    }
+    process.stdout.write(JSON.stringify(reports));
+    process.exitCode = interrupted ?? 0;
+  } else {
+    await runCommand();
+  }
+} catch (error) {
+  if (!logout && !interrupted && vm) await checkBinary(vm);
+  if (!interrupted) console.error(`Gondolin execution failed: ${error.message}`);
+  process.exitCode = interrupted ?? 1;
+} finally {
+  // An open terminal or pipe would keep Node alive after the guest exits.
+  process.stdin.destroy();
+  clearInterval(stopPoll);
+  if (vm) {
+    if (request.disk !== null) await flushDisk(vm);
+    await (closing ?? vm.close());
+  }
+}
+
+async function runCommand() {
   const options = { signal: abort.signal, env };
   // Attach a terminal for interactive login. Stream other commands directly.
   const interactive = request.login && process.stdin.isTTY &&
@@ -59,18 +111,38 @@ try {
   if (!interrupted && [1, 126, 127].includes(result.exitCode)) await checkBinary(vm);
   // Rust reads Node's process exit code. Guest output travels on the streams.
   process.exitCode = interrupted ?? result.exitCode;
-} catch (error) {
-  if (!interrupted && vm) await checkBinary(vm);
-  if (!interrupted) console.error(`Gondolin execution failed: ${error.message}`);
-  process.exitCode = interrupted ?? 1;
-} finally {
-  // An open terminal or pipe would keep Node alive after the guest exits.
-  process.stdin.destroy();
-  clearInterval(stopPoll);
-  if (vm) {
-    if (request.disk !== null) await flushDisk(vm);
-    await vm.close();
+}
+
+// Keep guest output separate from observations made by the host proxy.
+function onResponse(response, req) {
+  if (!active) return;
+  const { target, observations } = active;
+  const url = new URL(req.url);
+  if (req.method === target.method && url.protocol === 'https:' &&
+      url.host === target.host && url.pathname === target.path) {
+    if (observations.length >= MAX_RESPONSES) throw new Error('too many logout responses');
+    observations.push({ target, status: response.status });
   }
+}
+
+async function observeLogout(target) {
+  const observations = [];
+  const timeout = AbortSignal.timeout(LOGOUT_TIMEOUT_MS);
+  const signal = AbortSignal.any([abort.signal, timeout]);
+  const provider = target.provider;
+  let outcome = 'failed';
+  active = { target, observations };
+  try {
+    const result = await vm.exec([...command, provider], {
+      env, signal, stdin: false, stderr: 'ignore',
+    });
+    if (result.ok && result.stdoutBuffer.length <= MAX_OUTCOME_BYTES) outcome = result.json();
+  } catch {
+    // A missing result is never evidence of a successful sign-out.
+  } finally {
+    active = undefined;
+  }
+  return { provider, observations, outcome: timeout.aborted ? 'timeout' : outcome };
 }
 
 async function checkBinary(vm) {

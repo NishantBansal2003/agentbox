@@ -90,6 +90,14 @@ impl Agent {
         command
     }
 
+    /// Sign out through the installed CLI using the same store as login.
+    pub fn logout_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &["auth", "logout"],
+            Self::Codex => &["logout", "-c", CODEX_STORE],
+        }
+    }
+
     /// Open the provider's first-party subscription sign-in flow.
     pub fn login_args(self) -> &'static [&'static str] {
         match self {

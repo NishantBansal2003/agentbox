@@ -10,6 +10,10 @@ use std::path::PathBuf;
 pub enum Action {
     /// Return the supplied streams and status.
     Output,
+    /// Add a disk while cleanup is signing out.
+    AddDisk,
+    /// Replace a locked disk guard before the final scan.
+    ReplaceLock,
     /// Echo the Node request.
     Request,
     /// Wait for the worker stop marker.

@@ -352,8 +352,13 @@ pub fn register(task: &Path) -> Result<(), GondolinError> {
         .ok_or_else(|| lifecycle_error("invalid registry path"))?;
     fs::create_dir_all(parent).map_err(GondolinError::State)?;
     ensure_private_directory(&directory)?;
+    write_json(&record_path(&directory, task), &task)
+}
+
+/// Locate only the record keyed by the canonical task path.
+pub fn record_path(directory: &Path, task: &Path) -> PathBuf {
     let key = Sha256::digest(task.as_os_str().as_encoded_bytes());
-    write_json(&directory.join(format!("{key:x}.json")), &task)
+    directory.join(format!("{key:x}.json"))
 }
 
 /// Read the registered tasks that still have a retained run.

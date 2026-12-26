@@ -26,8 +26,17 @@ struct Request {
     command: Vec<String>,
     checkout: Option<PathBuf>,
     login: bool,
+    logout: Option<Logout>,
+    output: Option<PathBuf>,
+    source: Option<PathBuf>,
     references: Vec<(String, PathBuf)>,
     host_path_references: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Logout {
+    disk: PathBuf,
+    targets: [BTreeMap<String, String>; 2],
 }
 
 #[derive(Deserialize)]
@@ -100,7 +109,7 @@ fn main() -> ExitCode {
     }
     let args = &call.argv;
     match step.action {
-        Action::Worker | Action::Output => {}
+        Action::Worker | Action::Output | Action::AddDisk | Action::ReplaceLock => {}
         Action::Request => print!("{}", args[4]),
         Action::Interrupt => {
             const FORWARD_TIMEOUT: Duration = Duration::from_secs(3);
@@ -172,12 +181,47 @@ fn check_node(root: &Path, json: &str, action: Action) {
     }
     let request: Request = serde_json::from_str(json).unwrap();
     check_launch(&request);
-    if let Some(disk) = &request.disk {
+    if let Some(logout) = &request.logout {
+        assert!(request.login && request.disk.is_none() && request.disk_gib.is_none());
+        assert!(request.output.is_none() && request.source.is_none() && request.checkout.is_none());
+        assert!(
+            request.references.is_empty()
+                && request.host_path_references.is_empty()
+                && request.background.is_none()
+        );
+        assert_eq!(
+            request.command,
+            ["/data/control/agentbox", "__guest-logout"]
+        );
+        for (target, (provider, host, path)) in logout.targets.iter().zip([
+            ("claude", "platform.claude.com", "/v1/oauth/token/revoke"),
+            ("codex", "auth.openai.com", "/oauth/revoke"),
+        ]) {
+            assert_eq!(target["provider"], provider);
+            assert_eq!(target["method"], "POST");
+            assert_eq!(target["host"], host);
+            assert_eq!(target["path"], path);
+        }
+        assert!(logout.disk.is_file());
+        if action == Action::AddDisk {
+            File::create(logout.disk.with_file_name("new.ext4")).unwrap();
+        }
+    }
+    if let Some(disk) = request
+        .disk
+        .as_ref()
+        .or_else(|| request.logout.as_ref().map(|l| &l.disk))
+    {
         let lock = File::open(disk.with_extension("lock")).unwrap();
         assert_eq!(
             flock(&lock, FlockOperation::NonBlockingLockExclusive),
             Err(rustix::io::Errno::WOULDBLOCK)
         );
+    }
+    if action == Action::ReplaceLock {
+        let lock = request.logout.unwrap().disk.with_extension("lock");
+        fs::remove_file(&lock).unwrap();
+        File::create(lock).unwrap();
     }
     if action == Action::Worker {
         let background = request.background.unwrap();

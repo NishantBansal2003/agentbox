@@ -39,6 +39,9 @@ toml = { version = "1", default-features = false, features = [
 ] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
 
+[dev-dependencies]
+rustix = { version = "1", features = ["pty"] }
+
 [lints.rust]
 warnings = "deny"
 

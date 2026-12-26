@@ -58,6 +58,15 @@ fn serve_lists_retained_runs() {
 }
 
 #[test]
+fn serve_drops_a_removed_registry_record() {
+    let home = retained_run();
+    fs::remove_file(home.path().join("state/agentbox/gondolin-runs/run.json")).unwrap();
+    let html = dashboard_page(&home);
+    assert!(html.contains("No retained runs"), "{html}");
+    assert!(!html.contains("<h2>run</h2>"));
+}
+
+#[test]
 fn serve_sorts_tasks_and_skips_stale_records() {
     let home = retained_run();
     let registry = home.path().join("state/agentbox/gondolin-runs");

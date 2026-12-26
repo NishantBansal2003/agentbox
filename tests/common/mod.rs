@@ -61,6 +61,18 @@ impl Sandbox {
         cmd
     }
 
+    /// Attach a terminal so tests can answer after inspecting the preview.
+    pub fn terminal(&self, args: &[&str]) -> (Command, fs::File) {
+        use rustix::pty::{self, OpenptFlags};
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+        let master = pty::openpt(flags).unwrap();
+        pty::unlockpt(&master).unwrap();
+        let slave = pty::ioctl_tiocgptpeer(&master, flags).unwrap();
+        let mut command = self.command(args);
+        command.stdin(slave);
+        (command, fs::File::from(master))
+    }
+
     /// Run a command to completion and capture both streams.
     pub fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()

@@ -4,6 +4,7 @@ use common::{Sandbox, assert_command_failure};
 use std::fs;
 use std::process::Output;
 
+mod clean;
 #[path = "../common/mod.rs"]
 mod common;
 mod dashboard;
@@ -121,6 +122,7 @@ fn help_public_commands() {
             &["--help"],
             "Restart the sandbox to continue unfinished work",
         ),
+        (&["clean", "--help"], "-y, --yes"),
         (&["help"], "agentbox <COMMAND>"),
         (&["check", "--help"], "<TASK_DIR>"),
         (&["dashboard", "--help"], "[TASK_DIR]"),
@@ -139,6 +141,7 @@ fn help_public_commands() {
         assert!(output.status.success(), "{output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
         assert!(help.contains(expected), "{help}");
+        assert!(!help.contains("__guest-logout"));
         assert!(!help.contains("__supervise"));
         assert!(!help.contains("__vm-worker"), "{args:?}");
         assert!(!help.contains("__check-claude-auth"), "{args:?}");
@@ -150,6 +153,7 @@ fn help_command_usage() {
     let home = Sandbox::new();
     for (name, usage) in [
         ("check", "<TASK_DIR>"),
+        ("clean", "[OPTIONS] <TASK_DIR>"),
         (
             "exec",
             "[OPTIONS] --sdk <SDK> --image <IMAGE> <TASK_DIR> -- <COMMAND>...",

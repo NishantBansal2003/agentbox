@@ -7,12 +7,33 @@ use std::path::PathBuf;
 
 /// Guest-side command for all three launch modes.
 pub const SETUP: &str = "__guest-setup";
+/// Provider logout inside the isolated subscription home.
+pub const LOGOUT: &str = "__guest-logout";
+
 /// Executable on the read-only control share.
 pub const BINARY: &str = "/data/control/agentbox";
 /// Persistent subscription home shared by login and background work.
 pub const HOME: &str = "/var/lib/agentbox/auth";
 /// The SDK default omits /usr/local, where image tools often live.
 pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Guest result, separate from the host's response observations.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum LogoutOutcome {
+    /// There is no credential file for this provider.
+    Absent,
+    /// The provider command completed.
+    Exit(u8),
+    /// The credential path could not be checked safely.
+    InvalidStore,
+    /// The provider could not be launched.
+    Unavailable,
+    /// The guest did not finish in time.
+    Timeout,
+    /// The helper did not return a valid result.
+    Failed,
+}
 
 /// Only requested bind mounts carry host paths across the VM boundary.
 #[derive(Deserialize, Serialize)]

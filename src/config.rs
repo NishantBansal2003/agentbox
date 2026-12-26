@@ -67,6 +67,24 @@ pub struct Gondolin {
     pub kernel_args: Vec<String>,
 }
 
+/// Manifest settings needed to boot a disk without sharing task inputs.
+#[derive(Deserialize)]
+pub struct CleanupSettings {
+    #[serde(default)]
+    workspace: CleanupWorkspace,
+    /// Runtime paths, if configured.
+    pub gondolin: Option<Gondolin>,
+    /// CPU and memory for the disposable VM.
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+#[derive(Default, Deserialize)]
+struct CleanupWorkspace {
+    #[serde(default)]
+    mode: WorkspaceMode,
+}
+
 /// Values from run.toml before paths and provider settings are validated.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,15 +298,7 @@ impl Config {
     ///
     /// Rejects unreadable manifests, invalid settings and invalid mount paths.
     pub fn load(task_dir: &Path) -> Result<Self, ConfigError> {
-        let manifest = task_dir.join("run.toml");
-        let text = fs::read_to_string(&manifest).map_err(|source| ConfigError::Read {
-            path: manifest.clone(),
-            source,
-        })?;
-        let config: Manifest = toml::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: manifest,
-            source,
-        })?;
+        let config: Manifest = read_manifest(task_dir)?;
         let agent = config.validate()?;
         let workspace = config.workspace.resolve_workspace(task_dir)?;
         let gondolin = config
@@ -336,23 +346,63 @@ impl Gondolin {
     }
 }
 
-impl Manifest {
-    /// Reject an unknown agent or invalid limits and provider settings
-    /// before inspecting any task files.
-    fn validate(&self) -> Result<Agent, ConfigError> {
+impl CleanupSettings {
+    /// Read only the settings needed for sign-out.
+    ///
+    /// # Errors
+    ///
+    /// Reports invalid manifests, unbootable memory and asset path errors.
+    pub fn load(task: &Path) -> Result<Self, ConfigError> {
+        let mut settings: Self = read_manifest(task)?;
+        settings.limits.check_memory()?;
+        settings.gondolin = settings.gondolin.map(|g| g.resolve(task)).transpose()?;
+        Ok(settings)
+    }
+
+    /// Whether to warn about losing private edits.
+    pub fn mode(&self) -> WorkspaceMode {
+        self.workspace.mode
+    }
+}
+
+impl Limits {
+    /// Reject the memory size at which the guest cannot boot.
+    fn check_memory(&self) -> Result<(), ConfigError> {
         // With exactly this much RAM, QEMU places the initramfs so it ends on
         // the last byte of memory, where microvm keeps its ACPI tables. The
         // corrupted tables stop the guest from booting.
         const UNBOOTABLE_MEMORY_GIB: u16 = 2;
+        if self.memory_gib.map(NonZeroU16::get) == Some(UNBOOTABLE_MEMORY_GIB) {
+            return Err(ConfigError::UnbootableMemory);
+        }
+        Ok(())
+    }
+}
+
+/// Report unreadable or malformed task settings.
+fn read_manifest<T: serde::de::DeserializeOwned>(task_dir: &Path) -> Result<T, ConfigError> {
+    let manifest = task_dir.join("run.toml");
+    let text = fs::read_to_string(&manifest).map_err(|source| ConfigError::Read {
+        path: manifest.clone(),
+        source,
+    })?;
+    toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        path: manifest,
+        source,
+    })
+}
+
+impl Manifest {
+    /// Reject an unknown agent or invalid limits and provider settings
+    /// before inspecting any task files.
+    fn validate(&self) -> Result<Agent, ConfigError> {
         let agent =
             Agent::parse(&self.agent).ok_or_else(|| ConfigError::Agent(self.agent.clone()))?;
 
         if self.limits.swap_gib.is_some() && self.limits.memory_gib.is_none() {
             return Err(ConfigError::SwapWithoutMemory);
         }
-        if self.limits.memory_gib.map(NonZeroU16::get) == Some(UNBOOTABLE_MEMORY_GIB) {
-            return Err(ConfigError::UnbootableMemory);
-        }
+        self.limits.check_memory()?;
 
         if self.model.as_deref().is_some_and(|model| {
             model.is_empty()
