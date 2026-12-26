@@ -50,8 +50,8 @@ pub struct Config {
     pub limits: Limits,
     /// Optional guest capabilities that depend on the host.
     pub devices: Devices,
-    /// Local Gondolin SDK and guest assets for this task, when selected.
-    pub gondolin: Option<Gondolin>,
+    /// Local Gondolin SDK and guest assets for this task.
+    pub gondolin: Gondolin,
 }
 
 /// Operator-selected Gondolin runtime assets.
@@ -219,6 +219,9 @@ pub struct Devices {
 /// Settings or paths that prevent a task from being started safely.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    /// The task has no VM runtime settings.
+    #[error("set [gondolin] sdk and image in run.toml")]
+    MissingGondolin,
     /// The manifest could not be read or a task path could not be resolved.
     #[error("cannot read {path}: {source}")]
     Read {
@@ -303,8 +306,8 @@ impl Config {
         let workspace = config.workspace.resolve_workspace(task_dir)?;
         let gondolin = config
             .gondolin
-            .map(|assets| assets.resolve(task_dir))
-            .transpose()?;
+            .ok_or(ConfigError::MissingGondolin)?
+            .resolve(task_dir)?;
         let prompt = task_dir.join("PROMPT.md");
         if !prompt.is_file() {
             return Err(ConfigError::Prompt(prompt));

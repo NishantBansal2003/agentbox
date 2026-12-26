@@ -1,5 +1,6 @@
 //! Gondolin CLI argument routing and host environment isolation.
 
+use super::{CLAUDE, CODEX};
 use crate::common::{Action, Sandbox, Step, assert_command_failure};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
@@ -9,9 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 
-const ARGS: &[&str] = &[
-    "exec", "--sdk", "sdk.mjs", "--image", "image", "run", "--", "printf", "a b",
-];
+const ARGS: &[&str] = &["exec", "run", "--", "printf", "a b"];
 
 /// VM request fields captured by the fake Node process for exec tests.
 #[derive(Deserialize, Serialize)]
@@ -55,14 +54,14 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
     fs::create_dir(root.join("docs")).unwrap();
     fs::create_dir(root.join("tools")).unwrap();
 
-    for (mode, source, checkout) in [
-        ("copy", Some(&project), None),
-        ("host", None, Some(&project)),
+    for (mode, source, checkout, prefix) in [
+        ("copy", Some(&project), None, ".."),
+        ("host", None, Some(&project), "~"),
     ] {
         fs::write(
             root.join("run/run.toml"),
             format!(
-                "agent = 'codex'\n[workspace]\npath = 'project'\nmode = '{mode}'\nreferences.docs = '../docs'\nreferences.tools = {{ path = '../tools', host_path = true }}\n[limits]\nmemory_gib = 3\ndisk_gib = 20\ncpus = 1\n"
+                "agent = 'codex'\n[gondolin]\nsdk='{prefix}/sdk.mjs'\nimage='{prefix}/image'\n[workspace]\npath = 'project'\nmode = '{mode}'\nreferences.docs = '../docs'\nreferences.tools = {{ path = '../tools', host_path = true }}\n[limits]\nmemory_gib = 3\ndisk_gib = 20\ncpus = 1\n"
             ),
         )
         .unwrap();
@@ -128,8 +127,8 @@ fn exec_preserves_arguments_and_streams() {
 #[test]
 fn exec_reports_missing_assets_or_node() {
     for (path, expected) in [
-        ("sdk.mjs", "cannot resolve Gondolin SDK at sdk.mjs: "),
-        ("image", "cannot resolve Gondolin image at image: "),
+        ("sdk.mjs", "cannot resolve Gondolin SDK at run/../sdk.mjs: "),
+        ("image", "cannot resolve Gondolin image at run/../image: "),
         ("bin/node", "cannot run the Gondolin SDK through Node.js: "),
         ("tmp", "cannot create private Gondolin state: "),
     ] {
@@ -146,12 +145,9 @@ fn exec_reports_unencodable_request() {
     let home = super::runs::fixture();
     let sdk = std::ffi::OsStr::from_bytes(b"invalid-\xff");
     fs::write(home.path().join(sdk), "").unwrap();
-    let output = home
-        .command(&ARGS[..2])
-        .arg(sdk)
-        .args(&ARGS[3..])
-        .output()
-        .unwrap();
+    fs::rename(home.path().join("sdk.mjs"), home.path().join("old")).unwrap();
+    symlink(sdk, home.path().join("sdk.mjs")).unwrap();
+    let output = home.run(ARGS);
     assert_eq!(
         assert_command_failure(&output),
         "cannot encode the Gondolin execution request: path contains invalid UTF-8 characters\n"
@@ -165,7 +161,7 @@ fn exec_rejects_nested_special_files_but_skips_symlinks() {
         let task = home.path().join("run");
         fs::write(
             task.join("run.toml"),
-            "agent='claude'\nworkspace.path='project'\nworkspace.references.docs='docs'",
+            format!("{CLAUDE}\n[workspace]\npath='project'\nreferences.docs='docs'"),
         )
         .unwrap();
         fs::create_dir(task.join("docs")).unwrap();
@@ -201,9 +197,9 @@ fn exec_refuses_image_overlap_in_both_directions() {
     let state = home.path().join("run/.agentbox-gondolin");
     fs::create_dir_all(state.join("image")).unwrap();
     for image in ["run", "run/.agentbox-gondolin/image"] {
-        let mut args = ARGS.to_vec();
-        args[4] = image;
-        let output = home.run(&args);
+        fs::write(home.path().join("run/run.toml"),
+            format!("agent='codex'\nworkspace.path='project'\n[gondolin]\nsdk='../sdk.mjs'\nimage='../{image}'")).unwrap();
+        let output = home.run(ARGS);
         assert_eq!(
             assert_command_failure(&output),
             format!(
@@ -225,7 +221,7 @@ fn exec_rejects_settings_it_cannot_apply() {
     ] {
         fs::write(
             home.path().join("run/run.toml"),
-            format!("agent = 'codex'\n{limits}"),
+            format!("{CODEX}\n{limits}"),
         )
         .unwrap();
         let output = home.run(ARGS);
@@ -243,7 +239,7 @@ fn exec_reports_a_signalled_bridge() {
     let root = home.path();
     fs::write(root.join("sdk.mjs"), "").unwrap();
     fs::create_dir(root.join("image")).unwrap();
-    fs::write(root.join("run/run.toml"), "agent = 'codex'\n").unwrap();
+    fs::write(root.join("run/run.toml"), CODEX).unwrap();
     home.expect(&Step::new("node", Action::Signal, 0));
 
     let output = home.run(ARGS);
@@ -256,7 +252,7 @@ fn exec_keeps_a_stable_disk_and_excludes_concurrent_use() {
     let root = home.path();
     fs::write(root.join("sdk.mjs"), "").unwrap();
     fs::create_dir(root.join("image")).unwrap();
-    fs::write(root.join("run/run.toml"), "agent = 'codex'\n").unwrap();
+    fs::write(root.join("run/run.toml"), CODEX).unwrap();
     home.expect(&Step::new("node", Action::Request, 0));
     home.expect(&Step::new("node", Action::Request, 0));
     let mut args = ARGS.to_vec();
@@ -310,7 +306,7 @@ fn exec_refuses_to_persist_inside_a_guest_share() {
     fs::create_dir_all(root.join("run/.agentbox-gondolin/input")).unwrap();
     fs::write(
         root.join("run/run.toml"),
-        "agent = 'codex'\n[workspace.references]\nstate = '.agentbox-gondolin/input'\n",
+        format!("{CODEX}\n[workspace.references]\nstate = '.agentbox-gondolin/input'\n"),
     )
     .unwrap();
     let mut args = ARGS.to_vec();
@@ -334,7 +330,7 @@ fn exec_rejects_workspaces_inside_private_state() {
     for mode in ["copy", "host"] {
         fs::write(
             root.join("run/run.toml"),
-            format!("agent = 'codex'\n[workspace]\nmode = '{mode}'\npath = '.agentbox-gondolin/project'\n"),
+            format!("{CODEX}\n[workspace]\nmode = '{mode}'\npath = '.agentbox-gondolin/project'\n"),
         )
         .unwrap();
         let output = home.run(ARGS);
@@ -356,7 +352,7 @@ fn exec_requires_private_state_directory_metadata() {
     let state = root.join("run/.agentbox-gondolin");
     fs::write(root.join("sdk.mjs"), "").unwrap();
     fs::create_dir(root.join("image")).unwrap();
-    fs::write(root.join("run/run.toml"), "agent = 'codex'\n").unwrap();
+    fs::write(root.join("run/run.toml"), CODEX).unwrap();
     let mut args = ARGS.to_vec();
     args.insert(1, "--persist");
     let run = || home.run(&args);
@@ -379,12 +375,12 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
     fs::create_dir(root.join("image")).unwrap();
     fs::write(
         root.join("run/run.toml"),
-        "agent = 'codex'\nworkspace.path = 'project'\n[limits]\nmemory_gib = 3\nswap_gib = 0\ndisk_gib = 20\n",
+        format!("{CODEX}\n[workspace]\npath = 'project'\n[limits]\nmemory_gib = 3\nswap_gib = 0\ndisk_gib = 20\n"),
     )
     .unwrap();
     home.expect(&Step::new("node", Action::Request, 0));
 
-    let output = home.run(&["login", "run", "--vm-sdk", "sdk.mjs", "--vm-image", "image"]);
+    let output = home.run(&["login", "run"]);
     assert!(output.status.success(), "{output:?}");
     let request: Request = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
@@ -419,7 +415,7 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
 fn login_shares_the_provider_disk_with_start() {
     let home = super::runs::fixture();
     let root = home.path();
-    fs::write(root.join("run/run.toml"),"agent='claude'\nworkspace.path='project'\ndevices.kvm=true\n[gondolin]\nsdk='../sdk.mjs'\nimage='../image'").unwrap();
+    fs::write(root.join("run/run.toml"),"agent='claude'\nworkspace.path='project'\ndevices.kvm=true\n[gondolin]\nsdk='../sdk.mjs'\nimage='~/image'").unwrap();
     let index = home.expect(&Step::new("node", Action::Output, 0));
     let result = home.run(&["login", "run"]);
     assert_eq!(result.status.code(), Some(0));
@@ -439,18 +435,22 @@ fn login_shares_the_provider_disk_with_start() {
     super::runs::assert_success(&home, &["stop", "run"]);
     let saved: Request = serde_json::from_str(&home.launch()).unwrap();
     assert_eq!(saved.disk, Some(disk));
+    assert_eq!(saved.sdk, root.join("sdk.mjs"));
+    assert_eq!(saved.image, root.join("image"));
+    assert_eq!(request.sdk, saved.sdk);
+    assert_eq!(request.image, saved.image);
 }
 
 #[test]
-fn login_uses_asset_overrides_and_reports_bridge_failure() {
+fn login_reports_bridge_failure() {
     let home = super::runs::fixture();
     fs::write(
         home.path().join("run/run.toml"),
-        "agent='codex'\n[gondolin]\nsdk='missing'\nimage='missing'",
+        "agent='codex'\n[gondolin]\nsdk='~/sdk.mjs'\nimage='~/image'",
     )
     .unwrap();
     let index = home.expect(&Step::new("node", Action::Output, 23));
-    let output = home.run(&["login", "run", "--vm-sdk", "sdk.mjs", "--vm-image", "image"]);
+    let output = home.run(&["login", "run"]);
     assert_eq!(
         assert_command_failure(&output),
         "Gondolin subscription login exited with status 23\n"
@@ -532,10 +532,10 @@ fn login_in_a_vm_rejects_unsupported_limits() {
     ] {
         fs::write(
             home.path().join("run/run.toml"),
-            format!("agent = 'codex'\n{limits}"),
+            format!("{CODEX}\n{limits}"),
         )
         .unwrap();
-        let output = home.run(&["login", "run", "--vm-sdk", "sdk.mjs", "--vm-image", "image"]);
+        let output = home.run(&["login", "run"]);
         assert!(
             assert_command_failure(&output)
                 .contains("cannot apply configured swap, process limits"),

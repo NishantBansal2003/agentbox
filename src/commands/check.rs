@@ -25,7 +25,7 @@ impl CheckArgs {
     /// Panics if stdout cannot be written.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
-        vm::validate_assets(&config)?;
+        vm::validate_assets(&config.gondolin)?;
         println!("run configuration is valid");
         Ok(())
     }

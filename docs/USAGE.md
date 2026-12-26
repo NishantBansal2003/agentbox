@@ -382,7 +382,7 @@ Relative paths are relative to the task folder, and `~` is your home folder.
 | `effort` | Reasoning effort, such as `"high"` | the agent's default |
 | `gondolin.sdk` | The VM runtime's `dist/src/index.js` | required |
 | `gondolin.image` | The guest image folder | required |
-| `gondolin.kernel_args` | Extra kernel arguments for the VM | none |
+| `gondolin.kernel_args` | Extra kernel arguments for the VM. `exec` and `login` ignore them. | none |
 | `workspace.path` | Your project | an empty folder |
 | `workspace.mode` | `"copy"` or `"host"` | `"copy"` |
 | `workspace.references` | Read-only folders | none |
@@ -450,5 +450,5 @@ host paths with `host_path = true`. Results go to `$AGENTBOX_OUT`. Add
 background task.
 
 ```sh
-agentbox exec --sdk "$GONDOLIN_SDK" --image "$GONDOLIN_IMAGE" ./security-scan -- git status
+agentbox exec ./security-scan -- git status
 ```

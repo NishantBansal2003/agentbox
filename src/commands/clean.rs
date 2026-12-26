@@ -196,7 +196,7 @@ fn sign_out(
                 Some(assets) => {
                     vm::sign_out(assets, &config.limits, disk).map_err(|e| e.to_string())
                 }
-                None => Err("missing [gondolin] SDK and image".into()),
+                None => Err(ConfigError::MissingGondolin.to_string()),
             },
             Err(error) => Err(error.to_string()),
         };

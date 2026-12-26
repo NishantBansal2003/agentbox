@@ -32,13 +32,7 @@ impl StartArgs {
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
         vm::check_resource_limits(&config)?;
-        let assets = vm::task_assets(&config)?;
-        let mut request = Request::task(
-            &config,
-            &assets.sdk,
-            &assets.image,
-            supervisor_args(&config),
-        )?;
+        let mut request = Request::task(&config, supervisor_args(&config))?;
         let project = request.project();
         let private_state =
             vm::checked_state_path(&config, &request.image, project, &request.references)?;
@@ -71,7 +65,7 @@ impl StartArgs {
             model: config.model.clone(),
             effort: config.effort.clone(),
             nested_kvm: config.devices.kvm,
-            kernel_args: assets.kernel_args.clone(),
+            kernel_args: config.gondolin.kernel_args.clone(),
         });
         runs::write_json(&state.launch_plan(), &request)?;
         runs::register(config.canonical_task_dir())?;

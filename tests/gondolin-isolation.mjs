@@ -31,8 +31,11 @@ try {
   await writeFile(join(fixture, 'plain/reference'), 'plain input');
   await writeFile(join(fixture, 'private/credential'), 'unshared credential');
   await writeFile(join(fixture, 'PROMPT.md'), 'Fixture task');
-  await writeFile(join(fixture, 'run.toml'), `
-agent = "codex"
+  const manifest = `agent = "codex"
+[gondolin]
+sdk = ${JSON.stringify(resolve(sdk))}
+image = ${JSON.stringify(resolve(image))}`;
+  await writeFile(join(fixture, 'run.toml'), `${manifest}
 [workspace]
 path = "project"
 mode = "host"
@@ -41,7 +44,7 @@ input = { path = "input", host_path = true }
 plain = "plain"
 `);
   await writeFile(join(fixture, 'copy/PROMPT.md'), 'Fixture task');
-  await writeFile(join(fixture, 'copy/run.toml'), 'agent = "codex"\nworkspace.path = "../input"\n');
+  await writeFile(join(fixture, 'copy/run.toml'), `${manifest}\n[workspace]\npath = "../input"\n`);
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -105,7 +108,7 @@ plain = "plain"
 
 async function run(task, command, options = [], stdin = 'ignore') {
   const child = spawn(resolve(binary), [
-    'exec', '--sdk', resolve(sdk), '--image', resolve(image), ...options, task, '--', '/bin/sh', '-c', command,
+    'exec', ...options, task, '--', '/bin/sh', '-c', command,
   ], {
     env: {
       ...process.env,

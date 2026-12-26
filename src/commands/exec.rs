@@ -10,12 +10,6 @@ use std::path::PathBuf;
 /// Arguments for `agentbox exec`.
 #[derive(Debug, Args)]
 pub struct ExecArgs {
-    /// Path to the pinned Gondolin SDK's dist/src/index.js.
-    #[arg(long)]
-    sdk: PathBuf,
-    /// Directory containing already downloaded Gondolin guest assets.
-    #[arg(long)]
-    image: PathBuf,
     /// Keep this task's private guest disk between invocations.
     #[arg(long)]
     persist: bool,
@@ -38,7 +32,7 @@ impl ExecArgs {
         if config.devices.kvm {
             return Err(GondolinError::UnsupportedSettings.into());
         }
-        let mut request = Request::task(&config, &self.sdk, &self.image, self.command)?;
+        let mut request = Request::task(&config, self.command)?;
         let project = request.project();
         let state = vm::checked_state_path(&config, &request.image, project, &request.references)?;
         let (disk, _lock) = self

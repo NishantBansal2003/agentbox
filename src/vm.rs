@@ -198,22 +198,17 @@ impl Request {
     /// # Errors
     ///
     /// Reports a missing or mistyped SDK or image.
-    pub fn new(
-        config: &Config,
-        sdk: &Path,
-        image: &Path,
-        command: Vec<String>,
-    ) -> Result<Self, GondolinError> {
-        let mut request = Self::isolated(sdk, image, command)?;
+    pub fn new(config: &Config, command: Vec<String>) -> Result<Self, GondolinError> {
+        let mut request = Self::isolated(&config.gondolin, command)?;
         request.apply_limits(&config.limits);
         Ok(request)
     }
 
     /// Resolve runtime assets without inspecting or sharing a workspace.
-    fn isolated(sdk: &Path, image: &Path, command: Vec<String>) -> Result<Self, GondolinError> {
+    fn isolated(assets: &Gondolin, command: Vec<String>) -> Result<Self, GondolinError> {
         Ok(Self {
-            sdk: resolve(sdk, "SDK", false)?,
-            image: resolve(image, "image", true)?,
+            sdk: resolve(&assets.sdk, "SDK", false)?,
+            image: resolve(&assets.image, "image", true)?,
             command,
             output: None,
             source: None,
@@ -244,13 +239,8 @@ impl Request {
     /// # Errors
     ///
     /// Reports inaccessible assets or directories that cannot be shared.
-    pub fn task(
-        config: &Config,
-        sdk: &Path,
-        image: &Path,
-        command: Vec<String>,
-    ) -> Result<Self, GondolinError> {
-        let mut request = Self::new(config, sdk, image, command)?;
+    pub fn task(config: &Config, command: Vec<String>) -> Result<Self, GondolinError> {
+        let mut request = Self::new(config, command)?;
         let workspace = &config.workspace;
         let project = workspace
             .directory
@@ -322,25 +312,12 @@ impl Target {
     }
 }
 
-/// Return the task's configured Gondolin SDK and image.
-///
-/// # Errors
-///
-/// Reports a missing Gondolin section.
-pub fn task_assets(config: &Config) -> Result<&Gondolin, GondolinError> {
-    config
-        .gondolin
-        .as_ref()
-        .ok_or_else(|| lifecycle_error("set [gondolin] sdk and image in run.toml"))
-}
-
 /// Check the operator's SDK entry point and local VM assets.
 ///
 /// # Errors
 ///
-/// Reports missing or incorrectly typed runtime paths or a missing section.
-pub fn validate_assets(config: &Config) -> Result<(), GondolinError> {
-    let assets = task_assets(config)?;
+/// Reports missing or incorrectly typed runtime paths.
+pub fn validate_assets(assets: &Gondolin) -> Result<(), GondolinError> {
     resolve(&assets.sdk, "SDK", false)?;
     resolve(&assets.image, "image", true)?;
     Ok(())
@@ -667,11 +644,7 @@ pub fn sign_out(
 ) -> Result<Vec<String>, GondolinError> {
     // Two bounded observation lists and the guest outcomes fit in 8 KiB.
     const REPORT_LIMIT: u64 = 8192;
-    let mut request = Request::isolated(
-        &assets.sdk,
-        &assets.image,
-        vec![guest::BINARY.into(), guest::LOGOUT.into()],
-    )?;
+    let mut request = Request::isolated(assets, vec![guest::BINARY.into(), guest::LOGOUT.into()])?;
     request.apply_limits(limits);
     request.disk_gib = None;
     request.login = true;

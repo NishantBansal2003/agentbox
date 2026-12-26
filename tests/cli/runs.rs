@@ -471,7 +471,14 @@ pub fn fixture() -> Sandbox {
     let root = home.path();
     fs::write(root.join("sdk.mjs"), "").unwrap();
     fs::create_dir(root.join("image")).unwrap();
-    fs::write(root.join("run/run.toml"), "agent = 'codex'\nworkspace.path = 'project'\n[gondolin]\nsdk = '../sdk.mjs'\nimage = '../image'\n[limits]\nmemory_gib = 1\nswap_gib = 0\n").unwrap();
+    fs::write(
+        root.join("run/run.toml"),
+        format!(
+            "{}\n[workspace]\npath = 'project'\n[limits]\nmemory_gib = 1\nswap_gib = 0\n",
+            super::CODEX
+        ),
+    )
+    .unwrap();
     home
 }
 

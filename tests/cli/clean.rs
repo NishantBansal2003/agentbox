@@ -390,6 +390,21 @@ fn clean_inaccessible_assets_retain_disks() {
 }
 
 #[test]
+fn clean_requires_gondolin_to_sign_out_a_disk() {
+    let home = task();
+    fs::write(home.path().join("run/run.toml"), "agent='codex'").unwrap();
+    let result = home.run(CLEAN);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8(result.stderr).unwrap().contains(
+        "a.ext4: set [gondolin] sdk and image in run.toml. You can retry agentbox clean."
+    ));
+    assert_eq!(
+        fs::read(home.path().join(STATE).join("a.ext4")).unwrap(),
+        b"disk"
+    );
+}
+
+#[test]
 fn clean_rejects_unbootable_memory_before_logout() {
     let home = task();
     fs::write(

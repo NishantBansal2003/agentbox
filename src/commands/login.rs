@@ -11,12 +11,6 @@ use std::path::PathBuf;
 pub struct LoginArgs {
     /// Directory containing run.toml and PROMPT.md.
     task_dir: PathBuf,
-    /// Gondolin SDK entrypoint when signing in inside a VM.
-    #[arg(long, requires = "vm_image")]
-    vm_sdk: Option<PathBuf>,
-    /// Already downloaded Gondolin guest assets.
-    #[arg(long, requires = "vm_sdk")]
-    vm_image: Option<PathBuf>,
 }
 
 impl LoginArgs {
@@ -28,17 +22,11 @@ impl LoginArgs {
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
         vm::check_resource_limits(&config)?;
-        let (sdk, image) = if let (Some(sdk), Some(image)) = (&self.vm_sdk, &self.vm_image) {
-            (sdk.as_path(), image.as_path())
-        } else {
-            let assets = vm::task_assets(&config)?;
-            (assets.sdk.as_path(), assets.image.as_path())
-        };
         let command = std::iter::once(config.agent.name())
             .chain(config.agent.login_args().iter().copied())
             .map(str::to_owned)
             .collect();
-        let mut request = Request::new(&config, sdk, image, command)?;
+        let mut request = Request::new(&config, command)?;
         let project = config
             .workspace
             .directory

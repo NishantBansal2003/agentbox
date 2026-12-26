@@ -14,8 +14,9 @@ mod recovery;
 mod runs;
 mod workspace;
 
-/// A minimal manifest for the project directory created by `Sandbox::new`.
-const VALID: &str = "agent = 'claude'\n[workspace]\npath = 'project'";
+/// VM assets relative to the task directory created by `Sandbox::new`.
+const CLAUDE: &str = "agent = 'claude'\n[gondolin]\nsdk = '../sdk.mjs'\nimage = '../image'";
+const CODEX: &str = "agent = 'codex'\n[gondolin]\nsdk = '../sdk.mjs'\nimage = '../image'";
 
 #[test]
 fn usage_invalid_arguments() {
@@ -42,18 +43,23 @@ fn usage_invalid_arguments() {
         (&["logs", "-ff", "run"], "cannot be used multiple times"),
         (
             &["login", "--vm-sdk", "sdk", "run"],
-            "--vm-image <VM_IMAGE>",
+            "unexpected argument '--vm-sdk'",
         ),
         (
             &["login", "--vm-image", "image", "run"],
-            "--vm-sdk <VM_SDK>",
+            "unexpected argument '--vm-image'",
         ),
         (
-            &["exec", "--sdk", "sdk", "--image", "img", "run", "arg"],
-            "unexpected argument 'arg'",
+            &["exec", "--sdk", "sdk", "run", "--", "arg"],
+            "unexpected argument '--sdk'",
         ),
         (
-            &["exec", "--sdk", "sdk", "--image", "img", "run", "--"],
+            &["exec", "--image", "img", "run", "--", "arg"],
+            "unexpected argument '--image'",
+        ),
+        (&["exec", "run", "arg"], "unexpected argument 'arg'"),
+        (
+            &["exec", "run", "--"],
             "required arguments were not provided",
         ),
         (
@@ -96,7 +102,7 @@ fn usage_missing_command() {
 fn exec_non_utf8_guest_command() {
     use std::os::unix::ffi::OsStrExt;
     let output = Sandbox::new()
-        .command(&["exec", "--sdk", "sdk", "--image", "image", "run", "--"])
+        .command(&["exec", "run", "--"])
         .arg(std::ffi::OsStr::from_bytes(b"\xff"))
         .output()
         .unwrap();
@@ -154,11 +160,8 @@ fn help_command_usage() {
     for (name, usage) in [
         ("check", "<TASK_DIR>"),
         ("clean", "[OPTIONS] <TASK_DIR>"),
-        (
-            "exec",
-            "[OPTIONS] --sdk <SDK> --image <IMAGE> <TASK_DIR> -- <COMMAND>...",
-        ),
-        ("login", "[OPTIONS] <TASK_DIR>"),
+        ("exec", "[OPTIONS] <TASK_DIR> -- <COMMAND>..."),
+        ("login", "<TASK_DIR>"),
         ("start", "<TASK_DIR>"),
         ("stop", "<TASK_DIR>"),
         ("resume", "<TASK_DIR>"),
@@ -236,12 +239,12 @@ fn check_validates_without_applying_vm_limits() {
 #[test]
 fn check_logging_filter() {
     let home = Sandbox::new();
-    fs::write(home.path().join("run/run.toml"), VALID).unwrap();
+    fs::write(home.path().join("run/run.toml"), "agent = 'claude'").unwrap();
     for (level, expected) in [
         ("off", ""),
         (
             "info",
-            "ERROR [agentbox] cannot manage Gondolin run: set [gondolin] sdk and image in run.toml\n",
+            "ERROR [agentbox] set [gondolin] sdk and image in run.toml\n",
         ),
     ] {
         let output = home
@@ -256,12 +259,25 @@ fn check_logging_filter() {
 }
 
 #[test]
-fn check_requires_gondolin_settings() {
+fn commands_require_gondolin_before_creating_state() {
     let home = Sandbox::new();
-    assert_eq!(
-        assert_command_failure(&check_manifest(&home, VALID)),
-        "cannot manage Gondolin run: set [gondolin] sdk and image in run.toml\n"
-    );
+    fs::write(home.path().join("run/run.toml"), "agent = 'claude'").unwrap();
+    for args in [
+        &["check", "run"][..],
+        &["start", "run"],
+        &["resume", "run"],
+        &["login", "run"],
+        &["exec", "--persist", "run", "--", "true"],
+    ] {
+        assert_eq!(
+            assert_command_failure(&home.run(args)),
+            "set [gondolin] sdk and image in run.toml\n",
+            "{args:?}"
+        );
+        for path in ["state", "run/out", "run/.agentbox-gondolin"] {
+            assert!(!home.path().join(path).exists(), "{args:?}: {path}");
+        }
+    }
 }
 
 #[test]
@@ -275,7 +291,7 @@ fn check_rejects_incorrect_runtime_asset_types() {
         ("SDK", &image, "sdk = '../image'\nimage = '../image'"),
         ("image", &file, "sdk = '../sdk.mjs'\nimage = '../sdk.mjs'"),
     ] {
-        let manifest = format!("{VALID}\n[gondolin]\n{assets}");
+        let manifest = format!("agent = 'claude'\n[gondolin]\n{assets}");
         let output = check_manifest(&home, &manifest);
         assert_eq!(
             assert_command_failure(&output),

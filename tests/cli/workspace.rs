@@ -1,6 +1,6 @@
 //! Workspace input validation shared by both VM modes.
 
-use super::VALID;
+use super::CLAUDE;
 use crate::common::{Sandbox, assert_command_failure};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -14,7 +14,7 @@ fn start_host_checkout_rejects_read_only_reference_inside_checkout() {
     fs::create_dir(dir.join("project/docs")).unwrap();
     fs::write(
         dir.join("run.toml"),
-        format!("{VALID}\nmode = 'host'\nreferences.docs = 'project/docs'"),
+        format!("{CLAUDE}\n[workspace]\npath = 'project'\nmode = 'host'\nreferences.docs = 'project/docs'"),
     )
     .unwrap();
     let output = home.run(&["start", "run"]);
@@ -33,7 +33,7 @@ fn start_host_checkout_rejects_read_only_reference_containing_checkout() {
     fs::write(checkout.join(".git/config"), "").unwrap();
     fs::write(
         dir.join("run.toml"),
-        "agent = 'claude'\n[workspace]\npath = 'sources/project'\nmode = 'host'\nreferences.docs = 'sources'",
+        format!("{CLAUDE}\n[workspace]\npath = 'sources/project'\nmode = 'host'\nreferences.docs = 'sources'"),
     )
     .unwrap();
     let output = home.run(&["start", "run"]);
@@ -46,7 +46,7 @@ fn start_host_checkout_rejects_read_only_reference_containing_checkout() {
 #[test]
 fn check_host_requires_workspace_path() {
     let home = Sandbox::new();
-    let missing = super::check_manifest(&home, "agent = 'claude'\nworkspace.mode = 'host'");
+    let missing = super::check_manifest(&home, &format!("{CLAUDE}\n[workspace]\nmode = 'host'"));
     assert_eq!(
         assert_command_failure(&missing),
         "workspace.mode = 'host' requires workspace.path\n"
@@ -82,7 +82,7 @@ fn start_host_checkout_metadata() {
         }
         fs::write(
             home.path().join("run/run.toml"),
-            format!("{VALID}\nmode = 'host'"),
+            format!("{CLAUDE}\n[workspace]\npath = 'project'\nmode = 'host'"),
         )
         .unwrap();
         let output = home.run(&["start", "run"]);
@@ -102,7 +102,9 @@ fn check_host_checkout_aliases() {
     fs::write(task.join("project/.git/config"), "").unwrap();
     symlink("project", task.join("alias")).unwrap();
     for path in ["project", "alias"] {
-        let manifest = format!("{VALID}\nmode = 'host'\nreferences.docs = '{path}'");
+        let manifest = format!(
+            "{CLAUDE}\n[workspace]\npath = 'project'\nmode = 'host'\nreferences.docs = '{path}'"
+        );
         let output = super::check_manifest(&home, &manifest);
         assert_eq!(
             assert_command_failure(&output),

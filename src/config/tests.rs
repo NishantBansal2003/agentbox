@@ -4,7 +4,8 @@ use super::*;
 use std::os::unix::fs::symlink;
 use tempfile::TempDir;
 
-const VALID: &str = "agent = 'claude'\n[workspace]\npath = 'project'";
+const VALID: &str =
+    "agent = 'claude'\n[gondolin]\nsdk='sdk.mjs'\nimage='image'\n[workspace]\npath = 'project'";
 
 #[test]
 fn check_requires_run_manifest() {
@@ -237,7 +238,7 @@ fn check_malformed_reference() {
     ] {
         assert_parse_error(
             task_fixture.path(),
-            &format!("agent = 'claude'\nworkspace.references.docs = {reference}"),
+            &format!("{VALID}\nreferences.docs = {reference}"),
             "a path or a table with path and host_path",
         );
     }
@@ -252,7 +253,7 @@ fn check_reference_host_path_option() {
         ("{ path = 'project', host_path = false }", false),
         ("{ path = 'project', host_path = true }", true),
     ] {
-        let manifest = format!("agent = 'claude'\nworkspace.references.docs = {reference}");
+        let manifest = format!("{VALID}\nreferences.docs = {reference}");
         let config = check_manifest(task_fixture.path(), &manifest).unwrap();
         assert_eq!(
             config.workspace.references[0].host_path, host_path,
@@ -279,7 +280,7 @@ fn check_relative_workspace_path() {
 fn check_absolute_workspace_path() {
     let task_fixture = create_task_fixture();
     let project = task_fixture.path().join("project");
-    let absolute = format!("agent = 'claude'\nworkspace.path = '{}'", project.display());
+    let absolute = VALID.replace("project", project.to_str().unwrap());
     assert_eq!(
         check_manifest(task_fixture.path(), &absolute)
             .unwrap()
