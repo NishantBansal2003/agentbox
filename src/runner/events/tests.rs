@@ -15,8 +15,32 @@ fn parse_requires_a_complete_object() {
 }
 
 #[test]
+fn parse_preserves_supervisor_lines_and_health_names() {
+    for line in [
+        r#"{"agentbox":"running","agent":"codex","turn":1,"turns":2}"#,
+        r#"{"agentbox":"turn_failed","turn":1}"#,
+        r#"{"agentbox":"turn_timeout","turn":2}"#,
+        r#"{"agentbox":"stalled","until":3}"#,
+        r#"{"agentbox":"waiting_for_limit","until":4}"#,
+        r#"{"agentbox":"continuing","until":5}"#,
+        r#"{"agentbox":"retry","until":6}"#,
+        r#"{"agentbox":"login_required"}"#,
+        r#"{"agentbox":"done"}"#,
+    ] {
+        let Some(LogEvent::Supervisor(event)) = LogEvent::parse(line.as_bytes()) else {
+            panic!("{line}")
+        };
+        assert_eq!(serde_json::to_string(&event).unwrap(), line);
+        assert!(
+            line.starts_with(&format!(r#"{{"agentbox":"{event}""#)),
+            "{line}"
+        );
+    }
+}
+
+#[test]
 fn turn_outcome_requests_login_when_claude_session_expires() {
-    let event: LogEvent =
+    let event: ProviderLine =
         serde_json::from_str(r#"{"type":"result","is_error":true,"result":"Login expired"}"#)
             .unwrap();
     assert_eq!(event.turn_outcome(1000), Some(Outcome::Login));
@@ -29,7 +53,7 @@ fn turn_outcome_uses_provider_errors_with_optional_malformed_fields() {
         r#"{"type":"turn.failed","error":"invalid_api_key","model":[]}"#,
         r#"{"type":"turn.failed","error":{"code":"invalid_api_key","message":19}}"#,
     ] {
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
+        let event = record(line);
         assert_eq!(event.turn_outcome(1000), Some(Outcome::Login), "{line}");
     }
 }
@@ -48,14 +72,14 @@ fn turn_outcome_distinguishes_nested_reset_values() {
         ),
         (
             r#"{"type":"error","error":{"message":"limit reached|1900000000","resets_at":null},"resets_at":1200}"#,
-            1_900_000_120,
+            1320,
         ),
         (
             r#"{"type":"error","error":{"message":"limit reached|1900000000","resets_at":false},"resets_at":1200}"#,
-            2800,
+            1320,
         ),
     ] {
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
+        let event = record(line);
         assert_eq!(
             event.turn_outcome(NOW),
             Some(Outcome::Limited(expected)),
@@ -65,36 +89,50 @@ fn turn_outcome_distinguishes_nested_reset_values() {
 }
 
 #[test]
-fn turn_outcome_ignores_positional_provider_fields() {
-    let event = LogEvent::parse(
-        br#"{"type":"rate_limit_event","rate_limit_info":["rejected","weekly",1200]}"#,
-    )
-    .unwrap();
-    assert_eq!(event.turn_outcome(1000), None);
-
-    let event = LogEvent::parse(br#"{"type":"turn.failed","error":["invalid_api_key",null,null]}"#)
-        .unwrap();
-    assert_eq!(event.turn_outcome(1000), Some(Outcome::Failed));
+fn turn_outcome_ignores_malformed_optional_fields() {
+    for (line, expected) in [
+        (
+            r#"{"type":"result","is_error":"yes","result":{},"timestamp":1,"written_at":"bad"}"#,
+            Outcome::Success,
+        ),
+        (
+            r#"{"type":"turn.failed","error":{"message":4,"code":false}}"#,
+            Outcome::Failed,
+        ),
+        (
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1200,"unifiedWindows":"bad"}}"#,
+            Outcome::Limited(1320),
+        ),
+        (
+            r#"{"type":"error","code":"unauthorized","error":true}"#,
+            Outcome::Login,
+        ),
+        (
+            r#"{"type":"error","message":"limit reached|1900000000","error":1,"resets_at":false}"#,
+            Outcome::Limited(1_900_000_120),
+        ),
+        (
+            r#"{"type":"result","written_at":"bad","timestamp":"bad","is_error":true,"result":"login expired"}"#,
+            Outcome::Login,
+        ),
+    ] {
+        assert_eq!(record(line).turn_outcome(1000), Some(expected), "{line}");
+    }
 }
 
 #[test]
-fn is_provider_event_requires_an_event_name_and_no_supervisor_phase() {
+fn parse_recognizes_provider_activity() {
     for (line, expected) in [
         (r#"{"type":"new.provider.event"}"#, true),
-        (r#"{"type":"new.provider.event","agentbox":null}"#, true),
-        (
-            r#"{"type":"new.provider.event","agentbox":"running"}"#,
-            false,
-        ),
-        (r#"{"type":"new.provider.event","agentbox":42}"#, false),
-        (r#"{"type":42}"#, false),
+        (r#"{"type":"system"}"#, true),
+        (r#"{"type":"system","subtype":"new"}"#, true),
+        (r#"{"ignored":true}"#, false),
         (r#"{"type":{"error":null}}"#, false),
         (r#"{"type":null}"#, false),
-        (r#"{"type":["result"]}"#, false),
         (r#"{"type":""}"#, true),
     ] {
         let event = LogEvent::parse(line.as_bytes()).unwrap();
-        assert_eq!(event.is_provider_event(), expected, "{line}");
+        assert_eq!(matches!(event, LogEvent::Provider(_)), expected, "{line}");
     }
 }
 
@@ -107,41 +145,7 @@ fn classify_stderr_requests_login_when_claude_reaches_sign_in_time_limit() {
 }
 
 #[test]
-fn windows_prefers_per_window_usage() {
-    let line = br#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","resetsAt":1,"unifiedWindows":{"five_hour":{"utilization":0.35,"resetsAt":100},"seven_day":{"utilization":"high","resetsAt":200.9},"bad":5}}}"#;
-    let event = LogEvent::parse(line).unwrap();
-    let windows = event.rate_limit_info.as_ref().unwrap().windows();
-    assert_eq!(
-        windows,
-        [
-            ("five_hour", Some(0.35), Some(100)),
-            ("seven_day", None, Some(200))
-        ]
-    );
-}
-
-#[test]
-fn windows_falls_back_to_the_event_window() {
-    for (info, expected) in [
-        (
-            r#"{"rateLimitType":"five_hour","resetsAt":100}"#,
-            ("five_hour", None, Some(100)),
-        ),
-        (r#"{"resetsAt":null}"#, ("quota", None, None)),
-        (
-            r#"{"rateLimitType":"weekly","resetsAt":7,"unifiedWindows":[]}"#,
-            ("weekly", None, Some(7)),
-        ),
-    ] {
-        let line = format!(r#"{{"type":"rate_limit_event","rate_limit_info":{info}}}"#);
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
-        let windows = event.rate_limit_info.as_ref().unwrap().windows();
-        assert_eq!(windows, [expected], "{info}");
-    }
-}
-
-#[test]
-fn assistant_tool_command_prefers_the_command_then_target_then_description() {
+fn command_prefers_the_command_then_target_then_description() {
     for (input, expected) in [
         (
             r#"{"description":"list files","command":"ls\nwc -l","file_path":"/a"}"#,
@@ -156,15 +160,18 @@ fn assistant_tool_command_prefers_the_command_then_target_then_description() {
         let line = format!(
             r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"toolu_1","name":"Bash","input":{input}}}]}}}}"#
         );
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
-        assert_eq!(event.assistant_tool_command(), expected, "{input}");
-        assert_eq!(event.assistant_tool_id(), Some("toolu_1"), "{input}");
+        let ProviderEvent::Assistant(message) = provider(&line) else {
+            panic!("{line}")
+        };
+        let call = message.first().unwrap();
+        assert_eq!(call.command(), expected, "{input}");
+        assert_eq!(call.id.text(), Some("toolu_1"), "{input}");
     }
 }
 
 #[test]
-fn tool_errors_reads_failed_results_only() {
-    let line = br#"{"type":"user","message":{"content":[
+fn failures_reads_failed_results_only() {
+    let line = r#"{"type":"user","message":{"content":[
         {"type":"tool_result","tool_use_id":"a","is_error":true,"content":"boom"},
         {"type":"tool_result","tool_use_id":"b","is_error":false,"content":"fine"},
         {"type":"tool_result","tool_use_id":"c","is_error":true,"content":[{"type":"text","text":"one"},{"type":"image"},{"type":"text","text":"two"}]},
@@ -173,9 +180,14 @@ fn tool_errors_reads_failed_results_only() {
         {"type":"text","tool_use_id":"e","is_error":true,"content":"not a result"},
         7
     ]}}"#;
-    let event = LogEvent::parse(line).unwrap();
+    let ProviderEvent::User(message) = provider(line) else {
+        panic!()
+    };
     assert_eq!(
-        event.tool_errors(),
+        message
+            .failures()
+            .filter_map(|r| Some((r.tool_use_id.text()?, r.output())))
+            .collect::<Vec<_>>(),
         [
             ("a", "boom".to_owned()),
             ("c", "one\ntwo".to_owned()),
@@ -185,30 +197,12 @@ fn tool_errors_reads_failed_results_only() {
 }
 
 #[test]
-fn tool_errors_ignores_messages_without_content_blocks() {
+fn failures_ignores_messages_without_content_blocks() {
     for line in [r#"{"type":"user","message":"text"}"#, r#"{"type":"user"}"#] {
-        assert!(
-            LogEvent::parse(line.as_bytes())
-                .unwrap()
-                .tool_errors()
-                .is_empty(),
-            "{line}"
-        );
-    }
-}
-
-#[test]
-fn parent_tool_use_id_names_the_subagent_call() {
-    for (line, expected) in [
-        (
-            r#"{"type":"assistant","parent_tool_use_id":"toolu_1"}"#,
-            Some("toolu_1"),
-        ),
-        (r#"{"type":"assistant","parent_tool_use_id":null}"#, None),
-        (r#"{"type":"assistant"}"#, None),
-    ] {
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
-        assert_eq!(event.parent_tool_use_id(), expected, "{line}");
+        let ProviderEvent::User(message) = provider(line) else {
+            panic!("{line}")
+        };
+        assert!(message.failures().next().is_none(), "{line}");
     }
 }
 
@@ -223,7 +217,7 @@ fn written_at_reads_rfc_3339_times() {
         ("1798024744", None),
     ] {
         let line = format!(r#"{{"type":"system","written_at":{time}}}"#);
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
+        let event = record(&line);
         assert_eq!(event.written_at(), expected, "{time}");
     }
 }
@@ -241,83 +235,12 @@ fn written_at_falls_back_to_the_message_timestamp() {
         ),
         (r#"{"type":"assistant","timestamp":"soon"}"#, None),
         (
-            r#"{"written_at":"bad","timestamp":"2026-12-23T11:19:04Z"}"#,
+            r#"{"type":"system","written_at":"bad","timestamp":"2026-12-23T11:19:04Z"}"#,
             None,
         ),
     ] {
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
+        let event = record(line);
         assert_eq!(event.written_at(), expected, "{line}");
-    }
-}
-
-#[test]
-fn task_started_requires_an_id_and_a_kind() {
-    for (line, expected) in [
-        (
-            r#"{"type":"system","subtype":"task_started","task_id":"a","task_type":"local_agent","description":"hunt"}"#,
-            Some(("a", "local_agent", Some("hunt"))),
-        ),
-        (
-            r#"{"type":"system","subtype":"task_started","task_id":"a","task_type":"local_bash"}"#,
-            Some(("a", "local_bash", None)),
-        ),
-        (
-            r#"{"type":"system","subtype":"task_started","task_id":"a"}"#,
-            None,
-        ),
-        (
-            r#"{"type":"system","subtype":"task_started","task_type":"local_agent"}"#,
-            None,
-        ),
-        (
-            r#"{"type":"system","subtype":"task_progress","task_id":"a","task_type":"local_agent"}"#,
-            None,
-        ),
-    ] {
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
-        assert_eq!(event.task_started(), expected, "{line}");
-    }
-}
-
-#[test]
-fn task_tool_use_id_names_the_starting_call() {
-    for (line, expected) in [
-        (
-            r#"{"type":"system","subtype":"task_started","task_id":"a","tool_use_id":"toolu_1"}"#,
-            Some("toolu_1"),
-        ),
-        (
-            r#"{"type":"system","subtype":"task_started","task_id":"a","tool_use_id":1}"#,
-            None,
-        ),
-    ] {
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
-        assert_eq!(event.task_tool_use_id(), expected, "{line}");
-    }
-}
-
-#[test]
-fn task_finished_reads_the_final_state() {
-    for (line, expected) in [
-        (
-            r#"{"type":"system","subtype":"task_notification","task_id":"a","status":"failed","summary":"limit"}"#,
-            Some(("a", Some("failed"), Some("limit"))),
-        ),
-        (
-            r#"{"type":"system","subtype":"task_notification","task_id":"a"}"#,
-            Some(("a", None, None)),
-        ),
-        (
-            r#"{"type":"system","subtype":"task_notification","status":"completed"}"#,
-            None,
-        ),
-        (
-            r#"{"type":"system","subtype":"task_started","task_id":"a"}"#,
-            None,
-        ),
-    ] {
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
-        assert_eq!(event.task_finished(), expected, "{line}");
     }
 }
 
@@ -344,38 +267,13 @@ fn turn_error_reads_failed_turns_only() {
         (r#"{"type":"result","is_error":true}"#, None),
         (r#"{"type":"assistant","error":"server_error"}"#, None),
     ] {
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
+        let event = record(line);
         assert_eq!(event.turn_error().as_deref(), expected, "{line}");
     }
 }
 
 #[test]
-fn task_progress_reads_what_the_task_does_now() {
-    for (line, expected) in [
-        (
-            r#"{"type":"system","subtype":"task_progress","task_id":"a","description":"Running ls"}"#,
-            Some(("a", Some("Running ls"))),
-        ),
-        (
-            r#"{"type":"system","subtype":"task_progress","task_id":"a"}"#,
-            Some(("a", None)),
-        ),
-        (
-            r#"{"type":"system","subtype":"task_progress","description":"Running ls"}"#,
-            None,
-        ),
-        (
-            r#"{"type":"system","subtype":"task_started","task_id":"a","description":"x"}"#,
-            None,
-        ),
-    ] {
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
-        assert_eq!(event.task_progress(), expected, "{line}");
-    }
-}
-
-#[test]
-fn assistant_model_skips_synthetic_and_malformed_models() {
+fn model_skips_synthetic_and_malformed_models() {
     for (line, expected) in [
         (
             r#"{"type":"assistant","message":{"model":"m","content":[]}}"#,
@@ -391,7 +289,20 @@ fn assistant_model_skips_synthetic_and_malformed_models() {
         ),
         (r#"{"type":"assistant","message":"m"}"#, None),
     ] {
-        let event = LogEvent::parse(line.as_bytes()).unwrap();
-        assert_eq!(event.assistant_model(), expected, "{line}");
+        let ProviderEvent::Assistant(message) = provider(line) else {
+            panic!("{line}")
+        };
+        assert_eq!(message.model(), expected, "{line}");
     }
+}
+
+fn provider(line: &str) -> ProviderEvent {
+    record(line).event
+}
+
+fn record(line: &str) -> ProviderLine {
+    let Some(LogEvent::Provider(provider)) = LogEvent::parse(line.as_bytes()) else {
+        panic!("{line}")
+    };
+    provider
 }

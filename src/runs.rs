@@ -1,7 +1,8 @@
 //! Keep a task's retained background run: its launch plan, worker, registry
 //! entry and status.
 
-use crate::runner::{DONE, LogEvent};
+use crate::runner::events::{LogEvent, SupervisorEvent};
+use crate::runner::{DONE, LOGIN_REQUIRED};
 use crate::vm::{GondolinError, Request, STATE_DIR, ensure_private_directory, lock_path};
 use fs_err::os::unix::fs::OpenOptionsExt;
 use fs_err::{self as fs, File, OpenOptions};
@@ -30,11 +31,31 @@ pub struct RunState {
     dir: PathBuf,
 }
 
+/// State of the retained run, independent of the latest log activity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, strum::Display)]
+#[serde(rename_all = "kebab-case")]
+#[strum(serialize_all = "kebab-case")]
+pub enum Phase {
+    Running,
+    Done,
+    Stopped,
+    LoginRequired,
+    Exited,
+}
+
+/// Visible part of PROGRESS.md and its modification time.
+pub struct Progress {
+    /// Trimmed whole lines within the byte limit.
+    pub text: String,
+    /// Last modification in Unix seconds.
+    pub modified: Option<u64>,
+}
+
 /// Snapshot of a retained run, printed by `health` and the dashboard.
 #[derive(Serialize)]
 pub struct Status {
     /// Run state derived from worker state, completion, and exit records.
-    phase: &'static str,
+    phase: Phase,
     /// Most recent recorded bridge exit code, if the worker wrote one.
     exit_code: Option<u8>,
     /// Latest phase reported by the guest supervisor.
@@ -224,7 +245,7 @@ impl RunState {
     /// # Errors
     ///
     /// Reports a log that cannot be read.
-    fn recent_activity(&self) -> Result<(Option<String>, Option<u64>), GondolinError> {
+    fn recent_activity(&self) -> Result<Option<SupervisorEvent>, GondolinError> {
         const MAX_BYTES: u64 = 131_072;
         let mut file = self.open_log()?;
         let length = file.metadata()?.len();
@@ -233,13 +254,10 @@ impl RunState {
         file.take(MAX_BYTES).read_to_end(&mut bytes)?;
         Ok(bytes
             .rsplit(|byte| *byte == b'\n')
-            .filter_map(LogEvent::parse)
-            .find_map(|event| {
-                event
-                    .supervisor_phase()
-                    .map(|phase| (Some(phase.to_owned()), event.until))
-            })
-            .unwrap_or_default())
+            .find_map(|line| match LogEvent::parse(line)? {
+                LogEvent::Supervisor(event) => Some(event),
+                _ => None,
+            }))
     }
 }
 
@@ -254,28 +272,28 @@ impl Status {
         let exit_code = state.exit_code()?;
         let output = task.join("out");
         let phase = if state.active()? {
-            "running"
+            Phase::Running
         } else if artifact(&output, DONE)?.is_some() {
-            "done"
+            Phase::Done
         } else if state.stop_marker().exists() {
-            "stopped"
-        } else if exit_code == Some(77) {
-            "login-required"
+            Phase::Stopped
+        } else if exit_code == Some(LOGIN_REQUIRED) {
+            Phase::LoginRequired
         } else {
-            "exited"
+            Phase::Exited
         };
-        let (activity, retry_at) = state.recent_activity()?;
+        let event = state.recent_activity()?;
         Ok(Self {
             phase,
             exit_code,
-            activity,
-            retry_at,
+            activity: event.map(|e| e.to_string()),
+            retry_at: event.and_then(SupervisorEvent::until),
             blocker: read_blocker(&output)?,
         })
     }
 
     /// Return the run's phase, such as `running` or `stopped`.
-    pub fn phase(&self) -> &str {
+    pub fn phase(&self) -> Phase {
         self.phase
     }
 
@@ -452,7 +470,7 @@ fn read_blocker(output: &Path) -> Result<Option<String>, GondolinError> {
 /// # Errors
 ///
 /// Reports a file that cannot be read.
-pub fn read_progress(output: &Path) -> Result<Option<(String, Option<u64>)>, GondolinError> {
+pub fn read_progress(output: &Path) -> Result<Option<Progress>, GondolinError> {
     let Some(mut file) = artifact(output, "PROGRESS.md")? else {
         return Ok(None);
     };
@@ -477,7 +495,10 @@ pub fn read_progress(output: &Path) -> Result<Option<(String, Option<u64>)>, Gon
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|elapsed| elapsed.as_secs());
-    Ok((!tail.trim().is_empty()).then(|| (tail.trim().to_owned(), modified)))
+    Ok((!tail.trim().is_empty()).then(|| Progress {
+        text: tail.trim().to_owned(),
+        modified,
+    }))
 }
 
 /// Decode agent-written bytes as trimmed text without control characters

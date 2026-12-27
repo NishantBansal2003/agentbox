@@ -57,12 +57,7 @@ impl Checkpoint {
             return Ok(());
         };
         if until > now {
-            SupervisorEvent {
-                agentbox: "waiting_for_limit",
-                until: Some(until),
-                ..SupervisorEvent::default()
-            }
-            .write(output)?;
+            SupervisorEvent::WaitingForLimit { until }.write(output)?;
             sleep(until - now);
         }
         // Clear the deadline only after the wait, so a restart during the

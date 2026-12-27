@@ -58,7 +58,8 @@ file the results refer to and remove leftover working files. Follow any \
 file locations specified in the task prompt.";
 
 /// Provider identity and CLI conventions shared by the manifest and supervisor.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Agent {
     /// Anthropic Claude Code.
     Claude,
@@ -67,17 +68,12 @@ pub enum Agent {
 }
 
 impl Agent {
-    /// Use one list for parsing names and reporting accepted values.
+    /// Agents accepted by the supervisor.
     const ALL: [Self; 2] = [Self::Claude, Self::Codex];
 
-    /// Resolve a provider name from a manifest or supervisor argument.
+    /// Resolve a provider name passed to the supervisor or logout helper.
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|agent| agent.name() == name)
-    }
-
-    /// List the accepted provider names for validation errors.
-    pub fn choices() -> String {
-        Self::ALL.map(|agent| format!("'{agent}'")).join(" or ")
     }
 
     /// Use the same subscription settings for preflight and provider turns.

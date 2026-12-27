@@ -1,6 +1,7 @@
 //! Supervise agent turns and recovery inside the task VM.
 
 use self::checkpoint::Checkpoint;
+use self::events::{Outcome, SupervisorEvent};
 use crate::agent::Agent;
 use fs_err::{self as fs, File};
 use serde::Deserialize;
@@ -14,10 +15,13 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 mod checkpoint;
-mod events;
+pub mod events;
 mod process;
-pub use events::{EventKind, LogEvent, Outcome, SupervisorEvent};
 
+/// The supervisor exhausted the turn budget without finishing.
+pub const INCOMPLETE: u8 = 75;
+/// The agent needs a new subscription sign-in.
+pub const LOGIN_REQUIRED: u8 = 77;
 /// Hidden CLI entry point the sandbox uses to start the supervisor.
 pub const SUPERVISE_COMMAND: &str = "__supervise";
 /// File the agent writes in its output directory when the task is finished.
@@ -132,12 +136,8 @@ fn claude_signed_in() -> bool {
 
 /// Report an expired subscription. Fails if the event cannot be written.
 fn login_required(output: impl Write) -> io::Result<u8> {
-    SupervisorEvent {
-        agentbox: "login_required",
-        ..SupervisorEvent::default()
-    }
-    .write(output)?;
-    Ok(77)
+    SupervisorEvent::LoginRequired.write(output)?;
+    Ok(LOGIN_REQUIRED)
 }
 
 impl Runner {
@@ -230,12 +230,10 @@ impl Runner {
             checkpoint.wait_for_reset((self.now)(), &mut sleep, &mut output)?;
             let progress_before_turn = progress_modified_at();
             let turn_started_at = Instant::now();
-            SupervisorEvent {
-                agentbox: "running",
-                agent: Some(provider_name),
-                turn: Some(turn),
-                turns: Some(self.attempts.get()),
-                ..SupervisorEvent::default()
+            SupervisorEvent::Running {
+                agent: self.agent,
+                turn,
+                turns: self.attempts.get(),
             }
             .write(&mut output)?;
             let mut provider_command = self.configure_turn_command(launch(), &checkpoint)?;
@@ -253,15 +251,10 @@ impl Runner {
             let last = !progressed && turn == self.attempts.get();
             let failed = matches!(outcome, Outcome::Failed | Outcome::TimedOut);
             if failed {
-                let reason = if outcome == Outcome::TimedOut {
-                    "turn_timeout"
+                if outcome == Outcome::TimedOut {
+                    SupervisorEvent::TurnTimeout { turn }
                 } else {
-                    "turn_failed"
-                };
-                SupervisorEvent {
-                    agentbox: reason,
-                    turn: Some(turn),
-                    ..SupervisorEvent::default()
+                    SupervisorEvent::TurnFailed { turn }
                 }
                 .write(&mut output)?;
             }
@@ -274,24 +267,16 @@ impl Runner {
                     continue;
                 }
                 Outcome::Success if done.is_file() => {
-                    SupervisorEvent {
-                        agentbox: "done",
-                        ..SupervisorEvent::default()
-                    }
-                    .write(&mut output)?;
+                    SupervisorEvent::Done.write(&mut output)?;
                     return Ok(0);
                 }
-                Outcome::Success if last => return Ok(75),
+                Outcome::Success if last => return Ok(INCOMPLETE),
                 Outcome::Failed | Outcome::TimedOut if last => return Ok(1),
                 Outcome::Success | Outcome::Failed | Outcome::TimedOut => {}
             }
-            let (phase, delay) = backoff.next_delay(failed, turn_started_at.elapsed(), !progressed);
-            SupervisorEvent {
-                agentbox: phase,
-                until: Some((self.now)() + delay),
-                ..SupervisorEvent::default()
-            }
-            .write(&mut output)?;
+            let (event, delay) =
+                backoff.next_delay(failed, turn_started_at.elapsed(), !progressed, (self.now)());
+            event.write(&mut output)?;
             sleep(delay);
             turn = if progressed { 1 } else { turn + 1 };
         }
@@ -355,7 +340,8 @@ impl Backoff {
         failed: bool,
         elapsed: Duration,
         unchanged: bool,
-    ) -> (&'static str, u64) {
+        now: u64,
+    ) -> (SupervisorEvent, u64) {
         // Double the delay on consecutive failures, within these bounds.
         const FIRST: u64 = 60;
         const MAX: u64 = 1800;
@@ -369,7 +355,12 @@ impl Backoff {
             // failures.
             let previous = if unchanged { self.error_delay } else { 0 };
             self.error_delay = (previous * 2).clamp(FIRST, MAX);
-            return ("retry", self.error_delay);
+            return (
+                SupervisorEvent::Retry {
+                    until: now + self.error_delay,
+                },
+                self.error_delay,
+            );
         }
         self.error_delay = 0;
         self.fast_turns = if elapsed < Self::FAST && unchanged {
@@ -378,9 +369,9 @@ impl Backoff {
             0
         };
         if self.fast_turns >= FAST_LIMIT {
-            ("stalled", MAX)
+            (SupervisorEvent::Stalled { until: now + MAX }, MAX)
         } else {
-            ("continuing", PAUSE)
+            (SupervisorEvent::Continuing { until: now + PAUSE }, PAUSE)
         }
     }
 }

@@ -89,9 +89,8 @@ struct CleanupWorkspace {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
-    /// Agent name as written, kept as text so an unknown name can be
-    /// reported.
-    agent: String,
+    /// Provider selected for this task.
+    agent: Agent,
     /// Model override as written by the user.
     model: Option<String>,
     /// Reasoning effort override as written by the user.
@@ -229,9 +228,6 @@ pub enum ConfigError {
         /// TOML syntax or deserialization error.
         source: toml::de::Error,
     },
-    /// Unrecognized provider name from run.toml.
-    #[error("expected agent to be {choices}, got {0:?}", choices = Agent::choices())]
-    Agent(String),
     /// Model override is unsuitable as a provider CLI argument.
     #[error("model must be a nonempty model name without whitespace or a leading dash")]
     Model,
@@ -290,7 +286,7 @@ impl Config {
     /// Rejects unreadable manifests, invalid settings and invalid mount paths.
     pub fn load(task_dir: &Path) -> Result<Self, ConfigError> {
         let config: Manifest = read_manifest(task_dir)?;
-        let agent = config.validate()?;
+        config.validate()?;
         let workspace = config.workspace.resolve_workspace(task_dir)?;
         let gondolin = config
             .gondolin
@@ -308,7 +304,7 @@ impl Config {
         Ok(Self {
             task_dir: resolved_task_dir,
             output_dir,
-            agent,
+            agent: config.agent,
             model: config.model,
             effort: config.effort,
             workspace,
@@ -381,12 +377,8 @@ fn read_manifest<T: serde::de::DeserializeOwned>(task_dir: &Path) -> Result<T, C
 }
 
 impl Manifest {
-    /// Reject an unknown agent or invalid limits and provider settings
-    /// before inspecting any task files.
-    fn validate(&self) -> Result<Agent, ConfigError> {
-        let agent =
-            Agent::parse(&self.agent).ok_or_else(|| ConfigError::Agent(self.agent.clone()))?;
-
+    /// Reject invalid limits and provider settings before inspecting files.
+    fn validate(&self) -> Result<(), ConfigError> {
         self.limits.check_memory()?;
 
         if self.model.as_deref().is_some_and(|model| {
@@ -402,7 +394,7 @@ impl Manifest {
         }) {
             return Err(ConfigError::Effort);
         }
-        Ok(agent)
+        Ok(())
     }
 }
 

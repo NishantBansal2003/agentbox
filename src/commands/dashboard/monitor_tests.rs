@@ -42,7 +42,7 @@ fn sample_forgets_a_process_that_exited_but_keeps_the_disk_history() {
         pid: Some(u32::MAX),
         last_cpu: Some((5, Instant::now())),
         cpu: Some(0.5),
-        disk_history: VecDeque::from([(100, 0)]),
+        disk_history: VecDeque::from([DiskSample { at: 100, bytes: 0 }]),
     };
     let usage = monitor.sample(disk.path(), Some(1), 100 + DISK_SAMPLE_SECONDS);
     assert_eq!(
@@ -50,7 +50,13 @@ fn sample_forgets_a_process_that_exited_but_keeps_the_disk_history() {
         (None, None, None, None)
     );
     assert!(usage.disk.is_some());
-    assert_eq!(usage.disk_growth, Some((0, DISK_SAMPLE_SECONDS)));
+    assert_eq!(
+        usage.disk_growth,
+        Some(DiskGrowth {
+            bytes: 0,
+            seconds: DISK_SAMPLE_SECONDS
+        })
+    );
 }
 
 #[test]
@@ -63,24 +69,37 @@ fn record_disk_reports_growth_over_the_kept_span() {
         (
             start + DISK_SAMPLE_SECONDS,
             20,
-            Some((10, DISK_SAMPLE_SECONDS)),
+            Some(DiskGrowth {
+                bytes: 10,
+                seconds: DISK_SAMPLE_SECONDS,
+            }),
         ),
         (
             start + DISK_TREND_SECONDS,
             40,
-            Some((30, DISK_TREND_SECONDS)),
+            Some(DiskGrowth {
+                bytes: 30,
+                seconds: DISK_TREND_SECONDS,
+            }),
         ),
         (
             start + DISK_TREND_SECONDS + 1,
             40,
-            Some((20, DISK_TREND_SECONDS + 1 - DISK_SAMPLE_SECONDS)),
+            Some(DiskGrowth {
+                bytes: 20,
+                seconds: DISK_TREND_SECONDS + 1 - DISK_SAMPLE_SECONDS,
+            }),
         ),
         (start + 3 * DISK_TREND_SECONDS, 50, None),
     ];
     for (now, bytes, expected) in steps {
         assert_eq!(monitor.record_disk(bytes, now), expected, "at {now}");
     }
-    let times: Vec<_> = monitor.disk_history.iter().map(|(time, _)| *time).collect();
+    let times: Vec<_> = monitor
+        .disk_history
+        .iter()
+        .map(|sample| sample.at)
+        .collect();
     assert_eq!(times, [start + 3 * DISK_TREND_SECONDS]);
 }
 

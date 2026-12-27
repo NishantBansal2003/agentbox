@@ -280,12 +280,15 @@ fn next_delay_at_stall_boundary() {
     let short = Backoff::FAST.checked_sub(Duration::from_nanos(1)).unwrap();
     for duration in [short, short, Backoff::FAST, short, short] {
         assert_eq!(
-            backoff.next_delay(false, duration, true),
-            ("continuing", 10),
+            backoff.next_delay(false, duration, true, 1000),
+            (SupervisorEvent::Continuing { until: 1010 }, 10),
             "{duration:?}"
         );
     }
-    assert_eq!(backoff.next_delay(false, short, true), ("stalled", 1800));
+    assert_eq!(
+        backoff.next_delay(false, short, true, 1000),
+        (SupervisorEvent::Stalled { until: 2800 }, 1800)
+    );
 }
 
 impl RunFixture {

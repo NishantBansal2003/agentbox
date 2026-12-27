@@ -24,7 +24,21 @@ pub struct VmMonitor {
     cpu: Option<f64>,
     /// Disk image sizes in bytes and when they were measured, in Unix
     /// seconds, oldest first. They span at most [`DISK_TREND_SECONDS`].
-    disk_history: VecDeque<(u64, u64)>,
+    disk_history: VecDeque<DiskSample>,
+}
+
+struct DiskSample {
+    at: u64,
+    bytes: u64,
+}
+
+/// Change in allocated disk space over an observation interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskGrowth {
+    /// Additional bytes allocated.
+    pub bytes: u64,
+    /// Time between observations.
+    pub seconds: u64,
 }
 
 /// A task VM's resource use as seen from the host.
@@ -39,7 +53,7 @@ pub struct VmUse {
     /// allocated, so this never shrinks.
     pub disk: Option<u64>,
     /// Bytes the disk image grew by, and the seconds it grew over.
-    pub disk_growth: Option<(u64, u64)>,
+    pub disk_growth: Option<DiskGrowth>,
 }
 
 impl VmMonitor {
@@ -95,24 +109,27 @@ impl VmMonitor {
     /// [`DISK_TREND_SECONDS`]. Return how much the image grew since the
     /// oldest kept size and over how many seconds, once they span at least
     /// [`DISK_SAMPLE_SECONDS`].
-    fn record_disk(&mut self, bytes: u64, now: u64) -> Option<(u64, u64)> {
+    fn record_disk(&mut self, bytes: u64, now: u64) -> Option<DiskGrowth> {
         let due = self
             .disk_history
             .back()
-            .is_none_or(|(time, _)| now.saturating_sub(*time) >= DISK_SAMPLE_SECONDS);
+            .is_none_or(|sample| now.saturating_sub(sample.at) >= DISK_SAMPLE_SECONDS);
         if due {
-            self.disk_history.push_back((now, bytes));
+            self.disk_history.push_back(DiskSample { at: now, bytes });
         }
         while self
             .disk_history
             .front()
-            .is_some_and(|(time, _)| now.saturating_sub(*time) > DISK_TREND_SECONDS)
+            .is_some_and(|sample| now.saturating_sub(sample.at) > DISK_TREND_SECONDS)
         {
             self.disk_history.pop_front();
         }
-        let (time, oldest) = *self.disk_history.front()?;
-        let span = now.saturating_sub(time);
-        (span >= DISK_SAMPLE_SECONDS).then(|| (bytes.saturating_sub(oldest), span))
+        let oldest = self.disk_history.front()?;
+        let span = now.saturating_sub(oldest.at);
+        (span >= DISK_SAMPLE_SECONDS).then(|| DiskGrowth {
+            bytes: bytes.saturating_sub(oldest.bytes),
+            seconds: span,
+        })
     }
 }
 

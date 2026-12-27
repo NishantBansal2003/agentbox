@@ -13,9 +13,9 @@ fn update_reuses_the_summary_when_the_log_has_not_changed() {
     log.as_file().write_all(&[CALL, b"\n"].concat()).unwrap();
     let mut summary = LogSummary::default();
     summary.update(log.reopen().unwrap()).unwrap();
-    summary.summary.activity = "cached".into();
+    summary.summary.activity = Activity::Tool("cached".into());
     summary.update(log.reopen().unwrap()).unwrap();
-    assert_eq!(summary.summary.activity, "cached");
+    assert_eq!(summary.summary.activity, Activity::Tool("cached".into()));
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn update_keeps_the_last_plain_text_line() {
     let log = tempfile::NamedTempFile::new().unwrap();
     let mut summary = LogSummary::default();
     log.as_file()
-        .write_all(b"Gondolin execution failed: disk \x1b[0mfull\n  \n{\"type\":\"system\"}\n")
+        .write_all(b"Gondolin execution failed: disk \x1b[0mfull\n  \n{\"type\":\"system\"}\n{\"ignored\":true}\n")
         .unwrap();
     summary.update(log.reopen().unwrap()).unwrap();
     assert_eq!(
@@ -124,7 +124,7 @@ fn record_event_keeps_session_after_other_system_events() {
         r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#.into(),
         r#"{"type":"system","subtype":"thinking_tokens"}"#.into(),
     ]);
-    assert_eq!(summary.activity, "Bash");
+    assert_eq!(summary.activity, Activity::Tool("Bash".into()));
     assert_eq!(summary.lead_model.as_deref(), Some("m"));
 }
 
@@ -143,9 +143,9 @@ fn record_event_records_lead_and_subagent_models() {
     ]);
     assert_eq!(summary.lead_model.as_deref(), Some("lead"));
     let models: BTreeMap<_, _> = summary
-        .subagent_models
+        .subagents
         .iter()
-        .map(|(call, model)| (call.as_str(), model.as_str()))
+        .map(|(call, model)| (call.as_str(), model.model.as_deref().unwrap()))
         .collect();
     assert_eq!(models, BTreeMap::from([("a", "u"), ("b", "s")]));
 }
@@ -191,8 +191,8 @@ fn record_event_updates_the_resumed_task() {
         .map(|task| {
             (
                 task.progress.as_deref(),
-                task.status.as_deref(),
-                task.finished,
+                task.finished.as_ref().and_then(|end| end.status.as_deref()),
+                task.finished.is_some(),
             )
         })
         .collect();
@@ -208,26 +208,33 @@ fn record_event_updates_the_resumed_task() {
 #[test]
 fn record_event_tracks_the_turn_and_its_session_start() {
     let summary = summarize(&[
-        r#"{"agentbox":"running","agent":"claude","turn":2}"#.into(),
+        r#"{"agentbox":"running","agent":"claude","turn":2,"turns":8}"#.into(),
         r#"{"type":"system","subtype":"init","model":"m","written_at":"2026-12-23T11:19:04.789Z"}"#
             .into(),
     ]);
     assert_eq!(
         (summary.turn, summary.turn_started),
-        (Some(2), Some(WRITTEN))
+        (
+            Some(Turn {
+                number: 2,
+                limit: 8
+            }),
+            Some(WRITTEN)
+        )
     );
 }
 
 #[test]
 fn record_event_tracks_the_turn_limit() {
-    let summary = summarize(&[
-        r#"{"agentbox":"running","agent":"claude","turn":1,"turns":8}"#.into(),
-        r#"{"agentbox":"running","agent":"claude","turn":2}"#.into(),
-    ]);
-    assert_eq!((summary.turn, summary.turn_limit), (Some(2), None));
     let summary =
         summarize(&[r#"{"agentbox":"running","agent":"claude","turn":3,"turns":8}"#.into()]);
-    assert_eq!((summary.turn, summary.turn_limit), (Some(3), Some(8)));
+    assert_eq!(
+        summary.turn,
+        Some(Turn {
+            number: 3,
+            limit: 8
+        })
+    );
 }
 
 #[test]
@@ -259,7 +266,7 @@ fn record_event_forgets_the_last_turns_failure_when_a_turn_starts() {
         summarize(&[r#"{"type":"result","is_error":true,"result":"API Error: 502"}"#.into()]);
     summary.record_text(b"Gondolin execution failed");
     summary.record_event(
-        &LogEvent::parse(br#"{"agentbox":"running","agent":"claude","turn":2}"#).unwrap(),
+        &LogEvent::parse(br#"{"agentbox":"running","agent":"claude","turn":2,"turns":8}"#).unwrap(),
     );
     assert_eq!((summary.turn_error, summary.sandbox_message), (None, None));
 }
@@ -267,7 +274,7 @@ fn record_event_forgets_the_last_turns_failure_when_a_turn_starts() {
 #[test]
 fn record_event_starts_the_run_at_the_first_timed_event() {
     let summary = summarize(&[
-        r#"{"agentbox":"running","agent":"claude","turn":1}"#.into(),
+        r#"{"agentbox":"running","agent":"claude","turn":1,"turns":8}"#.into(),
         r#"{"type":"system","subtype":"thinking_tokens"}"#.into(),
         tool_call("Bash", "toolu_1", r#"{"command":"ls"}"#),
         r#"{"type":"system","subtype":"init","written_at":"2026-12-23T12:00:00Z"}"#.into(),
@@ -336,15 +343,34 @@ fn record_event_lists_a_codex_item_once() {
             String::from_utf8_lossy(line)
         );
     }
-    assert_eq!(summary.activity, "command_execution");
+    assert_eq!(summary.activity, Activity::Tool("command_execution".into()));
 }
 
 #[test]
 fn record_event_updates_activity_for_completion_without_a_start() {
-    let summary =
-        summarize(&[r#"{"type":"item.completed","item":{"type":"command_execution"}}"#.into()]);
-    assert_eq!(summary.activity, "command_execution");
-    assert_eq!(summary.recent_tools.len(), 0);
+    for (line, expected) in [
+        (
+            r#"{"type":"item.completed","item":{"type":"command_execution"}}"#,
+            "command_execution",
+        ),
+        (r#"{"type":"item.completed"}"#, "working"),
+    ] {
+        let summary = summarize(&[line.into()]);
+        assert_eq!(summary.activity, Activity::Tool(expected.into()), "{line}");
+        assert!(summary.recent_tools.is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn record_event_shows_server_and_mcp_tools() {
+    for kind in ["server_tool_use", "mcp_tool_use"] {
+        let line = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"{kind}","name":"Search"}}]}}}}"#
+        );
+        let summary = summarize(&[line]);
+        assert_eq!(summary.activity, Activity::Tool("Search".into()), "{kind}");
+        assert_eq!(summary.recent_tools[0].tool, "Search", "{kind}");
+    }
 }
 
 #[test]
@@ -353,7 +379,7 @@ fn record_event_ignores_text_replies_in_recent_tools() {
         r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#.into(),
     ]);
     assert!(summary.recent_tools.is_empty());
-    assert_eq!(summary.activity, "responding");
+    assert_eq!(summary.activity, Activity::Responding);
 }
 
 #[test]
@@ -422,10 +448,10 @@ fn record_event_tracks_subagents_and_background_commands() {
             (
                 task.id.as_str(),
                 task.subagent,
-                task.finished,
-                task.status.as_deref(),
+                task.finished.is_some(),
+                task.finished.as_ref().and_then(|end| end.status.as_deref()),
                 task.started,
-                task.ended,
+                task.finished.as_ref().and_then(|end| end.ended),
             )
         })
         .collect();
@@ -446,14 +472,49 @@ fn record_event_tracks_subagents_and_background_commands() {
 }
 
 #[test]
-fn record_event_records_what_a_subagent_does_now() {
+fn record_event_ignores_invalid_task_starts() {
+    for fields in [
+        r#""task_type":"local_agent""#,
+        r#""task_id":1,"task_type":"local_agent""#,
+        r#""task_id":"a""#,
+        r#""task_id":"a","task_type":"unknown""#,
+    ] {
+        let line = format!(r#"{{"type":"system","subtype":"task_started",{fields}}}"#);
+        assert!(summarize(&[line]).tasks.is_empty(), "{fields}");
+    }
+}
+
+#[test]
+fn record_event_keeps_a_task_without_a_valid_call_id() {
     let summary = summarize(&[
+        r#"{"type":"system","subtype":"task_started","task_id":"a","task_type":"local_agent","tool_use_id":1}"#.into(),
+    ]);
+    assert_eq!(summary.tasks.len(), 1);
+    assert_eq!(summary.tasks[0].call, None);
+}
+
+#[test]
+fn record_event_records_what_a_subagent_does_now() {
+    let mut summary = summarize(&[
         task_started("a", "local_agent", "Unit 02 hunter"),
         r#"{"type":"system","subtype":"task_progress","task_id":"a","description":"Running ls"}"#
             .into(),
         r#"{"type":"system","subtype":"task_progress","task_id":"gone","description":"x"}"#.into(),
     ]);
     assert_eq!(summary.tasks[0].progress.as_deref(), Some("Running ls"));
+    summary.record_event(
+        &LogEvent::parse(br#"{"type":"system","subtype":"task_progress","task_id":"a"}"#).unwrap(),
+    );
+    assert_eq!(summary.tasks[0].progress, None);
+}
+
+#[test]
+fn record_event_finishes_a_task_without_a_status() {
+    let summary = summarize(&[
+        task_started("a", "local_agent", "review"),
+        r#"{"type":"system","subtype":"task_notification","task_id":"a"}"#.into(),
+    ]);
+    assert_eq!(summary.tasks[0].finished.as_ref().unwrap().status, None);
 }
 
 #[test]
@@ -467,7 +528,11 @@ fn record_event_keeps_the_reason_only_for_a_failed_task() {
     let failures: Vec<_> = summary
         .tasks
         .iter()
-        .map(|task| task.failure.as_deref())
+        .map(|task| {
+            task.finished
+                .as_ref()
+                .and_then(|end| end.failure.as_deref())
+        })
         .collect();
     assert_eq!(failures, [Some("limit hit"), None]);
 }
@@ -496,6 +561,48 @@ fn record_event_keeps_quota_usage_missing_from_a_later_report() {
     ]);
     let quota = &summary.quotas["five_hour"];
     assert_eq!((quota.used, quota.reset), (Some(0.35), Some(200)));
+}
+
+#[test]
+fn record_event_prefers_per_window_usage() {
+    let line = r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","resetsAt":1,"unifiedWindows":{"five_hour":{"utilization":0.35,"resetsAt":100},"seven_day":{"utilization":"high","resetsAt":200.9},"bad":5}}}"#;
+    let summary = summarize(&[line.into()]);
+    let windows: Vec<_> = summary
+        .quotas
+        .iter()
+        .map(|(name, q)| (name.as_str(), q.used, q.reset))
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            ("five_hour", Some(0.35), Some(100)),
+            ("seven_day", None, Some(200))
+        ]
+    );
+}
+
+#[test]
+fn record_event_falls_back_to_the_event_window() {
+    for (info, expected) in [
+        (
+            r#"{"rateLimitType":"five_hour","resetsAt":100}"#,
+            ("five_hour", None, Some(100)),
+        ),
+        (r#"{"resetsAt":null}"#, ("quota", None, None)),
+        (
+            r#"{"rateLimitType":"weekly","resetsAt":7,"unifiedWindows":[]}"#,
+            ("weekly", None, Some(7)),
+        ),
+    ] {
+        let line = format!(r#"{{"type":"rate_limit_event","rate_limit_info":{info}}}"#);
+        let summary = summarize(&[line]);
+        let windows: Vec<_> = summary
+            .quotas
+            .iter()
+            .map(|(name, q)| (name.as_str(), q.used, q.reset))
+            .collect();
+        assert_eq!(windows, [expected], "{info}");
+    }
 }
 
 #[test]

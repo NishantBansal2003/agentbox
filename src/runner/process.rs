@@ -1,6 +1,6 @@
 //! Stream a single agent process and enforce its wall-clock budget.
 
-use super::events::{self, LogEvent, Outcome};
+use super::events::{self, LogEvent, Outcome, ProviderLine};
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -28,7 +28,7 @@ pub fn run_turn(
     unix_time_seconds: fn() -> u64,
     transcript_writer: &mut impl Write,
     diagnostics_writer: &mut (impl Write + Send),
-    record_event: impl FnMut(&LogEvent) -> io::Result<()>,
+    record_event: impl FnMut(&ProviderLine) -> io::Result<()>,
 ) -> io::Result<Outcome> {
     let mut child = provider_command
         .process_group(0)
@@ -111,7 +111,7 @@ fn forward_provider_events(
     reader: impl Read,
     writer: &mut impl Write,
     unix_time_seconds: fn() -> u64,
-    mut record_event: impl FnMut(&LogEvent) -> io::Result<()>,
+    mut record_event: impl FnMut(&ProviderLine) -> io::Result<()>,
 ) -> io::Result<Option<Outcome>> {
     let mut reader = BufReader::new(reader);
     let mut log_line = Vec::new();
@@ -121,7 +121,7 @@ fn forward_provider_events(
         writer.flush()?;
         let parsed_event = LogEvent::parse(&log_line);
         log_line.clear();
-        let Some(log_event) = parsed_event else {
+        let Some(LogEvent::Provider(log_event)) = parsed_event else {
             continue;
         };
         record_event(&log_event)?;

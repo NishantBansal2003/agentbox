@@ -47,7 +47,7 @@ fn read_progress_returns_the_whole_file_and_its_time() {
     // Larger than a smaller byte limit would read, well within this one.
     let lines: Vec<_> = (0..20_000).map(|index| format!("line {index}")).collect();
     fs::write(root.path().join("PROGRESS.md"), lines.join("\n") + "\n\n").unwrap();
-    let (text, modified) = read_progress(root.path()).unwrap().unwrap();
+    let Progress { text, modified } = read_progress(root.path()).unwrap().unwrap();
     assert_eq!(text, lines.join("\n"));
     assert!(modified.is_some());
 }
@@ -64,7 +64,7 @@ fn read_progress_reads_whole_lines_within_the_byte_limit() {
     ] {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("PROGRESS.md"), format!("{head}\nlast")).unwrap();
-        let (text, _) = read_progress(root.path()).unwrap().unwrap();
+        let Progress { text, .. } = read_progress(root.path()).unwrap().unwrap();
         assert_eq!(text, expected, "{} bytes before the last line", head.len());
     }
 }
@@ -79,12 +79,12 @@ fn read_progress_keeps_line_starting_at_byte_limit() {
         let progress = read_progress(root.path()).unwrap();
         let expected = prefix.ends_with('\n').then_some(&line);
         assert_eq!(
-            progress.as_ref().map(|(text, _)| text.len()),
+            progress.as_ref().map(|progress| progress.text.len()),
             expected.map(String::len),
             "{prefix:?}"
         );
         assert_eq!(
-            progress.as_ref().map(|(text, _)| text),
+            progress.as_ref().map(|progress| &progress.text),
             expected,
             "{prefix:?}"
         );
@@ -99,7 +99,7 @@ fn read_progress_strips_control_characters() {
         "unit\u{1b}[2J 01\tdone\r\n",
     )
     .unwrap();
-    let (text, _) = read_progress(root.path()).unwrap().unwrap();
+    let Progress { text, .. } = read_progress(root.path()).unwrap().unwrap();
     assert_eq!(text, "unit[2J 01\tdone");
 }
 

@@ -2,7 +2,7 @@
 
 use super::summary::RunSummary;
 use super::*;
-use crate::runner::LogEvent;
+use crate::runner::events::LogEvent;
 use crate::vm::Request;
 use std::fs;
 use std::io::{self, Read, Write as _};
@@ -280,7 +280,7 @@ pub fn summarize(lines: &[String]) -> RunSummary {
 
 pub fn tool_call(tool: &str, id: &str, input: &str) -> String {
     format!(
-        r#"{{"type":"assistant","timestamp":"2026-12-23T11:19:04.789Z","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"{tool}","input":{input}}}]}}}}"#
+        r#"{{"type":"assistant","parent_tool_use_id":null,"timestamp":"2026-12-23T11:19:04.789Z","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"{tool}","input":{input}}}]}}}}"#
     )
 }
 

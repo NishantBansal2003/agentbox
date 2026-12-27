@@ -1,8 +1,10 @@
 //! Render dashboard sections, activity history and resource measurements.
 
 use super::monitor::VmUse;
-use super::summary::{BackgroundTask, LINE_CHARS, RunSummary, ToolCall, cut};
-use crate::runs::Status;
+use super::summary::{Activity, BackgroundTask, LINE_CHARS, RunSummary, ToolCall, cut};
+use crate::runner::INCOMPLETE;
+use crate::runner::events::SupervisorEvent;
+use crate::runs::{Phase, Progress, Status};
 use crate::vm::Request;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
@@ -34,14 +36,14 @@ pub struct Tile {
 
 /// Title the page after a single task and its phase, or count the running
 /// tasks among `phases`, which holds each task's phase in order.
-pub fn page_title(tasks: &[PathBuf], phases: &[Option<String>]) -> String {
+pub fn page_title(tasks: &[PathBuf], phases: &[Option<Phase>]) -> String {
     match (tasks, phases) {
         ([], _) => "Agentbox".to_owned(),
-        ([task], [Some(phase)]) => format!("{} · {}", task_name(task), phase_label(phase)),
+        ([task], [Some(phase)]) => format!("{} · {}", task_name(task), phase_label(*phase)),
         _ => {
             let running = phases
                 .iter()
-                .filter(|phase| phase.as_deref() == Some("running"))
+                .filter(|phase| **phase == Some(Phase::Running))
                 .count();
             format!("Agentbox · {running} running")
         }
@@ -59,7 +61,7 @@ impl RunSummary {
             "<p class=state><b>{}</b>",
             escape(&describe_activity(&self.activity))
         );
-        if let Some(time) = self.retry_at {
+        if let Some(time) = self.activity.retry_at() {
             let _ = write!(
                 html,
                 " · next turn at {} ({})",
@@ -73,8 +75,10 @@ impl RunSummary {
             .filter(|(_, quota)| !quota.has_reset(now))
             .filter_map(|(window, quota)| Some((window, quota.used?)))
             .max_by(|left, right| left.1.total_cmp(&right.1));
-        if self.activity == "waiting_for_limit"
-            && let Some((window, used)) = fullest
+        if matches!(
+            self.activity,
+            Activity::Supervisor(SupervisorEvent::WaitingForLimit { .. })
+        ) && let Some((window, used)) = fullest
         {
             let _ = write!(
                 html,
@@ -84,8 +88,10 @@ impl RunSummary {
             );
         }
         html.push_str("</p>");
-        if self.activity == "retry"
-            && let Some(error) = &self.turn_error
+        if matches!(
+            self.activity,
+            Activity::Supervisor(SupervisorEvent::Retry { .. })
+        ) && let Some(error) = &self.turn_error
         {
             render_problems(
                 html,
@@ -96,10 +102,10 @@ impl RunSummary {
 
     /// Append an alert while the supervisor runs its last allowed turn.
     pub fn render_last_turn_alert(&self, html: &mut String) {
-        let (Some(turn), Some(limit)) = (self.turn, self.turn_limit) else {
+        let Some(turn) = self.turn else {
             return;
         };
-        if turn < limit {
+        if turn.number < turn.limit {
             return;
         }
         html.push_str(
@@ -115,20 +121,23 @@ impl RunSummary {
             .tasks
             .iter()
             .filter(|task| task.subagent)
-            .filter(|task| {
-                task.ended
-                    .zip(self.turn_started)
-                    .is_none_or(|(ended, started)| ended >= started)
+            .filter_map(|task| {
+                let end = task.finished.as_ref()?;
+                Some((task, end.ended, end.failure.as_deref()?))
             })
-            .filter_map(|task| Some((task, task.failure.as_deref()?)))
+            .filter(|(_, ended, _)| {
+                ended
+                    .zip(self.turn_started)
+                    .is_none_or(|(end, start)| end >= start)
+            })
             .peekable();
         if failed.peek().is_none() {
             return;
         }
         html.push_str("<div class=alert><b>Subagents that failed in this session</b>");
-        for (task, failure) in failed {
+        for (task, ended, failure) in failed {
             let name = task.description.as_deref().unwrap_or("subagent");
-            let ended = task.ended.map_or_else(String::new, |time| {
+            let ended = ended.map_or_else(String::new, |time| {
                 format!(" · ended {}", format_age(time, now))
             });
             let _ = write!(html, "<div>{}{ended}</div>", escape(name));
@@ -142,7 +151,7 @@ impl RunSummary {
     /// finished and the recent tool calls, with times relative to `now`.
     pub fn render_work(&self, html: &mut String, now: u64, running: bool) {
         let (finished, unfinished): (Vec<_>, Vec<_>) =
-            self.tasks.iter().partition(|task| task.finished);
+            self.tasks.iter().partition(|task| task.finished.is_some());
         if !unfinished.is_empty() {
             let (heading, about) = if running {
                 (
@@ -241,7 +250,7 @@ impl RunSummary {
 pub fn render_header(
     html: &mut String,
     task: &Path,
-    phase: Option<&str>,
+    phase: Option<Phase>,
     summary: Option<&RunSummary>,
     now: u64,
 ) {
@@ -250,12 +259,16 @@ pub fn render_header(
         let _ = write!(
             html,
             "<span class=\"phase {}\">{}</span>",
-            escape(phase),
+            phase,
             phase_label(phase)
         );
     }
     if let Some(time) = summary.and_then(|summary| summary.last_output) {
-        let live = if phase == Some("running") { " on" } else { "" };
+        let live = if phase == Some(Phase::Running) {
+            " on"
+        } else {
+            ""
+        };
         let _ = write!(
             html,
             "<span class=\"live{live}\">Last output {}</span>",
@@ -272,7 +285,7 @@ pub fn render_header(
 /// usage limit wait.
 pub fn run_tiles(
     summary: Option<&RunSummary>,
-    progress: Option<&(String, Option<u64>)>,
+    progress: Option<&Progress>,
     running: bool,
     now: u64,
     zone: &TimeZone,
@@ -287,11 +300,11 @@ pub fn run_tiles(
             });
         }
         if let Some(turn) = summary.turn {
-            tiles.push(turn_tile(turn, summary.turn_limit));
+            tiles.push(turn_tile(turn.number, turn.limit));
         }
         if let Some(time) = summary.turn_started
             && running
-            && summary.retry_at.is_none()
+            && summary.activity.retry_at().is_none()
         {
             tiles.push(Tile {
                 label: "Current session",
@@ -300,25 +313,18 @@ pub fn run_tiles(
             });
         }
     }
-    if let Some((_, Some(time))) = progress {
+    if let Some(time) = progress.and_then(|p| p.modified) {
         tiles.push(Tile {
             label: "Progress updated",
-            value: format_age(*time, now),
-            note: format_time(*time, now, zone, false),
+            value: format_age(time, now),
+            note: format_time(time, now, zone, false),
         });
     }
     tiles
 }
 
 /// Describe the supervisor's `turn` and how many more its `limit` allows.
-fn turn_tile(turn: u16, limit: Option<u16>) -> Tile {
-    let Some(limit) = limit else {
-        return Tile {
-            label: "Turn",
-            value: turn.to_string(),
-            note: String::new(),
-        };
-    };
+fn turn_tile(turn: u16, limit: u16) -> Tile {
     let note = match limit.saturating_sub(turn) {
         0 => "the last allowed turn".to_owned(),
         left => format!("{left} more allowed"),
@@ -395,7 +401,7 @@ fn render_models(html: &mut String, configured: Option<&str>, summary: Option<&R
         .filter(|model| !model.is_empty());
     let subagents: BTreeSet<_> = summary
         .into_iter()
-        .flat_map(|summary| summary.subagent_models.values())
+        .flat_map(|summary| summary.subagents.values().filter_map(|a| a.model.as_ref()))
         .collect();
     let mut parts = Vec::new();
     if let Some(lead) = lead {
@@ -428,7 +434,7 @@ pub fn render_state(
     let path = task.to_string_lossy();
     let resume = ("Continue", format!("agentbox resume {path}"));
     let (headline, steps, exited) = match (status.phase(), status.exit_code()) {
-        ("running", _) => {
+        (Phase::Running, _) => {
             let Some(summary) = summary else {
                 html.push_str("<p class=state><b>Starting</b></p>");
                 return;
@@ -436,18 +442,18 @@ pub fn render_state(
             summary.render_activity(html, now, zone);
             return;
         }
-        ("done", _) => (
+        (Phase::Done, _) => (
             "Finished.".to_owned(),
             vec![("Results in", task.join("out").display().to_string())],
             false,
         ),
-        ("stopped", _) => ("Stopped.".to_owned(), vec![resume], false),
-        ("login-required", _) => (
+        (Phase::Stopped, _) => ("Stopped.".to_owned(), vec![resume], false),
+        (Phase::LoginRequired, _) => (
             "The agent's sign-in has expired.".to_owned(),
             vec![("Sign in", format!("agentbox login {path}")), resume],
             false,
         ),
-        (_, Some(75)) => (
+        (_, Some(INCOMPLETE)) => (
             "Stopped after its last allowed turn without finishing.".to_owned(),
             vec![resume],
             false,
@@ -589,18 +595,16 @@ pub fn render_vm(html: &mut String, usage: &VmUse, plan: &Request) {
         "includes the guest's file cache".to_owned(),
     ]);
     render_meter(html, "Memory", memory, "plain", &memory_note);
-    let growth = usage
-        .disk_growth
-        .map_or_else(String::new, |(bytes, seconds)| {
-            let grown = gib(bytes);
-            let span = format_duration(seconds);
-            // A growth that rounds to 0.0 GiB reads as unchanged.
-            if grown < 0.05 {
-                format!("unchanged in the last {span}")
-            } else {
-                format!("grew {grown:.1} GiB in the last {span}")
-            }
-        });
+    let growth = usage.disk_growth.map_or_else(String::new, |growth| {
+        let grown = gib(growth.bytes);
+        let span = format_duration(growth.seconds);
+        // A growth that rounds to 0.0 GiB reads as unchanged.
+        if grown < 0.05 {
+            format!("unchanged in the last {span}")
+        } else {
+            format!("grew {grown:.1} GiB in the last {span}")
+        }
+    });
     let disk = fraction(usage.disk, plan.disk_gib);
     let disk_note = join_notes(&[
         format_size(usage.disk, plan.disk_gib),
@@ -678,7 +682,8 @@ fn render_running_task(
 /// what it was, a subagent's `model`, why it failed, its final state, how
 /// long it ran, and when it ended relative to `now`.
 fn render_finished_task(html: &mut String, task: &BackgroundTask, model: Option<&str>, now: u64) {
-    let status = task.status.as_deref().unwrap_or("finished");
+    let Some(end) = &task.finished else { return };
+    let status = end.status.as_deref().unwrap_or("finished");
     let result = if task.failed() {
         "error"
     } else if status == "completed" {
@@ -687,16 +692,16 @@ fn render_finished_task(html: &mut String, task: &BackgroundTask, model: Option<
         "dim"
     };
     task.open_row(html, model);
-    if let Some(failure) = &task.failure {
+    if let Some(failure) = &end.failure {
         render_error(html, failure);
     }
     let ran = task
         .started
-        .zip(task.ended)
+        .zip(end.ended)
         .map_or_else(String::new, |(started, ended)| {
             format_duration(ended.saturating_sub(started))
         });
-    let ended = task
+    let ended = end
         .ended
         .map_or_else(String::new, |time| format_age(time, now));
     let _ = write!(
@@ -710,7 +715,7 @@ fn render_finished_task(html: &mut String, task: &BackgroundTask, model: Option<
 impl BackgroundTask {
     /// A failure need not include an explanation.
     fn failed(&self) -> bool {
-        self.status.as_deref() == Some("failed")
+        self.finished.as_ref().and_then(|end| end.status.as_deref()) == Some("failed")
     }
 
     /// Leave the description cell open for progress or a failure.
@@ -851,41 +856,51 @@ fn zoned(time: u64, zone: &TimeZone) -> Option<ZonedDateTime> {
 }
 
 /// Describe a supervisor phase, provider event or tool name in words.
-fn describe_activity(activity: &str) -> String {
+fn describe_activity(activity: &Activity) -> String {
+    use SupervisorEvent as Event;
     let text = match activity {
-        "" | "running" | "continuing" => "Starting a turn",
-        "waiting_for_limit" => "Waiting for the usage limit to reset",
-        "retry" => "Waiting to retry after a failed turn",
-        "stalled" => "Paused because recent turns made no progress",
-        "turn_failed" => "The turn failed",
-        "turn_timeout" => "The turn reached its time limit",
-        "login_required" => "The agent's sign-in has expired",
-        "done" => "Finished",
-        "session started" => "Starting the agent",
-        "turn ended" => "The turn ended",
-        "responding" | "reasoning" | "agent_message" => "Thinking and writing",
-        "Bash" | "command_execution" => "Running a shell command",
-        "Read" => "Reading a file",
-        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "file_change" => "Editing files",
-        "Grep" | "Glob" => "Searching files",
-        "Agent" | "Task" => "Starting a subagent",
-        "WebFetch" | "WebSearch" | "web_search" => "Searching the web",
-        "TodoWrite" | "todo_list" => "Updating its plan",
-        "working" => "Working",
-        tool => return format!("Using {tool}"),
+        Activity::Starting
+        | Activity::Supervisor(Event::Running { .. } | Event::Continuing { .. }) => {
+            "Starting a turn"
+        }
+        Activity::Supervisor(Event::WaitingForLimit { .. }) => {
+            "Waiting for the usage limit to reset"
+        }
+        Activity::Supervisor(Event::Retry { .. }) => "Waiting to retry after a failed turn",
+        Activity::Supervisor(Event::Stalled { .. }) => {
+            "Paused because recent turns made no progress"
+        }
+        Activity::Supervisor(Event::TurnFailed { .. }) => "The turn failed",
+        Activity::Supervisor(Event::TurnTimeout { .. }) => "The turn reached its time limit",
+        Activity::Supervisor(Event::LoginRequired) => "The agent's sign-in has expired",
+        Activity::Supervisor(Event::Done) => "Finished",
+        Activity::SessionStarted => "Starting the agent",
+        Activity::TurnEnded => "The turn ended",
+        Activity::Responding => "Thinking and writing",
+        Activity::Tool(tool) => match tool.as_str() {
+            "reasoning" | "agent_message" => "Thinking and writing",
+            "Bash" | "command_execution" => "Running a shell command",
+            "Read" => "Reading a file",
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "file_change" => "Editing files",
+            "Grep" | "Glob" => "Searching files",
+            "Agent" | "Task" => "Starting a subagent",
+            "WebFetch" | "WebSearch" | "web_search" => "Searching the web",
+            "TodoWrite" | "todo_list" => "Updating its plan",
+            "working" => "Working",
+            tool => return format!("Using {tool}"),
+        },
     };
     text.to_owned()
 }
 
 /// Name a run phase for people.
-fn phase_label(phase: &str) -> &str {
+fn phase_label(phase: Phase) -> &'static str {
     match phase {
-        "running" => "Running",
-        "done" => "Done",
-        "stopped" => "Stopped",
-        "login-required" => "Sign-in required",
-        "exited" => "Exited",
-        other => other,
+        Phase::Running => "Running",
+        Phase::Done => "Done",
+        Phase::Stopped => "Stopped",
+        Phase::LoginRequired => "Sign-in required",
+        Phase::Exited => "Exited",
     }
 }
 

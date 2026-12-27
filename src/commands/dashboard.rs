@@ -4,7 +4,7 @@ mod monitor;
 mod render;
 mod summary;
 use super::CommandError;
-use crate::runs::{self, RunState, Status};
+use crate::runs::{self, Phase, RunState, Status};
 use clap::Args;
 use jiff::tz::TimeZone;
 use monitor::VmMonitor;
@@ -302,7 +302,7 @@ fn render_task(
     cache: &mut TaskCache,
     now: u64,
     zone: &TimeZone,
-) -> Option<String> {
+) -> Option<Phase> {
     let status = Status::read(task);
     let state = RunState::of_task(task);
     let plan = state.as_ref().ok().and_then(|state| state.plan().ok());
@@ -327,7 +327,7 @@ fn render_task(
             return None;
         }
     };
-    let running = phase == Some("running");
+    let running = phase == Some(Phase::Running);
     let progress = runs::read_progress(&task.join("out")).ok().flatten();
     render_state(html, task, status, summary, now, zone);
     let tiles = run_tiles(summary, progress.as_ref(), running, now, zone);
@@ -345,8 +345,8 @@ fn render_task(
     }
     let mut work = String::new();
     let mut side = String::new();
-    if let Some((progress, _)) = &progress {
-        render_progress(&mut work, progress, now, zone);
+    if let Some(progress) = &progress {
+        render_progress(&mut work, &progress.text, now, zone);
     }
     if let Some(summary) = summary {
         if running {
@@ -372,7 +372,7 @@ fn render_task(
         );
     }
     html.push_str("</section>");
-    phase.map(str::to_owned)
+    phase
 }
 
 #[cfg(test)]

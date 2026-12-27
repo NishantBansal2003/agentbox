@@ -136,10 +136,10 @@ fn check_partial_recovery_keeps_defaults() {
 #[test]
 fn check_unknown_agent() {
     let task_fixture = create_task_fixture();
-    let error = manifest_error(task_fixture.path(), "agent = 'other'\nworkspace.path = '.'");
-    assert_eq!(
-        error.to_string(),
-        "expected agent to be 'claude' or 'codex', got \"other\""
+    assert_parse_error(
+        task_fixture.path(),
+        "agent = 'other'\nworkspace.path = '.'",
+        "unknown variant `other`, expected `claude` or `codex`",
     );
 }
 

@@ -1,19 +1,21 @@
 //! Verify dashboard markup, escaping and formatting.
 
+use super::super::monitor::DiskGrowth;
+use super::super::summary::{Subagent, Turn};
 use super::super::tests::*;
 use super::*;
 
 #[test]
 fn page_title_names_a_single_task_or_counts_running_ones() {
     let task = PathBuf::from("/tasks/scan");
-    let running = Some("running".to_owned());
+    let running = Some(Phase::Running);
     for (tasks, phases, expected) in [
         (vec![], vec![], "Agentbox"),
-        (vec![task.clone()], vec![running.clone()], "scan · Running"),
+        (vec![task.clone()], vec![running], "scan · Running"),
         (vec![task.clone()], vec![None], "Agentbox · 0 running"),
         (
             vec![task.clone(), task.clone(), task],
-            vec![running.clone(), Some("done".to_owned()), running],
+            vec![running, Some(Phase::Done), running],
             "Agentbox · 2 running",
         ),
     ] {
@@ -85,15 +87,25 @@ fn render_activity_shows_why_a_turn_failed_before_a_retry() {
 
 #[test]
 fn render_last_turn_alert_starts_at_the_limit() {
-    for (turn, limit, shown) in [
-        (Some(7), Some(8), false),
-        (Some(8), Some(8), true),
-        (Some(8), None, false),
-        (None, Some(8), false),
+    for (turn, shown) in [
+        (
+            Some(Turn {
+                number: 7,
+                limit: 8,
+            }),
+            false,
+        ),
+        (
+            Some(Turn {
+                number: 8,
+                limit: 8,
+            }),
+            true,
+        ),
+        (None, false),
     ] {
         let summary = RunSummary {
             turn,
-            turn_limit: limit,
             ..RunSummary::default()
         };
         let mut html = String::new();
@@ -101,7 +113,7 @@ fn render_last_turn_alert_starts_at_the_limit() {
         assert_eq!(
             html.contains("<b>This is the last allowed turn.</b>"),
             shown,
-            "{turn:?} of {limit:?}"
+            "{turn:?}"
         );
     }
 }
@@ -156,12 +168,20 @@ fn run_tiles_shows_the_session_only_while_working() {
     ] {
         let summary = RunSummary {
             run_started: Some(100),
-            turn: Some(2),
+            turn: Some(Turn {
+                number: 2,
+                limit: 8,
+            }),
             turn_started: Some(3700),
-            retry_at,
+            activity: retry_at.map_or(Activity::Starting, |until| {
+                Activity::Supervisor(SupervisorEvent::Retry { until })
+            }),
             ..RunSummary::default()
         };
-        let progress = ("done".to_owned(), Some(7000));
+        let progress = Progress {
+            text: "done".into(),
+            modified: Some(7000),
+        };
         let tiles = run_tiles(
             Some(&summary),
             Some(&progress),
@@ -181,7 +201,10 @@ fn run_tiles_shows_ages_and_times() {
         turn_started: Some(3700),
         ..RunSummary::default()
     };
-    let progress = ("done".to_owned(), Some(7000));
+    let progress = Progress {
+        text: "done".into(),
+        modified: Some(7000),
+    };
     let tiles = run_tiles(Some(&summary), Some(&progress), true, 7300, &TimeZone::UTC);
     let shown: Vec<_> = tiles
         .iter()
@@ -199,7 +222,10 @@ fn run_tiles_shows_ages_and_times() {
 
 #[test]
 fn run_tiles_skips_what_is_unknown() {
-    let progress = ("done".to_owned(), None);
+    let progress = Progress {
+        text: "done".into(),
+        modified: None,
+    };
     let tiles = run_tiles(None, Some(&progress), true, 100, &TimeZone::UTC);
     assert!(tiles.is_empty());
 }
@@ -207,11 +233,10 @@ fn run_tiles_skips_what_is_unknown() {
 #[test]
 fn turn_tile_counts_the_turns_left() {
     for (turn, limit, value, note) in [
-        (6, Some(8), "6 of 8", "2 more allowed"),
-        (7, Some(8), "7 of 8", "1 more allowed"),
-        (8, Some(8), "8 of 8", "the last allowed turn"),
-        (9, Some(8), "9 of 8", "the last allowed turn"),
-        (3, None, "3", ""),
+        (6, 8, "6 of 8", "2 more allowed"),
+        (7, 8, "7 of 8", "1 more allowed"),
+        (8, 8, "8 of 8", "the last allowed turn"),
+        (9, 8, "9 of 8", "the last allowed turn"),
     ] {
         let tile = turn_tile(turn, limit);
         assert_eq!(
@@ -498,13 +523,13 @@ fn render_header_names_the_task_and_marks_live_output() {
     };
     for (phase, summary, expected) in [
         (
-            Some("running"),
+            Some(Phase::Running),
             Some(&summary),
             "<div class=top><h2>a&lt;b&gt;</h2><span class=\"phase running\">Running</span>\
              <span class=\"live on\">Last output 5 s ago</span></div>",
         ),
         (
-            Some("login-required"),
+            Some(Phase::LoginRequired),
             Some(&summary),
             "<div class=top><h2>a&lt;b&gt;</h2><span class=\"phase login-required\">Sign-in \
              required</span><span class=\"live\">Last output 5 s ago</span></div>",
@@ -569,10 +594,18 @@ fn render_models_prefers_the_models_the_log_names() {
     ] {
         let summary = RunSummary {
             lead_model: Some("m".into()),
-            subagent_models: subagent_models
+            subagents: subagent_models
                 .iter()
                 .enumerate()
-                .map(|(call, &model)| (call.to_string(), model.into()))
+                .map(|(call, &model)| {
+                    (
+                        call.to_string(),
+                        Subagent {
+                            name: None,
+                            model: Some(model.into()),
+                        },
+                    )
+                })
                 .collect(),
             ..RunSummary::default()
         };
@@ -697,7 +730,10 @@ fn render_vm_shows_use_against_the_limits() {
         cpu: Some(0.5),
         memory: Some(2 * 1_073_741_824),
         disk: Some(36 * 1_073_741_824),
-        disk_growth: Some((1_610_612_736, 3600)),
+        disk_growth: Some(DiskGrowth {
+            bytes: 1_610_612_736,
+            seconds: 3600,
+        }),
     };
     let mut html = String::new();
     render_vm(&mut html, &usage, &plan);
@@ -726,7 +762,10 @@ fn render_vm_calls_growth_below_a_tenth_of_a_gib_unchanged() {
     ] {
         let usage = VmUse {
             disk: Some(0),
-            disk_growth: Some((grown, 600)),
+            disk_growth: Some(DiskGrowth {
+                bytes: grown,
+                seconds: 600,
+            }),
             ..VmUse::default()
         };
         let mut html = String::new();
@@ -886,16 +925,25 @@ fn format_time_shows_the_date_of_another_day() {
 #[test]
 fn describe_activity_names_phases_and_tools() {
     for (activity, expected) in [
-        ("", "Starting a turn"),
-        ("waiting_for_limit", "Waiting for the usage limit to reset"),
-        ("stalled", "Paused because recent turns made no progress"),
-        ("responding", "Thinking and writing"),
-        ("Bash", "Running a shell command"),
-        ("command_execution", "Running a shell command"),
-        ("Grep", "Searching files"),
-        ("Skill", "Using Skill"),
+        (Activity::Starting, "Starting a turn"),
+        (
+            Activity::Supervisor(SupervisorEvent::WaitingForLimit { until: 10 }),
+            "Waiting for the usage limit to reset",
+        ),
+        (
+            Activity::Supervisor(SupervisorEvent::Stalled { until: 20 }),
+            "Paused because recent turns made no progress",
+        ),
+        (Activity::Responding, "Thinking and writing"),
+        (Activity::Tool("Bash".into()), "Running a shell command"),
+        (
+            Activity::Tool("command_execution".into()),
+            "Running a shell command",
+        ),
+        (Activity::Tool("Grep".into()), "Searching files"),
+        (Activity::Tool("Skill".into()), "Using Skill"),
     ] {
-        assert_eq!(describe_activity(activity), expected, "{activity:?}");
+        assert_eq!(describe_activity(&activity), expected, "{activity:?}");
     }
 }
 

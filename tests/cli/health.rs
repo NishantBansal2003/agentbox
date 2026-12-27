@@ -93,8 +93,9 @@ fn health_reports_a_blocker_and_latest_supervisor_activity() {
     fs::write(
         task.join(".agentbox-gondolin/run/output.log"),
         concat!(
-            "{\"agentbox\":\"running\"}\n",
+            "{\"agentbox\":\"running\",\"agent\":\"claude\",\"turn\":1,\"turns\":8}\n",
             "{\"agentbox\":\"waiting_for_limit\",\"until\":12345}\n",
+            "[\"done\"]\n",
         ),
     )
     .unwrap();

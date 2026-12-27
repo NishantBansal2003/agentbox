@@ -1,6 +1,9 @@
 //! Fold appended supervisor and provider records into the visible run history.
 
-use crate::runner::{EventKind, LogEvent};
+use crate::runner::events::{
+    Assistant, Decoded, LogEvent, ProviderEvent, ProviderLine, RateLimit, SupervisorEvent, System,
+    TaskKind,
+};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -32,22 +35,14 @@ const LOG_CHECK_BYTES: usize = 64;
 pub struct RunSummary {
     /// Model of the lead agent's latest message, else of its session.
     pub lead_model: Option<String>,
-    /// Model of each subagent's latest message, by the ID of the lead's
-    /// call that started the subagent.
-    pub subagent_models: HashMap<String, String>,
-    /// Latest supervisor phase, provider event or tool name. The page
-    /// describes it in words.
-    pub activity: String,
-    /// Next turn's start reported by the supervisor, in Unix seconds.
-    pub retry_at: Option<u64>,
+    /// Latest supervisor update, provider activity or tool.
+    pub activity: Activity,
     /// Latest usage reported for each provider quota window, by name.
     pub quotas: BTreeMap<String, Quota>,
     /// The last tool calls, oldest first, at most [`TOOL_HISTORY`].
     pub recent_tools: VecDeque<ToolCall>,
-    /// Number of the supervisor's current turn.
-    pub turn: Option<u16>,
-    /// Turns the supervisor may run before it stops, when it reports them.
-    pub turn_limit: Option<u16>,
+    /// Current turn and its configured limit.
+    pub turn: Option<Turn>,
     /// Error of the latest turn when it failed, kept by [`keep_error`].
     pub turn_error: Option<String>,
     /// Latest plain-text line since the turn started, such as a sandbox
@@ -63,14 +58,42 @@ pub struct RunSummary {
     /// Running subagents and background commands, and the last
     /// [`FINISHED_TASKS`] finished ones, in start order.
     pub tasks: Vec<BackgroundTask>,
-    /// Names of the subagents the lead agent started, cut to
-    /// [`AGENT_CHARS`], by the ID of the call that started them. A resumed
-    /// subagent's events still name that call.
-    pub subagents: HashMap<String, String>,
+    /// Name and model by the ID of the lead's first call.
+    pub subagents: HashMap<String, Subagent>,
     /// ID of the lead's call that first started each subagent, by task ID.
     /// A subagent resumed by a later call keeps its task ID, and its events
     /// still name the first call.
     pub subagent_calls: HashMap<String, String>,
+}
+
+/// Current dashboard activity. A tool name cannot be a supervisor state.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub enum Activity {
+    #[default]
+    Starting,
+    Supervisor(SupervisorEvent),
+    SessionStarted,
+    TurnEnded,
+    Responding,
+    Tool(String),
+}
+
+/// Turn numbers supplied together on every start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Turn {
+    /// Current attempt.
+    pub number: u16,
+    /// Maximum number of consecutive attempts.
+    pub limit: u16,
+}
+
+/// A resumed subagent keeps the identity of its first call.
+#[derive(Debug, Default)]
+pub struct Subagent {
+    /// Short description provided by the lead.
+    pub name: Option<String>,
+    /// Latest model reported by this subagent.
+    pub model: Option<String>,
 }
 
 /// Latest report for one provider quota window.
@@ -113,10 +136,14 @@ pub struct BackgroundTask {
     pub progress: Option<String>,
     /// Start time in Unix seconds.
     pub started: Option<u64>,
+    /// Final information once Claude reports completion.
+    pub finished: Option<Finished>,
+}
+
+/// Final state of a completed background task.
+pub struct Finished {
     /// End time in Unix seconds.
     pub ended: Option<u64>,
-    /// Whether Claude reported the task finished.
-    pub finished: bool,
     /// Final state Claude reported, such as `completed`.
     pub status: Option<String>,
     /// Claude's explanation of a failed task, kept by [`keep_error`].
@@ -189,63 +216,86 @@ impl LogSummary {
     }
 }
 
+impl Activity {
+    /// Only a supervisor wait schedules another turn.
+    pub fn retry_at(&self) -> Option<u64> {
+        match self {
+            Self::Supervisor(event) => event.until(),
+            _ => None,
+        }
+    }
+}
+
 impl RunSummary {
     /// Fold a supervisor update or provider event into the run summary.
-    pub fn record_event(&mut self, log_event: &LogEvent) {
-        if let Some(phase) = log_event.supervisor_phase() {
-            phase.clone_into(&mut self.activity);
-            self.retry_at = log_event.until;
-            if phase == "running" {
-                self.turn = log_event.turn;
-                self.turn_limit = log_event.turns;
-                self.turn_error = None;
-                self.sandbox_message = None;
+    pub fn record_event(&mut self, line: &LogEvent) {
+        match line {
+            LogEvent::Supervisor(event) => {
+                self.activity = Activity::Supervisor(*event);
+                if let SupervisorEvent::Running { turn, turns, .. } = *event {
+                    self.turn = Some(Turn {
+                        number: turn,
+                        limit: turns,
+                    });
+                    self.turn_error = None;
+                    self.sandbox_message = None;
+                }
             }
-            return;
+            LogEvent::Provider(provider) => self.record_provider(provider),
+            LogEvent::Other(_) => {}
         }
-        if !log_event.is_provider_event() {
-            return;
-        }
-        if self.run_started.is_none() {
-            self.run_started = log_event.written_at();
-        }
-        match log_event.kind {
-            Some(EventKind::RateLimitEvent) => self.record_quotas(log_event),
-            Some(EventKind::Result | EventKind::TurnCompleted) => {
-                self.turn_error = log_event.turn_error().as_deref().map(keep_error);
-                self.activity = "turn ended".into();
+    }
+
+    fn record_provider(&mut self, provider: &ProviderLine) {
+        let at = provider.written_at();
+        self.run_started = self.run_started.or(at);
+        match &provider.event {
+            ProviderEvent::RateLimitEvent(update) => {
+                if let Some(limit) = update.rate_limit_info.value() {
+                    self.record_quotas(limit);
+                }
             }
-            Some(EventKind::Error | EventKind::TurnFailed) => {
-                self.turn_error = log_event.turn_error().as_deref().map(keep_error);
+            ProviderEvent::Result(_) | ProviderEvent::TurnCompleted => {
+                self.turn_error = provider.turn_error().as_deref().map(keep_error);
+                self.activity = Activity::TurnEnded;
             }
-            Some(EventKind::System | EventKind::ThreadStarted) if log_event.is_session_start() => {
-                if let Some(model) = &log_event.model {
+            ProviderEvent::Error(_) | ProviderEvent::TurnFailed(_) => {
+                self.turn_error = provider.turn_error().as_deref().map(keep_error);
+            }
+            ProviderEvent::System(Decoded::Valid(System::Init(session)))
+            | ProviderEvent::ThreadStarted(session) => {
+                if let Some(model) = session.model.value() {
                     self.lead_model = Some(model.clone());
                 }
-                self.activity = "session started".into();
-                self.turn_started = log_event.written_at();
+                self.activity = Activity::SessionStarted;
+                self.turn_started = at;
             }
-            Some(EventKind::System) => self.record_task(log_event),
-            Some(EventKind::ItemStarted) => {
-                let item = log_event.item_type().unwrap_or("working");
-                item.clone_into(&mut self.activity);
-                self.record_tool_call(ToolCall {
-                    agent: "lead".into(),
-                    tool: item.to_owned(),
-                    id: None,
-                    command: None,
-                    at: None,
-                    error: None,
-                });
+            ProviderEvent::System(Decoded::Valid(task)) => self.record_task(task, at),
+            ProviderEvent::ItemStarted(item) | ProviderEvent::ItemCompleted(item) => {
+                let tool = item
+                    .item
+                    .value()
+                    .and_then(|item| item.kind.text())
+                    .unwrap_or("working");
+                self.activity = Activity::Tool(tool.into());
+                // A completed item was already listed when it started.
+                if matches!(provider.event, ProviderEvent::ItemStarted(_)) {
+                    self.record_tool_call(ToolCall {
+                        agent: "lead".into(),
+                        tool: tool.into(),
+                        id: None,
+                        command: None,
+                        at: None,
+                        error: None,
+                    });
+                }
             }
-            Some(EventKind::ItemCompleted) => {
-                // The start already added this call to the history.
-                self.activity = log_event.item_type().unwrap_or("working").into();
-            }
-            Some(EventKind::Assistant) => self.record_assistant(log_event),
-            Some(EventKind::User) => {
-                for (id, output) in log_event.tool_errors() {
-                    self.record_tool_error(id, &output);
+            ProviderEvent::Assistant(message) => self.record_assistant(message, at),
+            ProviderEvent::User(message) => {
+                for result in message.failures() {
+                    if let Some(id) = result.tool_use_id.text() {
+                        self.record_tool_error(id, &result.output());
+                    }
                 }
             }
             _ => {}
@@ -253,35 +303,33 @@ impl RunSummary {
     }
 
     /// Track the assistant's model even when its message has no tool call.
-    fn record_assistant(&mut self, event: &LogEvent) {
-        let parent = event.parent_tool_use_id();
-        if let Some(model) = event.assistant_model() {
+    fn record_assistant(&mut self, event: &Assistant, at: Option<u64>) {
+        let parent = event.parent_tool_use_id.text();
+        if let Some(model) = event.model() {
             if let Some(parent) = parent {
-                self.subagent_models
-                    .insert(parent.to_owned(), model.to_owned());
+                self.subagents.entry(parent.into()).or_default().model = Some(model.into());
             } else {
-                self.lead_model = Some(model.to_owned());
+                self.lead_model = Some(model.into());
             }
         }
-        let Some(tool) = event.assistant_tool() else {
-            self.activity = "responding".into();
-            return;
-        };
-        tool.clone_into(&mut self.activity);
-        let id = event.assistant_tool_id();
-        let command = event.assistant_tool_command();
+        self.activity = Activity::Responding;
+        let Some(call) = event.first() else { return };
+        let Some(tool) = call.name.text() else { return };
+        self.activity = Activity::Tool(tool.into());
+        let id = call.id.text();
+        let command = call.command();
         if parent.is_none()
             && matches!(tool, "Agent" | "Task")
             && let (Some(id), Some(name)) = (id, command)
         {
-            self.subagents.insert(id.to_owned(), cut(name, AGENT_CHARS));
+            self.subagents.entry(id.into()).or_default().name = Some(cut(name, AGENT_CHARS));
         }
         self.record_tool_call(ToolCall {
             agent: self.agent_name(parent),
-            tool: tool.to_owned(),
+            tool: tool.into(),
             id: id.map(str::to_owned),
             command: command.map(|text| cut(text, COMMAND_CHARS)),
-            at: event.written_at(),
+            at,
             error: None,
         });
     }
@@ -301,68 +349,93 @@ impl RunSummary {
 
     /// Remember the latest usage and reset time of each quota window. A
     /// report without usage keeps the usage reported before it.
-    fn record_quotas(&mut self, log_event: &LogEvent) {
-        let Some(rate_limit) = &log_event.rate_limit_info else {
-            return;
-        };
-        for (window, used, reset) in rate_limit.windows() {
-            let quota = self.quotas.entry(window.to_owned()).or_default();
-            quota.used = used.or(quota.used);
-            quota.reset = reset.or(quota.reset);
+    fn record_quotas(&mut self, limit: &RateLimit) {
+        if let Some(windows) = limit.windows.value() {
+            for (name, window) in windows {
+                let Some(window) = window.value() else {
+                    continue;
+                };
+                let quota = self.quotas.entry(name.clone()).or_default();
+                quota.used = window.utilization.value().copied().or(quota.used);
+                quota.reset = window.reset.seconds().or(quota.reset);
+            }
+        } else {
+            let name = limit.window.text().unwrap_or("quota");
+            let quota = self.quotas.entry(name.into()).or_default();
+            quota.reset = limit.reset.seconds().or(quota.reset);
         }
     }
 
-    /// Track a subagent or background command that Claude starts, reports
-    /// on or finishes, keeping at most [`FINISHED_TASKS`] finished ones.
-    /// Other tasks, such as foreground commands, are ignored.
-    fn record_task(&mut self, log_event: &LogEvent) {
-        if let Some((id, kind, description)) = log_event.task_started() {
-            let subagent = match kind {
-                "local_agent" => true,
-                "local_bash" => false,
-                _ => return,
-            };
-            let call = log_event.task_tool_use_id().map(|call| {
-                self.subagent_calls
-                    .entry(id.to_owned())
-                    .or_insert_with(|| call.to_owned())
-                    .clone()
-            });
-            self.tasks.push(BackgroundTask {
-                id: id.to_owned(),
-                subagent,
-                call,
-                description: description.map(|text| cut(text, COMMAND_CHARS)),
-                progress: None,
-                started: log_event.written_at(),
-                ended: None,
-                finished: false,
-                status: None,
-                failure: None,
-            });
-            return;
-        }
-        // A resumed task reuses its ID. Keep the earlier run intact.
-        if let Some((id, progress)) = log_event.task_progress() {
-            if let Some(task) = self.tasks.iter_mut().rfind(|task| task.id == id) {
-                task.progress = progress.map(|text| cut(text, LINE_CHARS));
+    /// Resumed tasks reuse the ID and keep the first call as their parent.
+    fn record_task(&mut self, event: &System, at: Option<u64>) {
+        match event {
+            System::TaskStarted(start) => {
+                let (Some(id), Some(kind)) = (start.task_id.value(), start.task_type.value())
+                else {
+                    return;
+                };
+                let call = start.tool_use_id.value().map(|call| {
+                    self.subagent_calls
+                        .entry(id.clone())
+                        .or_insert_with(|| call.clone())
+                        .clone()
+                });
+                self.tasks.push(BackgroundTask {
+                    id: id.clone(),
+                    subagent: *kind == TaskKind::LocalAgent,
+                    call,
+                    description: start
+                        .description
+                        .text()
+                        .map(|text| cut(text, COMMAND_CHARS)),
+                    progress: None,
+                    started: at,
+                    finished: None,
+                });
             }
-            return;
+            System::TaskProgress(progress) => {
+                if let Some(task) = self.latest_task(progress.task_id.text()) {
+                    task.progress = progress
+                        .description
+                        .text()
+                        .map(|text| cut(text, LINE_CHARS));
+                }
+            }
+            System::TaskNotification(end) => {
+                let Some(task) = self.latest_task(end.task_id.text()) else {
+                    return;
+                };
+                let status = end.status.text();
+                task.finished = Some(Finished {
+                    ended: at,
+                    status: status.map(str::to_owned),
+                    failure: end
+                        .summary
+                        .text()
+                        .filter(|_| status == Some("failed"))
+                        .map(keep_error),
+                });
+                self.trim_finished();
+            }
+            _ => {}
         }
-        let Some((id, status, summary)) = log_event.task_finished() else {
-            return;
-        };
-        let Some(task) = self.tasks.iter_mut().rfind(|task| task.id == id) else {
-            return;
-        };
-        task.finished = true;
-        task.ended = log_event.written_at();
-        task.status = status.map(str::to_owned);
-        task.failure = summary.filter(|_| status == Some("failed")).map(keep_error);
-        let finished = self.tasks.iter().filter(|task| task.finished).count();
+    }
+
+    fn latest_task(&mut self, id: Option<&str>) -> Option<&mut BackgroundTask> {
+        let id = id?;
+        self.tasks.iter_mut().rfind(|task| task.id == id)
+    }
+
+    /// Drop the oldest finished tasks, keeping all running tasks.
+    fn trim_finished(&mut self) {
+        let finished = self
+            .tasks
+            .iter()
+            .filter(|task| task.finished.is_some())
+            .count();
         let mut extra = finished.saturating_sub(FINISHED_TASKS);
         self.tasks.retain(|task| {
-            let drop = task.finished && extra > 0;
+            let drop = task.finished.is_some() && extra > 0;
             extra -= usize::from(drop);
             !drop
         });
@@ -377,7 +450,7 @@ impl RunSummary {
         };
         self.subagents
             .get(parent)
-            .cloned()
+            .and_then(|agent| agent.name.clone())
             .unwrap_or_else(|| "subagent".into())
     }
 
@@ -405,8 +478,7 @@ impl RunSummary {
 
     /// Return the model of a subagent's latest message.
     pub fn task_model(&self, task: &BackgroundTask) -> Option<&str> {
-        let model = self.subagent_models.get(task.call.as_deref()?)?;
-        Some(model.as_str())
+        self.subagents.get(task.call.as_deref()?)?.model.as_deref()
     }
 
     /// Return the newest tool calls, newest first, at most [`RECENT_TOOLS`]
