@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
 const SESSION: &str = "b0043530-ee60-4cd2-9d06-871d2be1b637";
-const FRESH: &[&str] = &["__supervise", "1", "5", "fresh", "prompt", "claude"];
+const FRESH: &[&str] = &["__supervise", "1", "5", "prompt", "claude"];
 const RUNNING: &str = "{\"agentbox\":\"running\",\"agent\":\"claude\",\"turn\":1,\"turns\":1}\n";
 const NOTE: &str = "You are running inside an Agentbox virtual \
 machine. HTTPS connections pass through a proxy whose certificate authority \
@@ -23,6 +23,28 @@ Before creating DONE, review $AGENTBOX_OUT, add missing results, keep every \
 file the results refer to and remove leftover working files. Follow any \
 file locations specified in the task prompt.";
 
+const CLAUDE_START: &[&str] = &[
+    "-p",
+    "--dangerously-skip-permissions",
+    "--setting-sources",
+    "",
+    "--strict-mcp-config",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+];
+const CODEX_START: &[&str] = &[
+    "exec",
+    "-c",
+    "forced_login_method=chatgpt",
+    "-c",
+    "cli_auth_credentials_store=file",
+    "--ignore-user-config",
+    "--skip-git-repo-check",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--json",
+    "-",
+];
 const CLAUDE_RESUME: &[&str] = &[
     "-p",
     "--dangerously-skip-permissions",
@@ -84,6 +106,7 @@ fn supervise_accepts_subscription_despite_nonzero_status() {
     root.expect(&auth);
     let turn = root.expect(&Step::new("claude", Action::Done, 0));
     let mut command = root.command(FRESH);
+    command.env_remove("HOME");
     let removed = [
         "OPENAI_API_KEY",
         "CODEX_API_KEY",
@@ -107,7 +130,10 @@ fn supervise_accepts_subscription_despite_nonzero_status() {
         format!("{RUNNING}{{\"agentbox\":\"done\"}}\n").as_bytes()
     );
     assert_eq!(output.stderr, auth.stderr);
-    assert_eq!(root.call(turn).argv, ["--append-system-prompt", NOTE]);
+    assert_eq!(
+        root.call(turn).argv,
+        [&["--append-system-prompt", NOTE][..], CLAUDE_START].concat()
+    );
     for index in [0, turn] {
         let env = root.call(index).env;
         for key in removed {
@@ -136,7 +162,7 @@ fn supervise_missing_codex_names_the_program() {
     let root = Sandbox::new();
     fs::remove_file(root.path().join("bin/codex")).unwrap();
     fs::write(root.path().join("prompt"), "task").unwrap();
-    let output = root.run(&["__supervise", "1", "5", "fresh", "prompt", "codex"]);
+    let output = root.run(&["__supervise", "1", "5", "prompt", "codex"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, RUNNING.replace("claude", "codex").as_bytes());
     assert_eq!(output.stderr, b"ERROR [agentbox] recovery failed: cannot start codex: No such file or directory (os error 2)\n");
@@ -190,27 +216,48 @@ fn supervise_auth_event_write_failure() {
 fn supervise_invalid_arguments() {
     // Reject malformed settings before opening files or launching an agent.
     let root = Sandbox::new();
-    let invalid: &[&[&str]] = &[
-        &[][..],
-        &["1", "5", "fresh", "prompt"],
-        &["0", "5", "fresh", "prompt", "claude"],
-        &["65536", "5", "fresh", "prompt", "claude"],
-        &["1", "4294967296", "fresh", "prompt", "claude"],
-        &["1", "0", "fresh", "prompt", "claude"],
-        &["1", "5", "bad", "prompt", "claude"],
-        &["1", "5", "Resume", "prompt", "claude"],
-        &["1", "5", "fresh", "prompt", "other"],
-        &["1", "5", "fresh", "prompt", "CLAUDE"],
+    let invalid: &[(&[&str], &str)] = &[
+        (&[], "the following required arguments were not provided:"),
+        (
+            &["1", "5", "prompt"],
+            "the following required arguments were not provided:",
+        ),
+        (
+            &["0", "5", "prompt", "claude"],
+            "invalid value '0' for '<ATTEMPTS>'",
+        ),
+        (
+            &["65536", "5", "prompt", "claude"],
+            "invalid value '65536' for '<ATTEMPTS>'",
+        ),
+        (
+            &["1", "4294967296", "prompt", "claude"],
+            "invalid value '4294967296' for '<TIMEOUT_SECONDS>'",
+        ),
+        (
+            &["1", "0", "prompt", "claude"],
+            "invalid value '0' for '<TIMEOUT_SECONDS>'",
+        ),
+        (
+            &["1", "5", "prompt", "claude", "-p"],
+            "unexpected argument '-p'",
+        ),
+        (
+            &["1", "5", "prompt", "other"],
+            "invalid value 'other' for '<AGENT>'",
+        ),
+        (
+            &["1", "5", "prompt", "CLAUDE"],
+            "invalid value 'CLAUDE' for '<AGENT>'",
+        ),
     ];
-    let mut malformed = ["1", "5", "fresh", "prompt", "claude"]
-        .map(OsStr::new)
-        .to_vec();
+    let mut malformed = ["1", "5", "prompt"].map(OsStr::new).to_vec();
     malformed.push(OsStr::from_bytes(b"\xff"));
     let invalid = invalid
         .iter()
-        .map(|args| args.iter().map(OsStr::new).collect::<Vec<_>>())
-        .chain([malformed]);
-    for args in invalid {
+        .map(|(args, reason)| (args.iter().map(OsStr::new).collect::<Vec<_>>(), *reason))
+        .chain([(malformed, "invalid value '�' for '<AGENT>'")]);
+    for (args, reason) in invalid {
         let output = root
             .command(&[])
             .env("HOME", root.path().join("home"))
@@ -218,9 +265,12 @@ fn supervise_invalid_arguments() {
             .args(&args)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{args:?}");
-        assert_eq!(
-            output.stderr, b"ERROR [agentbox] invalid recovery arguments\n",
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(output.stdout, b"", "{args:?}");
+        assert!(
+            output
+                .stderr
+                .starts_with(format!("error: {reason}").as_bytes()),
             "{args:?}"
         );
         assert!(!root.path().join("home").exists(), "{args:?}");
@@ -230,17 +280,16 @@ fn supervise_invalid_arguments() {
 
 #[test]
 fn supervise_missing_environment() {
-    for key in ["HOME", "AGENTBOX_OUT"] {
-        let root = Sandbox::new();
-        let output = root.command(FRESH).env_remove(key).output().unwrap();
-        assert_eq!(output.status.code(), Some(1), "{key}");
-        assert_eq!(output.stdout, b"", "{key}");
-        assert_eq!(
-            output.stderr, b"ERROR [agentbox] invalid recovery arguments\n",
-            "{key}"
-        );
-        assert!(!root.path().join("out").exists(), "{key}");
-    }
+    let root = Sandbox::new();
+    let output = root
+        .command(FRESH)
+        .env_remove("AGENTBOX_OUT")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert_eq!(output.stderr, b"ERROR [agentbox] missing AGENTBOX_OUT\n");
+    assert!(!root.path().join("out").exists());
 }
 
 #[test]
@@ -293,12 +342,8 @@ fn supervise_applies_optional_model_and_effort() {
     let dir = root.path();
     fs::write(dir.join("prompt"), "test\n").unwrap();
     for (agent, flags, effort_arg) in [
-        ("claude", &["-p"][..], "--effort=high"),
-        (
-            "codex",
-            &["exec", "--json", "-"][..],
-            "-c model_reasoning_effort=high",
-        ),
+        ("claude", CLAUDE_START, "--effort=high"),
+        ("codex", CODEX_START, "-c model_reasoning_effort=high"),
     ] {
         let state = serde_json::to_vec(&SavedSession {
             session: SESSION,
@@ -314,15 +359,17 @@ fn supervise_applies_optional_model_and_effort() {
             ("fresh", "", ""),
         ] {
             let index = expect_turn(&root, &Step::new(agent, Action::Options, 0));
-            let output = root
-                .command(&[])
-                .env("HOME", root.path().join("home"))
-                .env("AGENTBOX_MODEL", model)
-                .env("AGENTBOX_EFFORT", effort)
-                .args(["__supervise", "1", "5", mode, "prompt", agent])
-                .args(flags)
-                .output()
-                .unwrap();
+            let mut command = root.command(&["__supervise", "1", "5", "prompt", agent]);
+            if mode == "resume" {
+                command.arg("--resume-session");
+            }
+            if !model.is_empty() {
+                command.env("AGENTBOX_MODEL", model);
+            }
+            if !effort.is_empty() {
+                command.env("AGENTBOX_EFFORT", effort);
+            }
+            let output = command.output().unwrap();
             assert_eq!(output.status.code(), Some(75), "{agent} {mode}: {output:?}");
             let call = root.call(index);
             let codex_note = format!("developer_instructions=\"{NOTE}\"");
@@ -347,8 +394,16 @@ fn supervise_applies_optional_model_and_effort() {
                 expected.push('\n');
             }
             assert_eq!(call.argv, argv, "{agent} {mode} {model} {effort}");
-            assert_eq!(call.env["AGENTBOX_MODEL"], model, "{agent} {mode}");
-            assert_eq!(call.env["AGENTBOX_EFFORT"], effort, "{agent} {mode}");
+            assert_eq!(
+                call.env.get("AGENTBOX_MODEL").map(String::as_str),
+                (!model.is_empty()).then_some(model),
+                "{agent} {mode}"
+            );
+            assert_eq!(
+                call.env.get("AGENTBOX_EFFORT").map(String::as_str),
+                (!effort.is_empty()).then_some(effort),
+                "{agent} {mode}"
+            );
             assert_eq!(output.stderr, expected.as_bytes(), "{agent} {mode}");
         }
     }
@@ -360,16 +415,16 @@ fn supervise_passes_environment_note() {
     let dir = root.path();
     fs::write(dir.join("prompt"), "test\n").unwrap();
     for (agent, flags, note_flag) in [
-        ("claude", &["-p"][..], "--append-system-prompt"),
-        ("codex", &["exec", "--json", "-"][..], "-c"),
+        ("claude", CLAUDE_START, "--append-system-prompt"),
+        ("codex", CODEX_START, "-c"),
     ] {
         for mode in ["fresh", "resume"] {
             let index = expect_turn(&root, &Step::new(agent, Action::Note, 0));
             let output = root
                 .command(&[])
                 .env("HOME", root.path().join("home"))
-                .args(["__supervise", "1", "5", mode, "prompt", agent])
-                .args(flags)
+                .args(["__supervise", "1", "5", "prompt", agent])
+                .args((mode == "resume").then_some("--resume-session"))
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(75), "{agent} {mode}");
@@ -429,12 +484,19 @@ fn supervise_recovers_session_from_checkpoint() {
         let output = root
             .command(&[])
             .env("HOME", root.path().join("home"))
-            .args(["__supervise", "1", "5", "resume", "prompt", "claude", "-p"])
+            .args([
+                "__supervise",
+                "1",
+                "5",
+                "prompt",
+                "claude",
+                "--resume-session",
+            ])
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let flags = if args.is_empty() {
-            &["-p"][..]
+            CLAUDE_START
         } else {
             CLAUDE_RESUME
         };
@@ -444,7 +506,7 @@ fn supervise_recovers_session_from_checkpoint() {
             "{state}"
         );
         assert_eq!(output.stderr, format!("{args}\n").as_bytes());
-        assert!(dir.join("home").is_dir());
+        assert!(!dir.join("home").exists());
         fs::remove_file(dir.join("out/DONE")).unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
         let lines: Vec<_> = stdout.lines().collect();
@@ -471,14 +533,10 @@ fn supervise_saves_session_and_streams_literal_bytes() {
     step.stdout = include_bytes!("../fixtures/claude-session-init.jsonl").to_vec();
     step.stdout.extend_from_slice(b"\xffnot JSON");
     let index = expect_turn(&root, &step);
-    let output = root
-        .command(FRESH)
-        .args(["--help", "", "--json"])
-        .output()
-        .unwrap();
+    let output = root.run(FRESH);
     assert_eq!(
         root.call(index).argv,
-        ["--append-system-prompt", NOTE, "--help", "", "--json"]
+        [&["--append-system-prompt", NOTE][..], CLAUDE_START].concat()
     );
     assert_eq!(output.status.code(), Some(75));
     assert_eq!(output.stdout, [RUNNING.as_bytes(), &step.stdout].concat());
@@ -519,7 +577,7 @@ fn supervise_classifies_only_the_diagnostic_tail() {
         let output = root.run(FRESH);
         assert_eq!(
             root.call(index).argv,
-            ["--append-system-prompt", NOTE],
+            [&["--append-system-prompt", NOTE][..], CLAUDE_START].concat(),
             "{extra}"
         );
         assert_eq!(output.status.code(), Some(code), "{extra}");
@@ -539,8 +597,11 @@ fn supervise_reports_turn_timeout() {
     let index = expect_turn(&root, &Step::new("claude", Action::Timeout, 0));
     fs::write(dir.join("prompt"), "task").unwrap();
     let started = Instant::now();
-    let output = root.run(&["__supervise", "1", "1", "fresh", "prompt", "claude"]);
-    assert_eq!(root.call(index).argv, ["--append-system-prompt", NOTE]);
+    let output = root.run(&["__supervise", "1", "1", "prompt", "claude"]);
+    assert_eq!(
+        root.call(index).argv,
+        [&["--append-system-prompt", NOTE][..], CLAUDE_START].concat()
+    );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     let event: StatusEvent = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
@@ -564,7 +625,10 @@ fn supervise_incomplete_run() {
     let index = expect_turn(&root, &Step::new("claude", Action::Output, 0));
     fs::write(dir.join("prompt"), "task").unwrap();
     let output = root.run(FRESH);
-    assert_eq!(root.call(index).argv, ["--append-system-prompt", NOTE]);
+    assert_eq!(
+        root.call(index).argv,
+        [&["--append-system-prompt", NOTE][..], CLAUDE_START].concat()
+    );
     assert_eq!(output.status.code(), Some(75), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
 }

@@ -1,7 +1,9 @@
 //! Exercise cleanup through the CLI and the isolated Node fake.
 
+use super::exec::{PATH, sandbox};
 use super::runs::{assert_success, fixture};
 use crate::common::{Action, Sandbox, Step};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Write;
@@ -287,7 +289,23 @@ fn clean_all_disks_and_retain_results() {
     assert!(result.status.success(), "{result:?}");
     for (i, disk) in ["a.ext4", "z.ext4"].iter().enumerate() {
         let call = home.call(i);
-        assert!(call.argv[4].contains(state.join(disk).to_str().unwrap()));
+        let mut options = sandbox(root);
+        options["memory"] = json!("1G");
+        assert_eq!(
+            call.bridge,
+            json!({
+                "sdk":root.join("sdk.mjs"), "sandbox":options, "terminal":false,
+                "stop_marker":null, "env":{"PATH":PATH},
+                "mounts":[{"path":"/control","source":call.cwd.join("control"),"kind":"read-only"}],
+                "command":["/data/control/agentbox","__guest-setup",r#"{"mode":"login"}"#,"--",
+                    "/data/control/agentbox","__guest-logout"],
+                "logout":{"disk":state.join(disk),"targets":[
+                    {"provider":"claude","method":"POST","host":"platform.claude.com","path":"/v1/oauth/token/revoke"},
+                    {"provider":"codex","method":"POST","host":"auth.openai.com","path":"/oauth/revoke"}
+                ]}
+            }),
+            "{disk}"
+        );
         assert_eq!(call.stdin, b"");
         assert!(!call.cwd.exists());
     }
@@ -334,7 +352,10 @@ fn clean_interrupt_after_first_report_keeps_both_disks() {
     let index = home.expect(&first);
     let result = home.run(CLEAN);
     assert_eq!(result.status.signal(), Some(2), "{result:?}");
-    assert!(home.call(index).argv[4].contains(state.join("a.ext4").to_str().unwrap()));
+    assert_eq!(
+        home.call(index).bridge["logout"]["disk"],
+        json!(state.join("a.ext4"))
+    );
     assert_eq!(fs::read(state.join("a.ext4")).unwrap(), b"disk");
     assert_eq!(fs::read(state.join("b.ext4")).unwrap(), b"second");
 }
@@ -599,6 +620,16 @@ fn clean_stops_if_registry_cannot_be_removed() {
     );
     fs::remove_dir(record).unwrap();
     assert!(home.run(CLEAN).status.success());
+}
+
+#[test]
+fn clean_hidden_helper_rejects_an_unknown_provider() {
+    let result = fixture().run(&["__guest-logout", "other"]);
+    assert_eq!(result.status.code(), Some(2));
+    assert_eq!(
+        result.stderr,
+        b"error: invalid value 'other' for '<PROVIDER>'\n  [possible values: claude, codex]\n"
+    );
 }
 
 #[test]

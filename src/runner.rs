@@ -3,12 +3,12 @@
 use self::checkpoint::Checkpoint;
 use self::events::{Outcome, SupervisorEvent};
 use crate::agent::Agent;
+use crate::commands::SuperviseArgs;
 use fs_err::{self as fs, File};
 use serde::Deserialize;
 use std::env;
-use std::ffi::OsString;
 use std::io::{self, Write};
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -30,9 +30,9 @@ pub const DONE: &str = "DONE";
 /// Failures that prevent the supervisor from returning a task exit status.
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
-    /// The guest invocation supplied invalid or incomplete supervisor settings.
-    #[error("invalid recovery arguments")]
-    Arguments,
+    /// The guest has no output directory configured.
+    #[error("missing AGENTBOX_OUT")]
+    MissingOutput,
     /// A run file, provider process or output stream failed.
     #[error("recovery failed: {0}")]
     Io(#[from] io::Error),
@@ -49,8 +49,6 @@ struct AuthStatus {
 struct Runner {
     /// Provider CLI that runs each turn.
     agent: Agent,
-    /// Provider flags used when starting a fresh conversation.
-    args: Vec<String>,
     /// Optional provider model override.
     model: Option<String>,
     /// Optional provider reasoning effort override.
@@ -64,18 +62,9 @@ struct Runner {
     /// Wall-clock limit applied to each provider process group.
     timeout: Duration,
     /// Whether the next turn may reuse a saved conversation.
-    mode: SessionMode,
+    resume_session: bool,
     /// Clock returning Unix seconds for retry and quota deadlines.
     now: fn() -> u64,
-}
-
-/// How recovery turns handle a recorded session.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SessionMode {
-    /// Start a new conversation on each turn.
-    Fresh,
-    /// Continue the recorded conversation when available.
-    Resume,
 }
 
 /// Retry state for consecutive failures or short turns without progress.
@@ -96,16 +85,26 @@ struct Backoff {
 /// # Panics
 ///
 /// Panics if a provider worker panics or a piped stream is missing.
-pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
-    let runner = Runner::from_environment(args)?;
-    let home = env::var_os("HOME").ok_or(RunnerError::Arguments)?;
+pub fn supervise(args: SuperviseArgs) -> Result<u8, RunnerError> {
+    let runner = Runner {
+        agent: args.agent,
+        prompt: args.prompt,
+        attempts: args.attempts,
+        timeout: Duration::from_secs(args.timeout_seconds.get().into()),
+        resume_session: args.resume_session,
+        model: env::var("AGENTBOX_MODEL").ok(),
+        effort: env::var("AGENTBOX_EFFORT").ok(),
+        output_dir: env::var_os("AGENTBOX_OUT")
+            .ok_or(RunnerError::MissingOutput)?
+            .into(),
+        now: || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
+    };
     if runner.output_dir.join(DONE).is_file() {
         return Ok(0);
     }
     if matches!(runner.agent, Agent::Claude) && !claude_signed_in() {
         return Ok(login_required(io::stdout().lock())?);
     }
-    fs::create_dir_all(home)?;
     Ok(runner.run_turns(
         || runner.agent.command(),
         |delay| thread::sleep(Duration::from_secs(delay)),
@@ -141,53 +140,6 @@ fn login_required(output: impl Write) -> io::Result<u8> {
 }
 
 impl Runner {
-    /// Read the supervisor settings from the internal command and guest
-    /// environment.
-    ///
-    /// # Errors
-    ///
-    /// Rejects invalid arguments or a missing output directory setting.
-    fn from_environment(args: &[OsString]) -> Result<Self, RunnerError> {
-        let decoded_args = args
-            .iter()
-            .map(|arg| arg.to_str().ok_or(RunnerError::Arguments))
-            .collect::<Result<Vec<_>, _>>()?;
-        // The fixed prefix belongs to Agentbox. Forward the remaining flags to
-        // the provider when starting a fresh turn.
-        let [
-            attempt_limit,
-            turn_timeout,
-            session_mode,
-            prompt_path,
-            provider,
-            provider_flags @ ..,
-        ] = decoded_args.as_slice()
-        else {
-            return Err(RunnerError::Arguments);
-        };
-        let agent = Agent::parse(provider).ok_or(RunnerError::Arguments)?;
-        let mode = SessionMode::parse(session_mode).ok_or(RunnerError::Arguments)?;
-        let attempts = attempt_limit.parse().map_err(|_| RunnerError::Arguments)?;
-        let seconds: NonZeroU32 = turn_timeout.parse().map_err(|_| RunnerError::Arguments)?;
-        let output_dir = env::var_os("AGENTBOX_OUT").ok_or(RunnerError::Arguments)?;
-        let nonempty_env = |key: &str| env::var(key).ok().filter(|value| !value.is_empty());
-        Ok(Self {
-            agent,
-            args: provider_flags
-                .iter()
-                .map(|flag| String::from(*flag))
-                .collect(),
-            model: nonempty_env("AGENTBOX_MODEL"),
-            effort: nonempty_env("AGENTBOX_EFFORT"),
-            prompt: prompt_path.into(),
-            output_dir: output_dir.into(),
-            attempts,
-            timeout: Duration::from_secs(seconds.get().into()),
-            mode,
-            now: || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
-        })
-    }
-
     /// Run turns until DONE, a login failure or `attempts` turns in a row
     /// without a PROGRESS.md update.
     ///
@@ -294,13 +246,12 @@ impl Runner {
     ) -> io::Result<Command> {
         provider_command.env("AGENTBOX_OUT", &self.output_dir);
         self.agent.apply_environment_note(&mut provider_command);
-        match (self.mode, checkpoint.session_id()) {
-            (SessionMode::Resume, Some(session_id)) => {
-                self.agent.resume(&mut provider_command, session_id);
-            }
-            _ => {
-                provider_command.args(&self.args);
-            }
+        if self.resume_session
+            && let Some(session_id) = checkpoint.session_id()
+        {
+            self.agent.resume(&mut provider_command, session_id);
+        } else {
+            provider_command.args(self.agent.start_args());
         }
         if let Some(model) = &self.model {
             provider_command.arg(format!("--model={model}"));
@@ -310,23 +261,6 @@ impl Runner {
         }
         provider_command.stdin(File::open(&self.prompt)?.into_file());
         Ok(provider_command)
-    }
-}
-
-impl SessionMode {
-    /// Read the session mode passed by the guest entry point.
-    fn parse(value: &str) -> Option<Self> {
-        [Self::Fresh, Self::Resume]
-            .into_iter()
-            .find(|mode| mode.as_str() == value)
-    }
-
-    /// Encode the session mode for the internal guest command.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Fresh => "fresh",
-            Self::Resume => "resume",
-        }
     }
 }
 

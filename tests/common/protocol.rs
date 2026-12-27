@@ -16,8 +16,6 @@ pub enum Action {
     InterruptAfterReport,
     /// Replace a locked disk guard before the final scan.
     ReplaceLock,
-    /// Echo the Node request.
-    Request,
     /// Wait for the worker stop marker.
     Worker,
     /// Terminate by signal.
@@ -68,6 +66,8 @@ pub struct Call {
     pub program: String,
     /// Arguments without argv[0].
     pub argv: Vec<String>,
+    /// Contents of bridge.json for Node, null for other programs.
+    pub bridge: serde_json::Value,
     /// Working directory.
     pub cwd: PathBuf,
     /// Environment visible to the fake.

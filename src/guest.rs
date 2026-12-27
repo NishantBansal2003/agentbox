@@ -1,6 +1,6 @@
 //! Build the guest entry point and its environment from a host launch plan.
 
-use crate::vm::Request;
+use crate::vm::{Logout, Request};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,6 +10,18 @@ pub const SETUP: &str = "__guest-setup";
 /// Provider logout inside the isolated subscription home.
 pub const LOGOUT: &str = "__guest-logout";
 
+/// Writable task output.
+pub const OUT: &str = "/data/out";
+/// Read-only reference shares.
+pub const REFS: &str = "/data/refs";
+/// Copy-mode seed.
+pub const SOURCE: &str = "/data/source";
+/// Host-mode checkout.
+pub const PROJECT: &str = "/data/project";
+/// Stable background paths.
+pub const WORKSPACE: &str = "/workspace";
+/// Supervisor prompt on the control share.
+pub const PROMPT: &str = "/data/control/PROMPT.md";
 /// Executable on the read-only control share.
 pub const BINARY: &str = "/data/control/agentbox";
 /// Persistent subscription home shared by login and background work.
@@ -72,12 +84,31 @@ pub enum Workspace {
 /// Private inputs for the SDK. These never enter the saved launch plan.
 #[derive(Serialize)]
 pub struct Launch {
-    control: PathBuf,
+    sdk: PathBuf,
+    mounts: Vec<Mount>,
+    stop_marker: Option<PathBuf>,
+    terminal: bool,
+    logout: Option<Logout>,
     command: Vec<String>,
     env: BTreeMap<String, String>,
     sandbox: Sandbox,
     #[serde(skip_serializing_if = "Option::is_none")]
     rootfs: Option<RootFs>,
+}
+
+#[derive(Serialize)]
+struct Mount {
+    path: String,
+    source: PathBuf,
+    kind: MountKind,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum MountKind {
+    Writable,
+    ReadOnly,
+    Checkout,
 }
 
 /// Gondolin takes a size string and grows smaller images on first boot.
@@ -127,8 +158,8 @@ impl Launch {
             let binds = request
                 .references
                 .iter()
-                .filter(|(name, _)| request.host_path_references.contains(name))
-                .cloned()
+                .filter(|r| r.host_path)
+                .map(|r| (r.name.clone(), r.directory.clone()))
                 .collect();
             (
                 Setup::Task {
@@ -148,7 +179,11 @@ impl Launch {
         ];
         command.extend_from_slice(&request.command);
         Ok(Self {
-            control,
+            sdk: request.sdk.clone(),
+            mounts: mounts(request, control),
+            stop_marker: request.background.as_ref().map(|b| b.stop_marker.clone()),
+            terminal: request.login && request.logout.is_none(),
+            logout: request.logout.clone(),
             command,
             env,
             sandbox: Sandbox::new(request),
@@ -157,6 +192,37 @@ impl Launch {
             }),
         })
     }
+}
+
+/// Gondolin prefixes each mount with /data.
+fn mounts(request: &Request, control: PathBuf) -> Vec<Mount> {
+    use MountKind::{Checkout, ReadOnly, Writable};
+    let mut mounts = Vec::new();
+    let mut add = |path: &str, source, kind| {
+        mounts.push(Mount {
+            path: path.trim_start_matches("/data").into(),
+            source,
+            kind,
+        });
+    };
+    if let Some(output) = &request.output {
+        add(OUT, output.clone(), Writable);
+    }
+    for reference in &request.references {
+        add(
+            &format!("{REFS}/{}", reference.name),
+            reference.directory.clone(),
+            ReadOnly,
+        );
+    }
+    if let Some(source) = &request.source {
+        add(SOURCE, source.clone(), ReadOnly);
+    }
+    add("/data/control", control, ReadOnly);
+    if let Some(checkout) = &request.checkout {
+        add(PROJECT, checkout.clone(), Checkout);
+    }
+    mounts
 }
 
 impl Sandbox {
@@ -192,28 +258,8 @@ impl Sandbox {
 
 /// Trust the mounted checkout without host Git configuration, hooks or keys.
 fn task_environment(request: &Request) -> BTreeMap<String, String> {
-    let background = request.background.as_ref();
-    [
-        (
-            "AGENTBOX_OUT",
-            if background.is_some() {
-                "/workspace/out"
-            } else {
-                "/data/out"
-            },
-        ),
-        (
-            "AGENTBOX_MODEL",
-            background
-                .and_then(|b| b.model.as_deref())
-                .unwrap_or_default(),
-        ),
-        (
-            "AGENTBOX_EFFORT",
-            background
-                .and_then(|b| b.effort.as_deref())
-                .unwrap_or_default(),
-        ),
+    let mut env: BTreeMap<String, String> = [
+        ("AGENTBOX_OUT", OUT),
         ("IS_SANDBOX", "1"),
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
@@ -223,12 +269,22 @@ fn task_environment(request: &Request) -> BTreeMap<String, String> {
         ("GIT_COMMITTER_EMAIL", "agentbox@localhost"),
         ("GIT_CONFIG_COUNT", "3"),
         ("GIT_CONFIG_KEY_0", "safe.directory"),
-        ("GIT_CONFIG_VALUE_0", "/data/project"),
+        ("GIT_CONFIG_VALUE_0", PROJECT),
         ("GIT_CONFIG_KEY_1", "core.hooksPath"),
         ("GIT_CONFIG_VALUE_1", "/dev/null"),
         ("GIT_CONFIG_KEY_2", "commit.gpgSign"),
         ("GIT_CONFIG_VALUE_2", "false"),
     ]
     .map(|(k, v)| (k.into(), v.into()))
-    .into()
+    .into();
+    if let Some(bg) = &request.background {
+        env.insert("AGENTBOX_OUT".into(), format!("{WORKSPACE}/out"));
+        if let Some(model) = &bg.model {
+            env.insert("AGENTBOX_MODEL".into(), model.clone());
+        }
+        if let Some(effort) = &bg.effort {
+            env.insert("AGENTBOX_EFFORT".into(), effort.clone());
+        }
+    }
+    env
 }

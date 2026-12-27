@@ -1,104 +1,111 @@
 //! Manage retained Gondolin runs through the public CLI.
 
+use super::exec::task_env;
 use crate::common::{Action, Sandbox, Step, WAIT, assert_command_failure, wait_until};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::PathBuf;
 use std::process::{Child, Output, Stdio};
 
 const STATE: &str = "run/.agentbox-gondolin/run";
 const WORKER: &[&str] = &["__vm-worker", STATE];
 
-#[derive(Deserialize)]
-struct Launch {
-    command: Vec<String>,
-    source: Option<PathBuf>,
-    background: Background,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Background {
-    stop_marker: PathBuf,
-    control: PathBuf,
-    model: Option<String>,
-    effort: Option<String>,
-    nested_kvm: bool,
-    kernel_args: Vec<String>,
+#[test]
+fn start_background_request() {
+    let home = fixture();
+    let root = home.path();
+    let state = root.join(STATE);
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::write(
+        root.join("run/run.toml"),
+        "agent='claude'\nmodel='opus'\neffort='high'\ndevices.kvm=true\n\
+         [recovery]\nattempts=3\ntimeout_seconds=60\nresume_session=false\n\
+         [gondolin]\nsdk='../sdk.mjs'\nimage='../image'\nkernel_args=['a','b']\n\
+         [workspace]\nreferences.docs={path='../docs',host_path=true}\n\
+         [limits]\nmemory_gib=4\ncpus=3\ndisk_gib=20",
+    )
+    .unwrap();
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    let digest = Sha256::digest(format!("login\0claude\0\0{}/image\0", root.display()));
+    let disk = root.join(format!("run/.agentbox-gondolin/{digest:x}.ext4"));
+    let launch: Value = serde_json::from_str(&home.launch()).unwrap();
+    assert_eq!(
+        launch,
+        json!({
+            "sdk":root.join("sdk.mjs"),"image":root.join("image"),"disk":disk,
+            "command":["/data/control/agentbox","__supervise","3","60","/data/control/PROMPT.md","claude"],
+            "output":root.join("run/out"),"source":null,"checkout":null,
+            "references":[{"name":"docs","directory":root.join("docs"),"host_path":true}],
+            "memory_gib":4,"cpus":3,"disk_gib":20,
+            "background":{"control":state.join("control"),"stop_marker":state.join("stop"),
+                "model":"opus","effort":"high","nested_kvm":true,"kernel_args":["a","b"]}
+        })
+    );
+    let console = if cfg!(target_arch = "aarch64") {
+        "ttyAMA0"
+    } else {
+        "ttyS0"
+    };
+    let mut env = task_env();
+    env["AGENTBOX_OUT"] = json!("/workspace/out");
+    env["AGENTBOX_MODEL"] = json!("opus");
+    env["AGENTBOX_EFFORT"] = json!("high");
+    let setup = format!(
+        r#"{{"mode":"task","options":{{"workspace":"persistent","background":true,"binds":[["docs","{}/docs"]]}}}}"#,
+        root.display()
+    );
+    assert_eq!(
+        home.call(0).bridge,
+        json!({
+            "sdk":root.join("sdk.mjs"),"env":env,"terminal":false,"logout":null,
+            "stop_marker":state.join("stop"),"rootfs":{"size":"20G"},
+            "mounts":[
+                {"path":"/out","source":root.join("run/out"),"kind":"writable"},
+                {"path":"/refs/docs","source":root.join("docs"),"kind":"read-only"},
+                {"path":"/control","source":state.join("control"),"kind":"read-only"}
+            ],
+            "command":["/data/control/agentbox","__guest-setup",setup,"--","/data/control/agentbox",
+                "__supervise","3","60","/data/control/PROMPT.md","claude"],
+            "sandbox":{"vmm":"qemu","accel":"kvm","imagePath":root.join("image"),
+                "rootDiskPath":disk,"rootDiskFormat":"raw","memory":"4G","cpus":3,
+                "append":format!("console={console} initramfs_async=1 a b")}
+        })
+    );
 }
 
 #[test]
-fn start_background_request() {
-    for provider in ["claude", "codex"] {
-        let home = fixture();
-        let state = home.path().join(STATE);
-        let claude = provider == "claude";
-        if claude {
-            fs::write(
-                home.path().join("run/run.toml"),
-                "agent='claude'\nmodel='opus'\neffort='high'\ndevices.kvm=true\n\
-                 [recovery]\nattempts=3\ntimeout_seconds=60\nresume_session=false\n\
-                 [gondolin]\nsdk='../sdk.mjs'\nimage='../image'\nkernel_args=['a','b']",
-            )
-            .unwrap();
-        }
-        assert_success(&home, &["start", "run"]);
-        assert_success(&home, &["stop", "run"]);
-        let launch: Launch = serde_json::from_str(&home.launch()).unwrap();
-        let mut command = vec!["/data/control/agentbox", "__supervise"];
-        if claude {
-            command.extend([
-                "3",
-                "60",
-                "fresh",
-                "/data/control/PROMPT.md",
-                "claude",
-                "-p",
-                "--dangerously-skip-permissions",
-                "--setting-sources",
-                "",
-                "--strict-mcp-config",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ]);
-        } else {
-            command.extend([
-                "8",
-                "3600",
-                "resume",
-                "/data/control/PROMPT.md",
-                "codex",
-                "exec",
-                "-c",
-                "forced_login_method=chatgpt",
-                "-c",
-                "cli_auth_credentials_store=file",
-                "--ignore-user-config",
-                "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "--json",
-                "-",
-            ]);
-        }
-        assert_eq!(launch.command, command, "{provider}");
-        assert_eq!(
-            launch.source,
-            (!claude).then(|| home.path().join("run/project")),
-            "{provider}"
-        );
-        let bg = launch.background;
-        assert_eq!(bg.control, state.join("control"), "{provider}");
-        assert_eq!(bg.stop_marker, state.join("stop"), "{provider}");
-        assert_eq!(bg.model.as_deref(), claude.then_some("opus"), "{provider}");
-        assert_eq!(bg.effort.as_deref(), claude.then_some("high"), "{provider}");
-        assert_eq!(bg.nested_kvm, claude, "{provider}");
-        let kernel: &[&str] = if claude { &["a", "b"] } else { &[] };
-        assert_eq!(bg.kernel_args, kernel, "{provider}");
-    }
+fn start_default_background_request() {
+    let home = fixture();
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
+    let root = home.path();
+    let state = root.join(STATE);
+    let plan: Value = serde_json::from_str(&home.launch()).unwrap();
+    assert_eq!(
+        plan["command"],
+        json!([
+            "/data/control/agentbox",
+            "__supervise",
+            "8",
+            "3600",
+            "/data/control/PROMPT.md",
+            "codex",
+            "--resume-session"
+        ])
+    );
+    assert_eq!(plan["source"], json!(root.join("run/project")));
+    assert_eq!(
+        plan["background"],
+        json!({"control":state.join("control"),"stop_marker":state.join("stop"),
+        "model":null,"effort":null,"nested_kvm":false,"kernel_args":[]})
+    );
+    let mut env = task_env();
+    env["AGENTBOX_OUT"] = json!("/workspace/out");
+    assert_eq!(home.call(0).bridge["env"], env);
 }
 
 #[test]
@@ -116,7 +123,7 @@ fn start_registers_canonical_task() {
         assert!(output.status.success(), "{xdg}: {output:?}");
         let state = root.join(STATE);
         wait_until(|| fs::read(state.join("exit")).is_ok_and(|bytes| bytes == b"0"));
-        assert_eq!(home.call(index).argv[4], home.launch(), "{xdg}");
+        assert_worker_command(&home, &home.call(index).bridge);
         let task = root.join("run");
         let key = Sha256::digest(task.as_os_str().as_encoded_bytes());
         let registry = root.join(base).join("agentbox/gondolin-runs");
@@ -221,11 +228,6 @@ fn start_stop_and_resume_reuse_the_saved_plan() {
     );
     let state = home.path().join(STATE);
     let original = home.launch();
-    fs::write(
-        state.join("launch.json"),
-        original.replacen('{', r#"{"extra":true,"#, 1),
-    )
-    .unwrap();
     fs::write(state.join("ready"), "stale").unwrap();
     let binary = state.join("control/agentbox");
     fs::write(&binary, "old agentbox").unwrap();
@@ -288,6 +290,10 @@ fn resume_applies_the_current_limits() {
     set_limits(&home, "memory_gib = 4\ncpus = 3\ndisk_gib = 64");
     assert_success(&home, &["resume", "run"]);
     assert_success(&home, &["stop", "run"]);
+    let bridge = home.call(1).bridge;
+    assert_eq!(bridge["sandbox"]["memory"], "4G");
+    assert_eq!(bridge["sandbox"]["cpus"], 3);
+    assert_eq!(bridge["rootfs"]["size"], "64G");
     assert_eq!(saved_limits(&home), [Some(4), Some(3), Some(64)]);
 }
 
@@ -338,17 +344,17 @@ fn resume_reports_a_launch_plan_from_another_version() {
     assert_success(&home, &["start", "run"]);
     assert_success(&home, &["stop", "run"]);
     let state = home.path().join(STATE);
-    let previous = home
-        .launch()
-        .replace(r#""login":false"#, r#""login_environment":null"#)
-        .replace(
-            r#""command":["/data/control/agentbox""#,
-            r#""command":["/bin/sh","-ec","old prelude","agentbox","/data/control/agentbox""#,
-        );
-    assert!(previous.contains("/bin/sh"));
+    let current = home.launch();
+    let previous=current
+        .replace(r#""3600","/data"#,r#""3600","resume","/data"#)
+        .replace(r#""--resume-session""#,r#""exec","-c","forced_login_method=chatgpt","-c","cli_auth_credentials_store=file","--ignore-user-config","--skip-git-repo-check","--dangerously-bypass-approvals-and-sandbox","--json","-""#)
+        .replace(r#""references":[]"#,r#""references":[],"host_path_references":[]"#)
+        .replace(r#""background":{"#,r#""login":false,"background":{"#);
+    let extra = current.replacen('{', r#"{"extra":true,"#, 1);
+    let nested = current.replace(r#""background":{"#, r#""background":{"extra":true,"#);
     let binary = state.join("control/agentbox");
     fs::write(&binary, "old agentbox").unwrap();
-    for plan in ["{}", &previous] {
+    for plan in ["{}", &previous, &extra, &nested] {
         fs::write(state.join("launch.json"), plan).unwrap();
         let output = home.run(&["resume", "run"]);
         assert!(
@@ -359,6 +365,7 @@ fn resume_reports_a_launch_plan_from_another_version() {
             "{output:?}"
         );
         assert_eq!(fs::read(&binary).unwrap(), b"old agentbox");
+        assert_eq!(home.launch(), plan);
     }
 }
 
@@ -382,7 +389,7 @@ fn vm_worker_exit_record() {
         let output = if code == 23 {
             let index = home.expect(&Step::new("node", Action::Output, code));
             let result = home.run(WORKER);
-            assert_eq!(home.call(index).argv[4], home.launch());
+            assert_worker_command(&home, &home.call(index).bridge);
             assert_eq!(result.stderr, b"");
             result
         } else {
@@ -423,7 +430,7 @@ fn vm_worker_missing_disk() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(
         state.join("launch.json"),
-        r#"{"sdk":"s","image":"i","command":[],"login":false,"references":[],"host_path_references":[]}"#,
+        r#"{"sdk":"s","image":"i","command":[],"references":[]}"#,
     )
     .unwrap();
     assert_eq!(
@@ -580,7 +587,15 @@ pub fn assert_success(home: &Sandbox, args: &[&str]) {
                 .is_ok_and(|bytes| bytes.ends_with(b"fixture started\n"))
         });
         let node = home.call(index);
-        assert_eq!(node.argv[4], home.launch());
+        assert_worker_command(home, &node.bridge);
         assert_eq!(node.stdin, b"");
     }
+}
+
+fn assert_worker_command(home: &Sandbox, bridge: &Value) {
+    let saved: Value = serde_json::from_str(&home.launch()).unwrap();
+    assert_eq!(
+        bridge["command"].as_array().unwrap()[4..],
+        *saved["command"].as_array().unwrap()
+    );
 }

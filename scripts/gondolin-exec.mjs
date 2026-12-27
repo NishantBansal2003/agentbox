@@ -12,12 +12,10 @@ const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143 };
 const STOP_POLL_MS = 100;
 // How long the guest may take to flush a retained disk before closing.
 const SYNC_TIMEOUT_MS = 5000;
-// Request and Background in src/vm.rs define this JSON payload.
-// Rust loads the bridge with --eval and passes the JSON argument after --.
-const request = JSON.parse(process.argv[1]);
-const { control, command, env, sandbox, rootfs } = JSON.parse(await readFile('bridge.json', 'utf8'));
+const { sdk, mounts, command, env, sandbox, rootfs, stop_marker, terminal, logout } =
+  JSON.parse(await readFile('bridge.json', 'utf8'));
 const { VM, RealFSProvider, ReadonlyProvider, ShadowProvider, createShadowPathPredicate,
-  createHttpHooks, loadGuestAssets } = await import(pathToFileURL(request.sdk));
+  createHttpHooks, loadGuestAssets } = await import(pathToFileURL(sdk));
 
 const abort = new AbortController();
 let interrupted;
@@ -27,7 +25,7 @@ for (const [signal, status] of Object.entries(SIGNAL_EXIT_CODES)) {
     if (interrupted) return;
     interrupted = status;
     abort.abort();
-    if (request.logout && vm) closing = vm.close();
+    if (logout && vm) closing = vm.close();
   });
 }
 
@@ -42,17 +40,16 @@ const MAX_OUTCOME_BYTES = 128;
 const BOOT_TIMEOUT_MS = 30_000;
 // One deadline per provider, including retries.
 const LOGOUT_TIMEOUT_MS = 60_000;
-const logout = request.logout;
 // The detached worker receives agentbox stop through a host-side marker file.
-const stopPoll = request.background ? setInterval(() => {
-  if (!existsSync(request.background.stop_marker)) return;
+const stopPoll = stop_marker ? setInterval(() => {
+  if (!existsSync(stop_marker)) return;
   interrupted = SIGNAL_EXIT_CODES.SIGTERM;
   abort.abort();
 }, STOP_POLL_MS) : undefined;
 try {
-  if (request.disk !== null) await prepareDisk(request.disk, request.image);
+  if (sandbox.rootDiskPath) await prepareDisk(sandbox.rootDiskPath, sandbox.imagePath);
   if (logout) {
-    sandbox.imagePath = { ...await loadGuestAssets(request.image), rootfsPath: logout.disk };
+    sandbox.imagePath = { ...await loadGuestAssets(sandbox.imagePath), rootfsPath: logout.disk };
   }
   abort.signal.throwIfAborted();
   vm = await VM.create({
@@ -62,7 +59,7 @@ try {
     // Keep only /tmp in memory. Gondolin's defaults also put /root, /var/tmp,
     // /var/cache and /var/log there, which loses work on stop and uses RAM.
     tmpfs: { '/tmp': {} },
-    vfs: { mounts: shareMounts() },
+    vfs: { mounts: Object.fromEntries(mounts.map(m => [m.path, provider(m)])) },
   });
   if (logout) {
     // Gondolin queues exec until boot and ignores a previously aborted signal.
@@ -91,7 +88,7 @@ try {
   process.stdin.destroy();
   clearInterval(stopPoll);
   if (vm) {
-    if (request.disk !== null) await flushDisk(vm);
+    if (sandbox.rootDiskPath) await flushDisk(vm);
     await (closing ?? vm.close());
   }
 }
@@ -99,8 +96,7 @@ try {
 async function runCommand() {
   const options = { signal: abort.signal, env };
   // Attach a terminal for interactive login. Stream other commands directly.
-  const interactive = request.login && process.stdin.isTTY &&
-    process.stdout.isTTY;
+  const interactive = terminal && process.stdin.isTTY && process.stdout.isTTY;
   const result = interactive
     ? await vm.shell({ ...options, command, attach: true })
     : await vm.exec(command, {
@@ -170,24 +166,18 @@ async function flushDisk(vm) {
   process.exitCode = interrupted ?? 1;
 }
 
-// Mount the task's shares under /data. Copy mode uses the source share only to
-// seed the private workspace.
-function shareMounts() {
-  const readOnly = (path) => new ReadonlyProvider(new RealFSProvider(path));
-  const mounts = {};
-  if (request.output !== null) mounts['/out'] = new RealFSProvider(request.output);
-  for (const [name, path] of request.references) mounts[`/refs/${name}`] = readOnly(path);
-  if (request.source !== null) mounts['/source'] = readOnly(request.source);
-  mounts['/control'] = readOnly(control);
-  if (request.checkout === null) return mounts;
+function provider({ source, kind }) {
+  const real = new RealFSProvider(source);
+  if (kind === 'read-only') return new ReadonlyProvider(real);
+  if (kind === 'writable') return real;
+  if (kind !== 'checkout') throw new Error('unknown mount kind');
   // Let the guest edit the checkout and its Git refs while hiding host Git
   // configuration and hooks. Reject renames of .git itself.
   const hidden = createShadowPathPredicate(['/.git/config', '/.git/hooks']);
-  mounts['/project'] = new ShadowProvider(new RealFSProvider(request.checkout), {
+  return new ShadowProvider(real, {
     shouldShadow: (entry) => hidden(entry) || [entry.oldPath, entry.newPath].includes('/.git'),
     writeMode: 'deny',
   });
-  return mounts;
 }
 
 // Seed the retained disk from the image on first use. The Rust launcher holds

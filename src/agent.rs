@@ -1,6 +1,5 @@
 //! Define supported agent CLIs and their command arguments.
 
-use std::fmt;
 use std::process::Command;
 use uuid::Uuid;
 
@@ -58,7 +57,9 @@ file the results refer to and remove leftover working files. Follow any \
 file locations specified in the task prompt.";
 
 /// Provider identity and CLI conventions shared by the manifest and supervisor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Deserialize, serde::Serialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
     /// Anthropic Claude Code.
@@ -68,14 +69,6 @@ pub enum Agent {
 }
 
 impl Agent {
-    /// Agents accepted by the supervisor.
-    const ALL: [Self; 2] = [Self::Claude, Self::Codex];
-
-    /// Resolve a provider name passed to the supervisor or logout helper.
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|agent| agent.name() == name)
-    }
-
     /// Use the same subscription settings for preflight and provider turns.
     pub fn command(self) -> Command {
         let mut command = Command::new(self.name());
@@ -172,16 +165,5 @@ impl Agent {
             Self::Claude => "claude",
             Self::Codex => "codex",
         }
-    }
-}
-
-impl fmt::Display for Agent {
-    /// Display the provider name used in configuration.
-    ///
-    /// # Errors
-    ///
-    /// Propagates formatter write failures.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
     }
 }

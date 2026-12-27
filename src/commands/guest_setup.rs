@@ -2,7 +2,7 @@
 
 use super::CommandError;
 use crate::agent::{REMOVE_ENV, SET_ENV};
-use crate::guest::{BINARY, HOME, Setup, Workspace};
+use crate::guest::{BINARY, HOME, OUT, PROJECT, PROMPT, REFS, SOURCE, Setup, WORKSPACE, Workspace};
 use clap::Args;
 use fs_err as fs;
 use fs_err::os::unix::fs::symlink;
@@ -69,7 +69,7 @@ impl GuestSetupArgs {
 /// Returns the first filesystem or utility failure.
 fn prepare(root: &Path, setup: Setup, command: &mut Command) -> Result<(), SetupError> {
     let original = env::current_dir()?;
-    let home = root.join(HOME.trim_start_matches('/'));
+    let home = guest_path(root, HOME);
     let (cwd, previous) = match setup {
         Setup::Login => {
             for key in REMOVE_ENV {
@@ -87,18 +87,18 @@ fn prepare(root: &Path, setup: Setup, command: &mut Command) -> Result<(), Setup
             for (name, path) in binds {
                 fs::create_dir_all(&path)?;
                 run(Command::new("/usr/bin/mount")
-                    .args(["--bind", &format!("/data/refs/{name}")])
+                    .args(["--bind", &format!("{REFS}/{name}")])
                     .arg(path))?;
             }
             let (project, base) = match workspace {
-                Workspace::Host => (root.join("data/project"), original),
+                Workspace::Host => (guest_path(root, PROJECT), original),
                 Workspace::Temporary => project_in(root, "tmp")?,
                 Workspace::Persistent => project_in(root, "var/lib/agentbox")?,
             };
             if background {
                 set_home(command, &home)?;
                 background_links(root, &project)?;
-                (root.join("workspace/project"), project)
+                (guest_path(root, WORKSPACE).join("project"), project)
             } else {
                 (project, base)
             }
@@ -123,10 +123,15 @@ fn set_home(command: &mut Command, home: &Path) -> Result<(), SetupError> {
     Ok(())
 }
 
+/// Resolve an absolute guest path under the real or test root.
+fn guest_path(root: &Path, path: &str) -> PathBuf {
+    root.join(path.trim_start_matches('/'))
+}
+
 /// Return the project and its parent, propagating staging failures.
 fn project_in(root: &Path, base: &str) -> Result<(PathBuf, PathBuf), SetupError> {
     let base = root.join(base);
-    let project = seed(&base, &root.join("data/source"))?;
+    let project = seed(&base, &guest_path(root, SOURCE))?;
     Ok((project, base))
 }
 
@@ -155,8 +160,8 @@ fn seed(base: &Path, source: &Path) -> Result<PathBuf, SetupError> {
 /// Keep the stable paths used by prompts and checkpoints. Propagates
 /// directory creation and link replacement errors.
 fn background_links(root: &Path, project: &Path) -> io::Result<()> {
-    let data = root.join("data");
-    let workspace = root.join("workspace");
+    let references = guest_path(root, REFS);
+    let workspace = guest_path(root, WORKSPACE);
     for path in [&workspace, &workspace.join("scratch")] {
         if let Err(error) = fs::create_dir(path)
             && (error.kind() != io::ErrorKind::AlreadyExists
@@ -165,14 +170,14 @@ fn background_links(root: &Path, project: &Path) -> io::Result<()> {
             return Err(error);
         }
     }
-    link(&data.join("out"), &workspace.join("out"))?;
+    link(&guest_path(root, OUT), &workspace.join("out"))?;
     link(project, &workspace.join("project"))?;
     // Gondolin can already expose the references in a real directory.
     let refs = root.join("refs");
-    if data.join("refs").is_dir() && !refs.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        link(&data.join("refs"), &refs)?;
+    if references.is_dir() && !refs.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        link(&references, &refs)?;
     }
-    link(&data.join("control/PROMPT.md"), &root.join("PROMPT.md"))
+    link(&guest_path(root, PROMPT), &root.join("PROMPT.md"))
 }
 
 /// Replace the link itself without following a previous target.

@@ -11,7 +11,7 @@ const INCOMPLETE: u8 = 75;
 
 struct RunFixture {
     root: TempDir,
-    mode: SessionMode,
+    resume_session: bool,
     timeout: Duration,
 }
 
@@ -33,10 +33,10 @@ fn run_turns_claude_resume() {
         "../../tests/fixtures/claude-session-init.jsonl"
     ));
     assert_eq!(fixture.run_claude(&[init], 1), (INCOMPLETE, vec![]));
-    fixture.mode = SessionMode::Fresh;
+    fixture.resume_session = false;
     assert_eq!(fixture.run_claude(&[exit(0)], 1), (INCOMPLETE, vec![]));
-    assert_eq!(fixture.flags(1), ["-p"]);
-    fixture.mode = SessionMode::Resume;
+    assert_eq!(fixture.flags(1), Agent::Claude.start_args());
+    fixture.resume_session = true;
     let finish = Step::new("claude", Action::Done, 0);
     assert_eq!(fixture.run_claude(&[finish], 1), (0, vec![]));
     let mut args = Agent::Claude.start_args().to_vec();
@@ -48,15 +48,7 @@ fn run_turns_claude_resume() {
 #[test]
 fn run_turns_codex_resume() {
     let fixture = RunFixture::new();
-    let run_codex = |step| {
-        fixture.run_provider(
-            Agent::Codex,
-            &["exec", "--json", "-"],
-            &[step],
-            1,
-            io::sink(),
-        )
-    };
+    let run_codex = |step| fixture.run_provider(Agent::Codex, &[step], 1, io::sink());
     for (index, (kind, id)) in [
         ("thread.started", "--help"),
         ("item.completed", SESSION),
@@ -68,7 +60,11 @@ fn run_turns_codex_resume() {
         let mut step = Step::new("codex", Action::Output, 0);
         step.stdout = format!(r#"{{"type":"{kind}","thread_id":"{id}"}}"#).into_bytes();
         assert_eq!(run_codex(step), (INCOMPLETE, vec![]), "{kind} {id}");
-        assert_eq!(fixture.flags(index), ["exec", "--json", "-"], "{kind} {id}");
+        assert_eq!(
+            fixture.flags(index),
+            Agent::Codex.start_args(),
+            "{kind} {id}"
+        );
     }
     assert_eq!(
         run_codex(Step::new("codex", Action::Output, 0)),
@@ -103,7 +99,7 @@ fn run_turns_provider_events() {
     ));
     assert_eq!(fixture.run_claude(&[body], 1), (INCOMPLETE, vec![]));
     assert_eq!(fixture.run_claude(&[exit(0)], 1), (INCOMPLETE, vec![]));
-    assert_eq!(fixture.flags(1), ["-p"]);
+    assert_eq!(fixture.flags(1), Agent::Claude.start_args());
 }
 
 #[test]
@@ -146,7 +142,6 @@ fn run_turns_login_required() {
         let mut output = Vec::new();
         let result = RunFixture::new().run_provider(
             Agent::Claude,
-            &["-p"],
             std::slice::from_ref(&body),
             3,
             &mut output,
@@ -218,7 +213,7 @@ fn run_turns_error_backoff() {
 #[test]
 fn run_turns_emits_retry_status() {
     let mut output = Vec::new();
-    RunFixture::new().run_provider(Agent::Claude, &["-p"], &[exit(9), exit(9)], 2, &mut output);
+    RunFixture::new().run_provider(Agent::Claude, &[exit(9), exit(9)], 2, &mut output);
     let statuses = std::str::from_utf8(&output).unwrap();
     assert!(
         statuses
@@ -230,7 +225,7 @@ fn run_turns_emits_retry_status() {
 #[test]
 fn run_turns_reports_the_turn_limit_on_each_turn() {
     let mut output = Vec::new();
-    RunFixture::new().run_provider(Agent::Claude, &["-p"], &[exit(9), exit(9)], 2, &mut output);
+    RunFixture::new().run_provider(Agent::Claude, &[exit(9), exit(9)], 2, &mut output);
     let starts: Vec<_> = std::str::from_utf8(&output)
         .unwrap()
         .lines()
@@ -298,19 +293,18 @@ impl RunFixture {
         fs::write(root.path().join("prompt"), "literal $HOME").unwrap();
         Self {
             root,
-            mode: SessionMode::Resume,
+            resume_session: true,
             timeout: Duration::from_secs(5),
         }
     }
 
     fn run_claude(&self, body: &[Step], attempts: u16) -> (u8, Vec<u64>) {
-        self.run_provider(Agent::Claude, &["-p"], body, attempts, io::sink())
+        self.run_provider(Agent::Claude, body, attempts, io::sink())
     }
 
     fn run_provider(
         &self,
         agent: Agent,
-        args: &[&str],
         body: &[Step],
         attempts: u16,
         output: impl Write,
@@ -332,17 +326,13 @@ impl RunFixture {
         let output_dir = sandbox_dir.join("out");
         let runner = Runner {
             agent,
-            args: args
-                .iter()
-                .map(|argument| String::from(*argument))
-                .collect(),
             model: None,
             effort: None,
             prompt,
             output_dir,
             attempts: attempts.try_into().unwrap(),
             timeout: self.timeout,
-            mode: self.mode,
+            resume_session: self.resume_session,
             now: || 1000,
         };
         let mut waits = Vec::new();

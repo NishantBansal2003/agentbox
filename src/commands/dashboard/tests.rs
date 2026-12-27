@@ -317,7 +317,7 @@ pub fn failed_task(id: &str, written_at: &str) -> String {
 pub fn plan(fields: &str) -> Request {
     let separator = if fields.is_empty() { "" } else { "," };
     serde_json::from_str(&format!(
-        r#"{{"sdk":"/s","image":"/i","command":[],"login":false,"references":[],"host_path_references":[]{separator}{fields}}}"#
+        r#"{{"sdk":"/s","image":"/i","command":[],"references":[]{separator}{fields}}}"#
     ))
     .unwrap()
 }

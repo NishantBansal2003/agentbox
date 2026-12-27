@@ -4,8 +4,7 @@ mod protocol;
 use protocol::{Action, Call, Step};
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Signal, getpid, kill_process};
-use serde::Deserialize;
-use std::collections::BTreeMap;
+use serde_json::Value;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -14,79 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
-
-#[derive(Deserialize)]
-struct Request {
-    image: PathBuf,
-    memory_gib: Option<u16>,
-    cpus: Option<u16>,
-    disk_gib: Option<u16>,
-    disk: Option<PathBuf>,
-    background: Option<Background>,
-    command: Vec<String>,
-    checkout: Option<PathBuf>,
-    login: bool,
-    logout: Option<Logout>,
-    output: Option<PathBuf>,
-    source: Option<PathBuf>,
-    references: Vec<(String, PathBuf)>,
-    host_path_references: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct Logout {
-    disk: PathBuf,
-    targets: [BTreeMap<String, String>; 2],
-}
-
-#[derive(Deserialize)]
-struct Launch {
-    sandbox: Sandbox,
-    rootfs: Option<BTreeMap<String, String>>,
-    control: PathBuf,
-    command: Vec<String>,
-    env: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
-#[serde(
-    tag = "mode",
-    content = "options",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum Setup {
-    Login,
-    Task {
-        workspace: String,
-        background: bool,
-        binds: Vec<(String, PathBuf)>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Sandbox {
-    vmm: String,
-    accel: String,
-    image_path: PathBuf,
-    cpu: Option<String>,
-    append: Option<String>,
-    memory: Option<String>,
-    cpus: Option<u16>,
-    root_disk_path: Option<PathBuf>,
-    root_disk_format: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Background {
-    nested_kvm: bool,
-    kernel_args: Vec<String>,
-    control: PathBuf,
-    stop_marker: PathBuf,
-    model: Option<String>,
-    effort: Option<String>,
-}
 
 fn main() -> ExitCode {
     let mut args = env::args();
@@ -99,13 +25,17 @@ fn main() -> ExitCode {
         cwd: env::current_dir().unwrap(),
         env: env::vars().collect(),
         stdin: vec![],
+        bridge: Value::Null,
     };
     if call.program != "qemu" {
         io::stdin().read_to_end(&mut call.stdin).unwrap();
     }
+    if call.program == "node" {
+        call.bridge = serde_json::from_slice(&fs::read("bridge.json").unwrap()).unwrap();
+    }
     let step = record(root, &call);
     if call.program == "node" {
-        check_node(root, &call.argv[4], step.action);
+        check_node(root, &call.bridge, step.action);
     }
     let args = &call.argv;
     match step.action {
@@ -116,7 +46,6 @@ fn main() -> ExitCode {
             kill_process(rustix::process::getppid().unwrap(), Signal::INT).unwrap();
             return ExitCode::SUCCESS;
         }
-        Action::Request => print!("{}", args[4]),
         Action::Interrupt => {
             const FORWARD_TIMEOUT: Duration = Duration::from_secs(3);
             let signal = if step.code == 2 {
@@ -178,67 +107,52 @@ fn record(root: &Path, call: &Call) -> Step {
     step
 }
 
-fn check_node(root: &Path, json: &str, action: Action) {
+fn check_node(root: &Path, bridge: &Value, action: Action) {
     const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
     for entry in fs::read_dir("/proc/self/fd").unwrap() {
         if let Ok(path) = fs::read_link(entry.unwrap().path()) {
             assert_ne!(path.extension(), Some("lock".as_ref()));
         }
     }
-    let request: Request = serde_json::from_str(json).unwrap();
-    check_launch(&request);
-    if let Some(logout) = &request.logout {
-        assert!(request.login && request.disk.is_none() && request.disk_gib.is_none());
-        assert!(request.output.is_none() && request.source.is_none() && request.checkout.is_none());
-        assert!(
-            request.references.is_empty()
-                && request.host_path_references.is_empty()
-                && request.background.is_none()
-        );
+    assert_eq!(
+        fs::metadata(".").unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    if bridge["stop_marker"].is_null() {
+        let control = Path::new("control");
         assert_eq!(
-            request.command,
-            ["/data/control/agentbox", "__guest-logout"]
+            control.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
         );
-        for (target, (provider, host, path)) in logout.targets.iter().zip([
-            ("claude", "platform.claude.com", "/v1/oauth/token/revoke"),
-            ("codex", "auth.openai.com", "/oauth/revoke"),
-        ]) {
-            assert_eq!(target["provider"], provider);
-            assert_eq!(target["method"], "POST");
-            assert_eq!(target["host"], host);
-            assert_eq!(target["path"], path);
-        }
-        assert!(logout.disk.is_file());
-        if action == Action::AddDisk {
-            File::create(logout.disk.with_file_name("new.ext4")).unwrap();
-        }
+        assert_eq!(fs::read_dir(control).unwrap().count(), 1);
+        assert!(control.join("agentbox").is_file());
     }
-    if let Some(disk) = request
-        .disk
-        .as_ref()
-        .or_else(|| request.logout.as_ref().map(|l| &l.disk))
+    if let Some(path) = bridge["sandbox"]["rootDiskPath"]
+        .as_str()
+        .or_else(|| bridge["logout"]["disk"].as_str())
     {
-        let lock = File::open(disk.with_extension("lock")).unwrap();
+        let disk = Path::new(path);
+        let lock = disk.with_extension("lock");
         assert_eq!(
-            flock(&lock, FlockOperation::NonBlockingLockExclusive),
+            flock(
+                File::open(&lock).unwrap(),
+                FlockOperation::NonBlockingLockExclusive
+            ),
             Err(rustix::io::Errno::WOULDBLOCK)
         );
-    }
-    if action == Action::ReplaceLock {
-        let lock = request.logout.unwrap().disk.with_extension("lock");
-        fs::remove_file(&lock).unwrap();
-        File::create(lock).unwrap();
+        if action == Action::AddDisk {
+            File::create(disk.with_file_name("new.ext4")).unwrap();
+        }
+        if action == Action::ReplaceLock {
+            fs::remove_file(&lock).unwrap();
+            File::create(lock).unwrap();
+        }
     }
     if action == Action::Worker {
-        let background = request.background.unwrap();
-        assert!(background.control.is_dir() && request.disk.is_some());
-        assert_eq!(
-            request.command[..2],
-            ["/data/control/agentbox", "__supervise"]
-        );
+        let marker = Path::new(bridge["stop_marker"].as_str().unwrap());
         println!("fixture started");
         let start = Instant::now();
-        while !background.stop_marker.exists() {
+        while !marker.exists() {
             assert!(
                 start.elapsed() < WORKER_TIMEOUT && root.exists(),
                 "worker never stopped"
@@ -261,126 +175,6 @@ fn print_options(args: &[String]) {
             eprintln!("{} {arg}", args[index - 1]);
         }
     }
-}
-
-fn check_launch(request: &Request) {
-    let launch: Launch = serde_json::from_slice(&fs::read("bridge.json").unwrap()).unwrap();
-    assert_eq!(
-        fs::metadata(".").unwrap().permissions().mode() & 0o777,
-        0o700
-    );
-    check_options(request, &launch);
-    if let Some(bg) = &request.background {
-        assert_eq!(launch.control, bg.control);
-    } else {
-        assert_eq!(launch.control, env::current_dir().unwrap().join("control"));
-        assert_eq!(
-            launch.control.metadata().unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(fs::read_dir(&launch.control).unwrap().count(), 1);
-        assert!(launch.control.join("agentbox").is_file());
-    }
-    assert_eq!(
-        launch.command[..2],
-        ["/data/control/agentbox", "__guest-setup"]
-    );
-    assert_eq!(launch.command[3], "--");
-    assert_eq!(launch.command[4..], request.command);
-    let mut env = launch.env;
-    assert_eq!(
-        env.remove("PATH").unwrap(),
-        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    );
-    let setup: Setup = serde_json::from_str(&launch.command[2]).unwrap();
-    match setup {
-        Setup::Login => {
-            assert!(env.is_empty());
-            assert!(request.login);
-        }
-        Setup::Task {
-            workspace,
-            background,
-            binds,
-        } => {
-            assert!(!request.login);
-            assert_eq!(
-                workspace,
-                if request.checkout.is_some() {
-                    "host"
-                } else if request.disk.is_some() {
-                    "persistent"
-                } else {
-                    "temporary"
-                }
-            );
-            let bg = request.background.as_ref();
-            assert_eq!(background, bg.is_some());
-            assert_eq!(
-                binds,
-                request
-                    .references
-                    .iter()
-                    .filter(|(key, _)| request.host_path_references.contains(key))
-                    .cloned()
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                env["AGENTBOX_OUT"],
-                if background {
-                    "/workspace/out"
-                } else {
-                    "/data/out"
-                }
-            );
-            assert_eq!(
-                env["AGENTBOX_MODEL"],
-                bg.and_then(|b| b.model.as_deref()).unwrap_or("")
-            );
-            assert_eq!(
-                env["AGENTBOX_EFFORT"],
-                bg.and_then(|b| b.effort.as_deref()).unwrap_or("")
-            );
-            assert_eq!(env.len(), 17);
-        }
-    }
-}
-
-fn check_options(request: &Request, launch: &Launch) {
-    let sandbox = &launch.sandbox;
-    assert_eq!(sandbox.vmm, "qemu");
-    assert_eq!(sandbox.accel, "kvm");
-    assert_eq!(sandbox.image_path, request.image);
-    assert_eq!(sandbox.memory, request.memory_gib.map(|n| format!("{n}G")));
-    assert_eq!(sandbox.cpus, request.cpus);
-    assert_eq!(sandbox.root_disk_path, request.disk);
-    assert_eq!(
-        sandbox.root_disk_format.as_deref(),
-        request.disk.as_ref().map(|_| "raw")
-    );
-    assert_eq!(
-        launch.rootfs,
-        request
-            .disk_gib
-            .map(|n| [("size".into(), format!("{n}G"))].into())
-    );
-    let bg = request.background.as_ref();
-    let nested = bg.is_some_and(|b| b.nested_kvm);
-    assert_eq!(
-        sandbox.cpu.as_deref(),
-        (cfg!(target_arch = "x86_64") && !nested).then_some("host,vmx=off,svm=off")
-    );
-    let args = bg.map_or_default(|b| b.kernel_args.as_slice());
-    let console = if cfg!(target_arch = "aarch64") {
-        "ttyAMA0"
-    } else {
-        "ttyS0"
-    };
-    assert_eq!(
-        sandbox.append,
-        (!args.is_empty())
-            .then(|| format!("console={console} initramfs_async=1 {}", args.join(" ")))
-    );
 }
 
 fn shutdown(action: Action, code: u8) {

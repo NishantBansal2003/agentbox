@@ -1,6 +1,6 @@
 //! Launch Gondolin VMs through the Node bridge and keep their host state safe.
 
-use crate::config::{Config, Gondolin, Limits, WorkspaceMode};
+use crate::config::{Config, Gondolin, Limits, Reference, WorkspaceMode};
 use crate::guest::{self, Launch, LogoutOutcome};
 use fs_err as fs;
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
@@ -79,9 +79,6 @@ pub enum GondolinError {
     /// The bridge launch settings could not be encoded.
     #[error("cannot encode bridge.json: {0}")]
     Bridge(#[source] serde_json::Error),
-    /// The execution request could not be encoded.
-    #[error("cannot encode the Gondolin execution request: {0}")]
-    Request(#[source] serde_json::Error),
     /// The saved launch plan could not be decoded.
     #[error(
         "cannot read the saved launch plan; start a new task if another Agentbox version \
@@ -109,8 +106,6 @@ pub enum GondolinError {
     NoStateDirectory,
     #[error("logout helper requires guest setup")]
     OutsideGuest,
-    #[error("unknown logout provider")]
-    UnknownProvider,
     #[error("missing retained VM disk")]
     MissingDisk,
     #[error("only an unfinished, stopped VM can be resumed")]
@@ -140,9 +135,9 @@ pub enum GondolinError {
     SpecialFile(PathBuf),
 }
 
-/// JSON sent to `scripts/gondolin-exec.mjs` as a Node argument.
-/// Background tasks save this same request in `launch.json` for resume.
+/// Host launch settings saved for background runs in launch.json.
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Request {
     /// Host path to the SDK module imported by the bridge.
     pub sdk: PathBuf,
@@ -160,9 +155,7 @@ pub struct Request {
     /// on first use. An absent path leaves Gondolin in charge of the root disk.
     pub disk: Option<PathBuf>,
     /// Mount names and host paths for read-only shares under /data/refs.
-    pub references: Vec<(String, PathBuf)>,
-    /// Reference names the guest also shows at their host paths.
-    pub host_path_references: Vec<String>,
+    pub references: Vec<Reference>,
     /// Guest RAM in GiB, or Gondolin's default when absent.
     pub memory_gib: Option<u16>,
     /// Minimum root disk size in GiB, or the image's size when absent.
@@ -170,24 +163,25 @@ pub struct Request {
     /// Number of guest virtual CPUs, or Gondolin's default when absent.
     pub cpus: Option<u16>,
     /// Select isolated subscription setup for login or logout.
+    #[serde(skip)]
     pub login: bool,
     /// Transient cleanup inputs never accepted from a saved plan.
-    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
-    logout: Option<Logout>,
+    #[serde(skip)]
+    pub logout: Option<Logout>,
     /// Settings sent only for start and resume through the detached worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
 }
 
 /// A retained disk used only as the backing file of a disposable overlay.
-#[derive(Serialize)]
-struct Logout {
+#[derive(Clone, Serialize)]
+pub struct Logout {
     disk: PathBuf,
     targets: [Target; 2],
 }
 
 /// The only requests whose responses count toward confirmation.
-#[derive(Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(deny_unknown_fields)]
 struct Target {
     provider: String,
@@ -213,6 +207,7 @@ struct Observation {
 
 /// Extra settings for running the Agentbox supervisor inside the guest.
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Background {
     /// Host file whose creation asks the bridge to stop the VM.
     pub stop_marker: PathBuf,
@@ -251,7 +246,6 @@ impl Request {
             checkout: None,
             disk: None,
             references: Vec::new(),
-            host_path_references: Vec::new(),
             memory_gib: None,
             disk_gib: None,
             cpus: None,
@@ -289,10 +283,11 @@ impl Request {
         }
         for reference in &workspace.references {
             let directory = mount_path(&reference.directory, "reference")?;
-            request.references.push((reference.name.clone(), directory));
-            if reference.host_path {
-                request.host_path_references.push(reference.name.clone());
-            }
+            request.references.push(Reference {
+                name: reference.name.clone(),
+                directory,
+                host_path: reference.host_path,
+            });
         }
         request.output = Some(config.output_dir.clone());
         Ok(request)
@@ -481,13 +476,17 @@ pub fn checked_state_path(
     config: &Config,
     image: &Path,
     project: Option<&Path>,
-    references: &[(String, PathBuf)],
+    references: &[Reference],
 ) -> Result<PathBuf, GondolinError> {
     let state = config.canonical_task_dir().join(STATE_DIR);
     let mut mounts = project
         .into_iter()
         .chain([image, config.output_dir.as_path()])
-        .chain(references.iter().map(|(_, path)| path.as_path()));
+        .chain(
+            references
+                .iter()
+                .map(|reference| reference.directory.as_path()),
+        );
     if mounts.any(|path| state.starts_with(path) || path.starts_with(&state)) {
         return Err(GondolinError::StateOverlap(state));
     }
@@ -592,7 +591,6 @@ fn run_bridge(request: &Request, report: Option<File>) -> Result<u8, GondolinErr
         state.path().join("bridge.json"),
         serde_json::to_vec(&launch).map_err(GondolinError::Bridge)?,
     )?;
-    let request = serde_json::to_string(request).map_err(GondolinError::Request)?;
     let mut node = Command::new("node");
     node.env_clear()
         .env("HOME", state.path())
@@ -608,7 +606,7 @@ fn run_bridge(request: &Request, report: Option<File>) -> Result<u8, GondolinErr
         node.stdin(Stdio::null()).stdout(file).stderr(Stdio::null());
     }
     let mut child = node
-        .args(["--input-type=module", "--eval", BRIDGE, "--", &request])
+        .args(["--input-type=module", "--eval", BRIDGE])
         .spawn()
         .map_err(GondolinError::Launch)?;
     let mut forwarded = None;

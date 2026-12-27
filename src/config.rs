@@ -2,7 +2,7 @@
 
 use crate::agent::Agent;
 use fs_err as fs;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::io;
@@ -25,7 +25,7 @@ const GUEST_SYSTEM_PATHS: [&str; 15] = [
     "/sys",
     "/usr",
     "/var",
-    "/workspace",
+    crate::guest::WORKSPACE,
 ];
 
 /// Task settings shared by validation and VM launch commands.
@@ -168,6 +168,8 @@ pub enum WorkspaceMode {
 }
 
 /// A named read-only directory resolved from the run manifest.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Reference {
     /// Mount name under `/refs`.
     pub name: String,

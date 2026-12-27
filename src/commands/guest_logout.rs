@@ -13,7 +13,7 @@ use std::process::Stdio;
 /// Provider selected by the host for this invocation.
 #[derive(Debug, Args)]
 pub struct GuestLogoutArgs {
-    provider: String,
+    provider: Agent,
 }
 
 impl GuestLogoutArgs {
@@ -21,7 +21,7 @@ impl GuestLogoutArgs {
     ///
     /// # Errors
     ///
-    /// Reject calls outside guest setup and invalid provider names.
+    /// Reject calls outside guest setup.
     pub fn execute(self) -> Result<(), CommandError> {
         if !in_guest(
             env::current_exe().ok().as_deref(),
@@ -29,7 +29,7 @@ impl GuestLogoutArgs {
         ) {
             return Err(GondolinError::OutsideGuest.into());
         }
-        let provider = Agent::parse(&self.provider).ok_or(GondolinError::UnknownProvider)?;
+        let provider = self.provider;
         let outcome = match present(Path::new(HOME), provider) {
             Ok(false) => LogoutOutcome::Absent,
             Err(_) => LogoutOutcome::InvalidStore,
@@ -116,29 +116,29 @@ mod tests {
                 &["logout", "-c", "cli_auth_credentials_store=file"][..],
             ),
         ] {
-            assert_eq!(agent.logout_args(), args, "{agent}");
+            assert_eq!(agent.logout_args(), args, "{agent:?}");
             let temp = tempfile::tempdir().unwrap();
             let home = temp.path();
             let store = home.join(dir);
             let path = store.join(file);
-            assert!(!present(home, agent).unwrap(), "{agent}");
+            assert!(!present(home, agent).unwrap(), "{agent:?}");
             fs::create_dir(&store).unwrap();
-            assert!(!present(home, agent).unwrap(), "{agent}");
+            assert!(!present(home, agent).unwrap(), "{agent:?}");
             fs::write(&path, "").unwrap();
-            assert!(present(home, agent).unwrap(), "{agent}");
+            assert!(present(home, agent).unwrap(), "{agent:?}");
             fs::remove_file(&path).unwrap();
             symlink(home.join("missing"), &path).unwrap();
             assert_eq!(
                 present(home, agent).unwrap_err().kind(),
                 io::ErrorKind::InvalidData,
-                "{agent}"
+                "{agent:?}"
             );
             fs::remove_file(&path).unwrap();
             fs::create_dir(&path).unwrap();
-            assert!(present(home, agent).is_err(), "{agent}");
+            assert!(present(home, agent).is_err(), "{agent:?}");
             assert!(
                 present(&path.join("x".repeat(256)), agent).is_err(),
-                "{agent}"
+                "{agent:?}"
             );
         }
     }

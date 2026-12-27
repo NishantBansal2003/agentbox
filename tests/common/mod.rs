@@ -136,14 +136,12 @@ impl Drop for Sandbox {
             assert_eq!(Path::new(&call.env["PATH"]), root.join("bin"));
             if call.program == "node" {
                 assert_eq!(call.cwd.parent(), Some(root.join("tmp").as_path()));
-                assert_eq!(call.argv.len(), 5);
                 assert_eq!(
-                    call.argv[..4],
+                    call.argv,
                     [
                         "--input-type=module",
                         "--eval",
                         include_str!("../../scripts/gondolin-exec.mjs"),
-                        "--"
                     ]
                 );
                 for (key, path) in [

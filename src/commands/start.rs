@@ -2,17 +2,14 @@
 
 use super::CommandError;
 use crate::config::Config;
-use crate::guest::BINARY;
-use crate::runner::{SUPERVISE_COMMAND, SessionMode};
+use crate::guest::{BINARY, PROMPT};
+use crate::runner::SUPERVISE_COMMAND;
 use crate::runs::{self, RunState};
 use crate::vm::{self, Background, GondolinError, Request};
 use clap::Args;
 use fs_err as fs;
 use std::path::PathBuf;
 
-/// Guest path where the bridge mounts the run's control directory
-/// read-only. `scripts/gondolin-exec.mjs` uses the same path.
-const GUEST_CONTROL: &str = "/data/control";
 /// Task prompt copied into the control directory.
 const CONTROL_PROMPT: &str = "PROMPT.md";
 
@@ -79,20 +76,16 @@ impl StartArgs {
 /// Build the guest command that checks sign-in and runs the supervisor.
 fn supervisor_args(config: &Config) -> Vec<String> {
     let recovery = &config.recovery;
-    let mode = if recovery.resume_session {
-        SessionMode::Resume
-    } else {
-        SessionMode::Fresh
-    };
     let mut args = vec![
         BINARY.into(),
         SUPERVISE_COMMAND.into(),
         recovery.attempts.to_string(),
         recovery.timeout_seconds.to_string(),
-        mode.as_str().into(),
-        format!("{GUEST_CONTROL}/{CONTROL_PROMPT}"),
+        PROMPT.into(),
         config.agent.name().into(),
     ];
-    args.extend(config.agent.start_args().iter().copied().map(str::to_owned));
+    if recovery.resume_session {
+        args.push("--resume-session".into());
+    }
     args
 }

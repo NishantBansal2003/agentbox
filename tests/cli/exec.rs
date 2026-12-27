@@ -3,7 +3,7 @@
 use super::{CLAUDE, CODEX};
 use crate::common::{Action, Sandbox, Step, assert_command_failure};
 use rustix::fs::{FlockOperation, flock};
-use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -12,34 +12,27 @@ use std::path::PathBuf;
 
 const ARGS: &[&str] = &["exec", "run", "--", "printf", "a b"];
 
-/// VM request fields captured by the fake Node process for exec tests.
-#[derive(Deserialize, Serialize)]
-struct Request {
-    /// Resolved SDK entry point and guest image.
-    sdk: PathBuf,
-    image: PathBuf,
-    /// Guest executable and arguments, before any shell preparation.
-    command: Vec<String>,
-    /// Host directory exported for results.
-    output: Option<PathBuf>,
-    /// Read-only seed mount in copy mode.
-    source: Option<PathBuf>,
-    /// Writable project mount in host mode.
-    checkout: Option<PathBuf>,
-    /// Host disk path present only when exec is asked to persist.
-    disk: Option<PathBuf>,
-    /// Expected pairs of guest mount name and host path.
-    references: Vec<(String, PathBuf)>,
-    /// Reference names the guest also shows at their host paths.
-    host_path_references: Vec<String>,
-    /// RAM in GiB forwarded from the manifest.
-    memory_gib: Option<u16>,
-    /// Minimum root disk size in GiB forwarded from the manifest.
-    disk_gib: Option<u16>,
-    /// Virtual CPU count forwarded from the manifest.
-    cpus: Option<u16>,
-    /// Login uses a private workspace.
-    login: bool,
+pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+pub fn sandbox(root: &std::path::Path) -> Value {
+    let mut options = json!({"imagePath":root.join("image"),"vmm":"qemu","accel":"kvm"});
+    if cfg!(target_arch = "x86_64") {
+        options["cpu"] = json!("host,vmx=off,svm=off");
+    }
+    options
+}
+
+pub fn task_env() -> Value {
+    json!({
+        "PATH": PATH, "AGENTBOX_OUT": "/data/out", "IS_SANDBOX": "1",
+        "GIT_CONFIG_NOSYSTEM":"1", "GIT_CONFIG_GLOBAL":"/dev/null",
+        "GIT_AUTHOR_NAME":"Agentbox", "GIT_AUTHOR_EMAIL":"agentbox@localhost",
+        "GIT_COMMITTER_NAME":"Agentbox", "GIT_COMMITTER_EMAIL":"agentbox@localhost",
+        "GIT_CONFIG_COUNT":"3", "GIT_CONFIG_KEY_0":"safe.directory",
+        "GIT_CONFIG_VALUE_0":"/data/project", "GIT_CONFIG_KEY_1":"core.hooksPath",
+        "GIT_CONFIG_VALUE_1":"/dev/null", "GIT_CONFIG_KEY_2":"commit.gpgSign",
+        "GIT_CONFIG_VALUE_2":"false"
+    })
 }
 
 #[test]
@@ -54,10 +47,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
     fs::create_dir(root.join("docs")).unwrap();
     fs::create_dir(root.join("tools")).unwrap();
 
-    for (mode, source, checkout, prefix) in [
-        ("copy", Some(&project), None, ".."),
-        ("host", None, Some(&project), "~"),
-    ] {
+    for (mode, workspace, prefix) in [("copy", "temporary", ".."), ("host", "host", "~")] {
         fs::write(
             root.join("run/run.toml"),
             format!(
@@ -65,7 +55,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
             ),
         )
         .unwrap();
-        let index = home.expect(&Step::new("node", Action::Request, 23));
+        let index = home.expect(&Step::new("node", Action::Output, 23));
         let output = home
             .command(ARGS)
             .env("GH_TOKEN", "synthetic-token")
@@ -73,34 +63,43 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(23), "{mode}: {output:?}");
-        let request: Request = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.stdout, b"", "{mode}");
         let call = home.call(index);
-        assert_eq!(output.stdout, call.argv[4].as_bytes(), "{mode}");
+        let mut options = sandbox(root);
+        options["memory"] = json!("3G");
+        options["cpus"] = json!(1);
+        let setup = format!(
+            r#"{{"mode":"task","options":{{"workspace":"{workspace}","background":false,"binds":[["tools","{}/tools"]]}}}}"#,
+            root.display()
+        );
+        let control =
+            json!({"path":"/control","source":call.cwd.join("control"),"kind":"read-only"});
+        let (first, second) = if mode == "copy" {
+            (
+                json!({"path":"/source","source":project,"kind":"read-only"}),
+                control,
+            )
+        } else {
+            (
+                control,
+                json!({"path":"/project","source":project,"kind":"checkout"}),
+            )
+        };
         assert_eq!(
-            serde_json::to_vec(&request).unwrap(),
-            output.stdout,
+            call.bridge,
+            json!({
+                "sdk":root.join("sdk.mjs"), "sandbox":options, "rootfs":{"size":"20G"},
+                "terminal":false, "stop_marker":null, "logout":null, "mounts":[
+                    {"path":"/out","source":root.join("run/out"),"kind":"writable"},
+                    {"path":"/refs/docs","source":root.join("docs"),"kind":"read-only"},
+                    {"path":"/refs/tools","source":root.join("tools"),"kind":"read-only"},
+                    first,second
+                ],
+                "command":["/data/control/agentbox","__guest-setup",setup,"--","printf","a b"],
+                "env":task_env()
+            }),
             "{mode}"
         );
-        assert_eq!(request.sdk, root.join("sdk.mjs"), "{mode}");
-        assert_eq!(request.image, root.join("image"), "{mode}");
-        assert!(!request.login, "{mode}");
-        assert_eq!(request.command, ["printf", "a b"], "{mode}");
-        assert_eq!(request.output, Some(root.join("run/out")), "{mode}");
-        assert_eq!(request.source.as_ref(), source, "{mode}");
-        assert_eq!(request.checkout.as_ref(), checkout, "{mode}");
-        assert_eq!(
-            request.references,
-            [
-                ("docs".into(), root.join("docs")),
-                ("tools".into(), root.join("tools"))
-            ],
-            "{mode}"
-        );
-        assert_eq!(request.host_path_references, ["tools"], "{mode}");
-        assert_eq!(request.memory_gib, Some(3), "{mode}");
-        assert_eq!(request.disk_gib, Some(20), "{mode}");
-        assert_eq!(request.cpus, Some(1), "{mode}");
-        assert_eq!(request.disk, None, "{mode}");
     }
 }
 
@@ -120,8 +119,10 @@ fn exec_preserves_arguments_and_streams() {
     let call = home.call(index);
     assert_eq!(call.stdin, b"input\0");
     assert!(!call.cwd.exists());
-    let request: Request = serde_json::from_str(&call.argv[4]).unwrap();
-    assert_eq!(request.command, ["printf", "a b", "--help", "", "-"]);
+    assert_eq!(
+        call.bridge["command"].as_array().unwrap()[4..],
+        ["printf", "a b", "--help", "", "-"]
+    );
 }
 
 #[test]
@@ -150,7 +151,7 @@ fn exec_reports_unencodable_request() {
     let output = home.run(ARGS);
     assert_eq!(
         assert_command_failure(&output),
-        "cannot encode the Gondolin execution request: path contains invalid UTF-8 characters\n"
+        "cannot encode bridge.json: path contains invalid UTF-8 characters\n"
     );
 }
 
@@ -180,14 +181,11 @@ fn exec_rejects_nested_special_files_but_skips_symlinks() {
         );
         fs::rename(&socket, task.join("outside")).unwrap();
         symlink(task.join("outside"), &socket).unwrap();
-        let index = home.expect(&Step::new("node", Action::Request, 0));
+        let index = home.expect(&Step::new("node", Action::Output, 0));
         let output = home.run(ARGS);
         assert_eq!(output.status.code(), Some(0), "{share}");
-        assert_eq!(
-            output.stdout,
-            home.call(index).argv[4].as_bytes(),
-            "{share}"
-        );
+        assert_eq!(output.stdout, b"", "{share}");
+        assert_eq!(home.call(index).bridge["command"][4], "printf", "{share}");
     }
 }
 
@@ -245,20 +243,20 @@ fn exec_keeps_a_stable_disk_and_excludes_concurrent_use() {
     fs::write(root.join("sdk.mjs"), "").unwrap();
     fs::create_dir(root.join("image")).unwrap();
     fs::write(root.join("run/run.toml"), CODEX).unwrap();
-    home.expect(&Step::new("node", Action::Request, 0));
-    home.expect(&Step::new("node", Action::Request, 0));
     let mut args = ARGS.to_vec();
     args.insert(1, "--persist");
-
     let run = || home.run(&args);
-    let disk = |output: std::process::Output| {
+    let disk = || {
+        let index = home.expect(&Step::new("node", Action::Output, 0));
+        let output = run();
         assert!(output.status.success(), "{output:?}");
-        serde_json::from_slice::<Request>(&output.stdout)
-            .unwrap()
-            .disk
-            .unwrap()
+        PathBuf::from(
+            home.call(index).bridge["sandbox"]["rootDiskPath"]
+                .as_str()
+                .unwrap(),
+        )
     };
-    let path = disk(run());
+    let path = disk();
     assert!(path.starts_with(root.join("run/.agentbox-gondolin")));
     let digest = Sha256::digest(format!("\0{}/image\0", root.display()));
     assert_eq!(
@@ -275,7 +273,7 @@ fn exec_keeps_a_stable_disk_and_excludes_concurrent_use() {
             & 0o777,
         0o700
     );
-    assert_eq!(disk(run()), path);
+    assert_eq!(disk(), path);
     let lock = fs::File::open(path.with_extension("lock")).unwrap();
     flock(&lock, FlockOperation::LockExclusive).unwrap();
     let output = run();
@@ -375,35 +373,29 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
         ),
     )
     .unwrap();
-    home.expect(&Step::new("node", Action::Request, 0));
+    home.expect(&Step::new("node", Action::Output, 0));
 
     let output = home.run(&["login", "run"]);
     assert!(output.status.success(), "{output:?}");
-    let request: Request = serde_json::from_slice(&output.stdout).unwrap();
+    let call = home.call(0);
+    let digest = Sha256::digest(format!(
+        "login\0codex\0\0{0}/image\0{0}/run/project\0",
+        root.display()
+    ));
+    let mut options = sandbox(root);
+    options["memory"] = json!("3G");
+    options["rootDiskFormat"] = json!("raw");
+    options["rootDiskPath"] = json!(root.join(format!("run/.agentbox-gondolin/{digest:x}.ext4")));
     assert_eq!(
-        request.command,
-        [
-            "codex",
-            "login",
-            "-c",
-            "forced_login_method=chatgpt",
-            "-c",
-            "cli_auth_credentials_store=file",
-            "--device-auth"
-        ]
+        call.bridge,
+        json!({
+            "sdk":root.join("sdk.mjs"), "sandbox":options, "rootfs":{"size":"20G"},
+            "terminal":true, "stop_marker":null, "logout":null, "env":{"PATH":PATH},
+            "mounts":[{"path":"/control","source":call.cwd.join("control"),"kind":"read-only"}],
+            "command":["/data/control/agentbox","__guest-setup",r#"{"mode":"login"}"#,"--",
+                "codex","login","-c","forced_login_method=chatgpt","-c","cli_auth_credentials_store=file","--device-auth"]
+        })
     );
-    assert_eq!(request.output, None);
-    assert_eq!(request.source, None);
-    assert_eq!(request.checkout, None);
-    assert_eq!(request.references, [] as [(String, PathBuf); 0]);
-    assert!(
-        request
-            .disk
-            .unwrap()
-            .starts_with(root.join("run/.agentbox-gondolin"))
-    );
-    assert_eq!(request.disk_gib, Some(20));
-    assert!(request.login);
     assert!(!home.call(0).cwd.exists());
     assert!(!root.join("run/out").exists());
 }
@@ -424,18 +416,21 @@ fn login_shares_the_provider_disk_with_start() {
         root.display()
     ));
     let disk = root.join(format!("run/.agentbox-gondolin/{digest:x}.ext4"));
-    let request: Request = serde_json::from_str(&login.argv[4]).unwrap();
-    assert_eq!(request.command, ["claude", "auth", "login", "--claudeai"]);
-    assert!(request.login);
-    assert_eq!(request.disk, Some(disk.clone()));
+    let request = login.bridge;
+    assert_eq!(
+        request["command"].as_array().unwrap()[4..],
+        ["claude", "auth", "login", "--claudeai"]
+    );
+    assert_eq!(request["terminal"], true);
+    assert_eq!(request["sandbox"]["rootDiskPath"], json!(disk));
     super::runs::assert_success(&home, &["start", "run"]);
     super::runs::assert_success(&home, &["stop", "run"]);
-    let saved: Request = serde_json::from_str(&home.launch()).unwrap();
-    assert_eq!(saved.disk, Some(disk));
-    assert_eq!(saved.sdk, root.join("sdk.mjs"));
-    assert_eq!(saved.image, root.join("image"));
-    assert_eq!(request.sdk, saved.sdk);
-    assert_eq!(request.image, saved.image);
+    let saved: Value = serde_json::from_str(&home.launch()).unwrap();
+    assert_eq!(saved["disk"], json!(disk));
+    assert_eq!(saved["sdk"], json!(root.join("sdk.mjs")));
+    assert_eq!(saved["image"], json!(root.join("image")));
+    assert_eq!(request["sdk"], saved["sdk"]);
+    assert_eq!(request["sandbox"]["imagePath"], saved["image"]);
 }
 
 #[test]
@@ -453,9 +448,12 @@ fn login_reports_bridge_failure() {
         "Gondolin subscription login exited with status 23\n"
     );
     assert!(!home.call(index).cwd.exists());
-    let assets: Request = serde_json::from_str(&home.call(index).argv[4]).unwrap();
-    assert_eq!(assets.sdk, home.path().join("sdk.mjs"));
-    assert_eq!(assets.image, home.path().join("image"));
+    let assets = home.call(index).bridge;
+    assert_eq!(assets["sdk"], json!(home.path().join("sdk.mjs")));
+    assert_eq!(
+        assets["sandbox"]["imagePath"],
+        json!(home.path().join("image"))
+    );
 }
 
 #[test]
