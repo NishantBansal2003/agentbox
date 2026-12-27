@@ -8,7 +8,8 @@ when the agent writes `out/DONE`.
 ## Set up once
 
 You need Linux with access to `/dev/kvm`, since every task runs in a VM, plus
-Rust, Node.js, Docker and QEMU with `qemu-img`.
+Rust, Node.js, Docker, QEMU with `qemu-img` and e2fsprogs, which provides
+`tune2fs`.
 
 1. Install Agentbox from its checkout:
 
@@ -408,6 +409,10 @@ reference also can't sit inside your checkout.
 Docker, Go, Rust, JDK 21, Maven, Node.js, tmux and common build tools. It also
 has the libraries a host-built AFL++ with Nyx mode needs. Use an Ubuntu 26.04
 host, so programs built on your host also run in the VM.
+
+Rebuild the image only when no stopped task still needs `agentbox resume`.
+Resuming boots the new kernel with the old kernel modules on the task's
+disk. If the versions differ, Docker can no longer start on that disk.
 
 Every VM runs the host's Agentbox binary, including `login` and `exec`.
 The guest needs the same CPU architecture, a compatible ELF loader and

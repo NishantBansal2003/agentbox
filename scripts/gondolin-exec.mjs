@@ -1,8 +1,10 @@
 // Run an Agentbox command in a local VM through Gondolin 0.14.0.
+import { execFile } from 'node:child_process';
 import { constants, existsSync, lstatSync } from 'node:fs';
 import { copyFile, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 
 // Exit codes the shell convention assigns to each handled signal.
 const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143 };
@@ -82,7 +84,6 @@ try {
     await runCommand();
   }
 } catch (error) {
-  if (!logout && !interrupted && vm) await checkBinary(vm);
   if (!interrupted) console.error(`Gondolin execution failed: ${error.message}`);
   process.exitCode = interrupted ?? 1;
 } finally {
@@ -204,6 +205,9 @@ async function prepareDisk(disk, image) {
     const copy = join(staging, 'rootfs.ext4');
     // Prefer a copy-on-write clone and fall back to a regular copy.
     await copyFile(rootfsPath, copy, constants.COPYFILE_FICLONE);
+    // Gondolin images lack a journal. A retained disk must recover even
+    // when a stop during boot or a crash prevents the guest from syncing.
+    await promisify(execFile)('tune2fs', ['-O', 'has_journal', copy]);
     await rename(copy, disk);
   } finally {
     await rm(staging, { recursive: true, force: true });

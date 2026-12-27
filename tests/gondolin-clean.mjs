@@ -19,11 +19,12 @@ export const VM = {
         log('start ' + startTimeoutMs);
         if (disk.endsWith('/interrupt.ext4')) process.emit('SIGINT');
       },
-      exec(argv) {
+      async exec(argv) {
+        if (!disk) throw new Error('VM disconnected');
         log(argv.at(-1));
         return { ok: true, stdoutBuffer: Buffer.alloc(0), json: () => ({ exit: 0 }) };
       },
-      async close() { log('close'); },
+      async close() { if (disk) log('close'); },
     };
   },
 };
@@ -33,11 +34,18 @@ if (process.argv[1] === import.meta.filename) {
   try {
     const state = join(task, '.agentbox-gondolin');
     mkdirSync(state, { mode: 0o700 });
-    writeFileSync(join(task, 'run.toml'), `[gondolin]\nsdk="${import.meta.filename}"\nimage="."`);
+    mkdirSync(join(task, 'image'));
+    writeFileSync(join(task, 'PROMPT.md'), '');
+    writeFileSync(join(task, 'run.toml'), `agent="claude"\n[gondolin]\nsdk="${import.meta.filename}"\nimage="image"`);
+    const env = { HOME: task, PATH: process.env.PATH };
+    const exec = spawnSync(process.argv[2], ['exec', task, '--', 'true'], { env });
+    assert.equal(exec.status, 1);
+    assert.equal(exec.stdout.length, 0);
+    assert.equal(exec.stderr.toString(), 'Gondolin execution failed: VM disconnected\n');
     for (const name of ['interrupt', 'unconfirmed']) {
       const disk = join(state, name + '.ext4');
       writeFileSync(disk, '');
-      const result = spawnSync(process.argv[2], ['clean', '-y', task], { env: { HOME: task, PATH: process.env.PATH } });
+      const result = spawnSync(process.argv[2], ['clean', '-y', task], { env });
       assert.equal(result.status, 1, result.stderr.toString());
       assert.equal(readFileSync(disk, 'utf8'), name === 'interrupt'
         ? 'start 30000\nclose\n' : 'start 30000\nclaude\nclose\n');

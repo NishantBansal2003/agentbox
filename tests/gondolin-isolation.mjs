@@ -89,6 +89,7 @@ plain = "plain"
     `, ['--persist']), 23);
   assert.equal(await run(join(fixture, 'copy'), `
       set -eu
+      test -d /proc/fs/jbd2/vda-8
       test "$(cat reference)" = changed
       echo persistent-copy > "$AGENTBOX_OUT/result"
     `, ['--persist']), 0);
