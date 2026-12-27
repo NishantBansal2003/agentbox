@@ -29,14 +29,16 @@ impl LogsArgs {
         let mut log = state.open_log()?;
         let mut output = io::stdout().lock();
         loop {
-            io::copy(&mut log, &mut output).map_err(GondolinError::State)?;
-            output.flush().map_err(GondolinError::State)?;
-            if !self.follow || !state.active()? {
-                // The worker may have written between EOF and lock release.
-                io::copy(&mut log, &mut output).map_err(GondolinError::State)?;
-                return Ok(());
+            // Check first so the final read includes the last writes.
+            let running = self.follow && state.active()?;
+            match io::copy(&mut log, &mut output).and_then(|_| output.flush()) {
+                Ok(()) if running => thread::sleep(POLL),
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+                Err(e) => {
+                    return Err(GondolinError::File("stream to stdout from", state.log(), e).into());
+                }
             }
-            thread::sleep(POLL);
         }
     }
 }

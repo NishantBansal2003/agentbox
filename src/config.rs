@@ -1,10 +1,10 @@
 //! Validate a run without starting an agent or modifying its workspace.
 
 use crate::agent::Agent;
+use fs_err as fs;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
@@ -219,13 +219,8 @@ pub enum ConfigError {
     #[error("set [gondolin] sdk and image in run.toml")]
     MissingGondolin,
     /// The manifest could not be read or a task path could not be resolved.
-    #[error("cannot read {path}: {source}")]
-    Read {
-        /// Host path that could not be accessed.
-        path: PathBuf,
-        /// Underlying filesystem error.
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Io(#[from] io::Error),
     /// The manifest TOML did not match the task schema.
     #[error("invalid {path}: {source}")]
     Parse {
@@ -305,7 +300,7 @@ impl Config {
         if !prompt.is_file() {
             return Err(ConfigError::Prompt(prompt));
         }
-        let resolved_task_dir = canonical_path(task_dir)?;
+        let resolved_task_dir = fs::canonicalize(task_dir)?;
         let output_dir = workspace.output_directory(&resolved_task_dir, &prompt)?;
         if matches!(workspace.mode, WorkspaceMode::Host) {
             workspace.validate_host_checkout()?;
@@ -378,10 +373,7 @@ impl Limits {
 /// Report unreadable or malformed task settings.
 fn read_manifest<T: serde::de::DeserializeOwned>(task_dir: &Path) -> Result<T, ConfigError> {
     let manifest = task_dir.join("run.toml");
-    let text = fs::read_to_string(&manifest).map_err(|source| ConfigError::Read {
-        path: manifest.clone(),
-        source,
-    })?;
+    let text = fs::read_to_string(&manifest)?;
     toml::from_str(&text).map_err(|source| ConfigError::Parse {
         path: manifest,
         source,
@@ -489,7 +481,7 @@ impl ReferenceManifest {
         // A reference shown at its host path must not cover the guest's own
         // system directories or Agentbox's mounts.
         if host_path {
-            let canonical = canonical_path(&reference_dir)?;
+            let canonical = fs::canonicalize(&reference_dir)?;
             validate_guest_path(&name, &canonical)?;
         }
         Ok(Reference {
@@ -517,7 +509,7 @@ impl Workspace {
                 .iter()
                 .map(|reference| reference.directory.as_path()),
         ) {
-            let input = canonical_path(path)?;
+            let input = fs::canonicalize(path)?;
             // A nested path would share files between the input and output
             // mounts.
             if output_dir.starts_with(&input) || input.starts_with(&output_dir) {
@@ -548,9 +540,9 @@ impl Workspace {
         {
             return Err(ConfigError::HostCheckout(directory.clone()));
         }
-        let workspace_dir = canonical_path(directory)?;
+        let workspace_dir = fs::canonicalize(directory)?;
         for reference in &self.references {
-            let reference_dir = canonical_path(&reference.directory)?;
+            let reference_dir = fs::canonicalize(&reference.directory)?;
             if reference_dir.starts_with(&workspace_dir)
                 || workspace_dir.starts_with(&reference_dir)
             {
@@ -585,18 +577,6 @@ fn resolve_manifest_path(task_dir: &Path, path: &Path) -> Result<PathBuf, Config
         Ok(rest) => Ok(env::home_dir().ok_or(ConfigError::NoHome)?.join(rest)),
         Err(_) => Ok(task_dir.join(path)),
     }
-}
-
-/// Resolve a path before checking mount overlap.
-///
-/// # Errors
-///
-/// Returns an error if the path cannot be resolved.
-fn canonical_path(path: &Path) -> Result<PathBuf, ConfigError> {
-    path.canonicalize().map_err(|source| ConfigError::Read {
-        path: path.into(),
-        source,
-    })
 }
 
 #[cfg(test)]

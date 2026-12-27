@@ -1,8 +1,8 @@
 //! Persist a provider session and pending quota reset between invocations.
 
 use super::events::SupervisorEvent;
+use fs_err as fs;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;

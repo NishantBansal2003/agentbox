@@ -13,6 +13,7 @@ clap = { version = "4", default-features = false, features = [
   "suggestions",
   "usage",
 ] }
+fs-err = "3"
 jiff = { version = "1", default-features = false, features = [
   "std",
   "tz-system",

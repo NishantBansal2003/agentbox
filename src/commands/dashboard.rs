@@ -306,7 +306,10 @@ fn render_task(
     let status = Status::read(task);
     let state = RunState::of_task(task);
     let plan = state.as_ref().ok().and_then(|state| state.plan().ok());
-    let log = state.and_then(|state| state.open_log()).ok();
+    let log = state
+        .and_then(|state| state.open_log())
+        .ok()
+        .map(fs_err::File::into_file);
     let summary = log
         .and_then(|log| cache.log.update(log).ok())
         .map(|()| &cache.log.summary);

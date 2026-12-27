@@ -401,7 +401,9 @@ fn clean_inaccessible_assets_retain_disks() {
             b"disk",
             "{name}"
         );
-        assert!(String::from_utf8(result.stderr).unwrap().ends_with(&format!("You can retry agentbox clean.\nManual deletion: rm -rf '{}'\nWarning: manual deletion may leave the token valid.\n",root.join(STATE).display())));
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(!stderr.contains("\n.\n"), "{stderr}");
+        assert!(stderr.ends_with(&format!(".\nYou can retry agentbox clean.\nManual deletion: rm -rf '{}'\nWarning: manual deletion may leave the token valid.\n",root.join(STATE).display())));
     }
 }
 
@@ -412,7 +414,7 @@ fn clean_requires_gondolin_to_sign_out_a_disk() {
     let result = home.run(CLEAN);
     assert_eq!(result.status.code(), Some(1));
     assert!(String::from_utf8(result.stderr).unwrap().contains(
-        "a.ext4: set [gondolin] sdk and image in run.toml. You can retry agentbox clean."
+        "a.ext4: set [gondolin] sdk and image in run.toml.\nYou can retry agentbox clean."
     ));
     assert_eq!(
         fs::read(home.path().join(STATE).join("a.ext4")).unwrap(),
@@ -460,7 +462,7 @@ fn clean_no_manifest_quotes_manual_command() {
     assert_eq!(result.status.code(), Some(1));
     let stderr = String::from_utf8(result.stderr).unwrap();
     let root = root.display();
-    assert!(stderr.ends_with(&format!("Warning: unknown workspace mode. Project edits may be lost.\nERROR [agentbox] cannot sign out {root}/a 'task/.agentbox-gondolin/a.ext4: cannot read {root}/a 'task/run.toml: No such file or directory (os error 2). You can retry agentbox clean.\nManual deletion: rm -rf '{root}/a '\"'\"'task/.agentbox-gondolin'\nWarning: manual deletion may leave the token valid.\n")),"{stderr}");
+    assert!(stderr.ends_with(&format!("Warning: unknown workspace mode. Project edits may be lost.\nERROR [agentbox] cannot sign out {root}/a 'task/.agentbox-gondolin/a.ext4: failed to open file `{root}/a 'task/run.toml`: No such file or directory (os error 2).\nYou can retry agentbox clean.\nManual deletion: rm -rf '{root}/a '\"'\"'task/.agentbox-gondolin'\nWarning: manual deletion may leave the token valid.\n")),"{stderr}");
 }
 
 #[test]
@@ -477,7 +479,9 @@ fn clean_requires_complete_success_but_reports_the_first_failure() {
         let result = home.run(CLEAN);
         assert_eq!(result.status.code(), Some(1), "{outcome}");
         assert!(
-            String::from_utf8(result.stderr).unwrap().contains(reason),
+            String::from_utf8(result.stderr).unwrap().contains(&format!(
+                "a.ext4: {reason}.\nYou can retry agentbox clean.\n"
+            )),
             "{outcome}"
         );
         assert!(home.path().join(STATE).join("a.ext4").exists(), "{outcome}");
@@ -608,7 +612,7 @@ fn clean_hidden_helper_refuses_host_execution() {
     assert_eq!(result.status.code(), Some(1));
     assert_eq!(
         result.stderr,
-        b"ERROR [agentbox] cannot manage Gondolin run: logout helper requires guest setup\n"
+        b"ERROR [agentbox] logout helper requires guest setup\n"
     );
 }
 

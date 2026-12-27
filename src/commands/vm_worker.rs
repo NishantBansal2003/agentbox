@@ -2,9 +2,9 @@
 
 use super::CommandError;
 use crate::runs::RunState;
-use crate::vm::{self, GondolinError, lifecycle_error};
+use crate::vm::{self, GondolinError};
 use clap::Args;
-use std::fs;
+use fs_err as fs;
 use std::path::PathBuf;
 
 /// Internal command that holds the VM and disk locks for one invocation.
@@ -25,15 +25,12 @@ impl VmWorkerArgs {
         let state = RunState::from_dir(self.state);
         let _worker = vm::lock_path(&state.worker_lock())?;
         let request = state.plan()?;
-        let disk = request
-            .disk
-            .as_ref()
-            .ok_or_else(|| lifecycle_error("missing retained VM disk"))?;
+        let disk = request.disk.as_ref().ok_or(GondolinError::MissingDisk)?;
         let _disk = vm::lock_path(&disk.with_extension("lock"))?;
-        fs::write(state.ready_marker(), []).map_err(GondolinError::State)?;
+        fs::write(state.ready_marker(), [])?;
         let status = vm::run(&request);
         let code = status.as_ref().copied().unwrap_or(1);
-        fs::write(state.exit_record(), code.to_string()).map_err(GondolinError::State)?;
+        fs::write(state.exit_record(), code.to_string())?;
         Ok(status?)
     }
 }

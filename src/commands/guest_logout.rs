@@ -3,10 +3,10 @@
 use super::CommandError;
 use crate::agent::Agent;
 use crate::guest::{BINARY, HOME, LogoutOutcome};
-use crate::vm::{exit_code, lifecycle_error};
+use crate::vm::{GondolinError, exit_code};
 use clap::Args;
 use std::env;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::Stdio;
 
@@ -27,10 +27,9 @@ impl GuestLogoutArgs {
             env::current_exe().ok().as_deref(),
             env::var_os("HOME").as_deref(),
         ) {
-            return Err(lifecycle_error("logout helper requires guest setup").into());
+            return Err(GondolinError::OutsideGuest.into());
         }
-        let provider = Agent::parse(&self.provider)
-            .ok_or_else(|| lifecycle_error("unknown logout provider"))?;
+        let provider = Agent::parse(&self.provider).ok_or(GondolinError::UnknownProvider)?;
         let outcome = match present(Path::new(HOME), provider) {
             Ok(false) => LogoutOutcome::Absent,
             Err(_) => LogoutOutcome::InvalidStore,
@@ -45,7 +44,11 @@ impl GuestLogoutArgs {
                     LogoutOutcome::Exit(exit_code(status))
                 }),
         };
-        serde_json::to_writer(io::stdout(), &outcome).map_err(crate::vm::GondolinError::Request)?;
+        let report =
+            serde_json::to_vec(&outcome).expect("logout outcomes are names or numeric exit codes");
+        io::stdout()
+            .write_all(&report)
+            .map_err(GondolinError::Stdout)?;
         Ok(())
     }
 }

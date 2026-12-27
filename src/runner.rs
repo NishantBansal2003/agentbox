@@ -2,10 +2,10 @@
 
 use self::checkpoint::Checkpoint;
 use crate::agent::Agent;
+use fs_err::{self as fs, File};
 use serde::Deserialize;
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, File};
 use std::io::{self, Write};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
@@ -323,7 +323,7 @@ impl Runner {
         if let Some(effort) = &self.effort {
             self.agent.apply_effort(&mut provider_command, effort);
         }
-        provider_command.stdin(File::open(&self.prompt)?);
+        provider_command.stdin(File::open(&self.prompt)?.into_file());
         Ok(provider_command)
     }
 }

@@ -95,6 +95,19 @@ fn serve_sorts_tasks_and_skips_stale_records() {
 }
 
 #[test]
+fn serve_reports_unreadable_registry() {
+    let home = tempfile::tempdir().unwrap();
+    let registry = home.path().join("state/agentbox/gondolin-runs");
+    fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    fs::write(&registry, []).unwrap();
+    let response = dashboard_response(&home);
+    assert!(response.starts_with("HTTP/1.1 500 "));
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    let error = fs_err::read_dir(registry).unwrap_err();
+    assert_eq!(body, format!("<p>{error}</p>"));
+}
+
+#[test]
 fn serve_reports_corrupt_registry() {
     let home = retained_run();
     fs::write(

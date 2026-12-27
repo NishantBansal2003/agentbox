@@ -14,8 +14,8 @@ fn check_requires_run_manifest() {
     fs::write(task_dir.join("job.toml"), VALID).unwrap();
     assert!(matches!(
         Config::load(task_dir),
-        Err(ConfigError::Read { path, source })
-            if path == task_dir.join("run.toml") && source.kind() == io::ErrorKind::NotFound
+        Err(ConfigError::Io(source))
+            if source.to_string() == fs::read_to_string(task_dir.join("run.toml")).unwrap_err().to_string() && source.kind() == io::ErrorKind::NotFound
     ));
 }
 

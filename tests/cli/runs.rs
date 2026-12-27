@@ -144,7 +144,7 @@ fn start_registry_errors() {
         .unwrap();
     assert_eq!(
         assert_command_failure(&output),
-        "cannot manage Gondolin run: no host state directory is configured\n"
+        "no host state directory is configured\n"
     );
     let home = fixture();
     let registry = home.path().join("state/agentbox/gondolin-runs");
@@ -156,6 +156,22 @@ fn start_registry_errors() {
             "Gondolin state must be a private directory owned by the current user: {}\n",
             registry.display()
         )
+    );
+}
+
+#[test]
+fn start_reports_an_obstructed_worker_marker() {
+    let home = fixture();
+    let state = home.path().join(STATE);
+    let marker = state.join("stop");
+    fs::create_dir_all(&marker).unwrap();
+    for dir in [state.parent().unwrap(), &state] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let error = fs_err::remove_file(marker).unwrap_err();
+    assert_eq!(
+        assert_command_failure(&home.run(&["start", "run"])),
+        format!("{error}\n")
     );
 }
 
@@ -191,17 +207,17 @@ fn start_stop_and_resume_reuse_the_saved_plan() {
     assert!(home.path().join(STATE).join("ready").is_file());
     assert_eq!(
         assert_command_failure(&home.run(&["start", "run"])),
-        "cannot manage Gondolin run: task already has a running VM\n"
+        "task already has a running VM\n"
     );
     assert_eq!(
         assert_command_failure(&home.run(&["resume", "run"])),
-        "cannot manage Gondolin run: only an unfinished, stopped VM can be resumed\n"
+        "only an unfinished, stopped VM can be resumed\n"
     );
     assert_success(&home, &["stop", "run"]);
     assert_success(&home, &["stop", "run"]);
     assert_eq!(
         assert_command_failure(&home.run(&["start", "run"])),
-        "cannot manage Gondolin run: task already has a retained run; use resume\n"
+        "task already has a retained run; use resume\n"
     );
     let state = home.path().join(STATE);
     let original = home.launch();
@@ -390,6 +406,16 @@ fn vm_worker_exit_record() {
 }
 
 #[test]
+fn vm_worker_reports_missing_state_parent() {
+    let home = fixture();
+    let error = fs::create_dir(home.path().join(STATE)).unwrap_err();
+    assert_eq!(
+        assert_command_failure(&home.run(WORKER)),
+        format!("cannot create directory {STATE}: {error}\n")
+    );
+}
+
+#[test]
 fn vm_worker_missing_disk() {
     let home = fixture();
     let state = home.path().join(STATE);
@@ -402,17 +428,49 @@ fn vm_worker_missing_disk() {
     .unwrap();
     assert_eq!(
         assert_command_failure(&home.run(WORKER)),
-        "cannot manage Gondolin run: missing retained VM disk\n"
+        "missing retained VM disk\n"
     );
     assert!(!state.join("ready").exists());
     assert!(!state.join("exit").exists());
     assert_eq!(
         assert_command_failure(&home.run(&["resume", "run"])),
-        "cannot manage Gondolin run: VM worker exited before launch; see agentbox logs\n"
+        "VM worker exited before launch; see agentbox logs\n"
     );
     assert_eq!(
         fs::read(state.join("output.log")).unwrap(),
-        b"ERROR [agentbox] cannot manage Gondolin run: missing retained VM disk\n"
+        b"ERROR [agentbox] missing retained VM disk\n"
+    );
+}
+
+#[test]
+fn logs_closed_stdout_exits_quietly() {
+    let home = fixture();
+    let state = home.path().join(STATE);
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("launch.json"), b"{").unwrap();
+    fs::write(state.join("output.log"), b"line\n").unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let result = home
+        .command(&["logs", "run"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert_eq!(result.stderr, b"");
+}
+
+#[test]
+fn logs_reports_read_errors() {
+    let home = fixture();
+    let state = home.path().join(STATE);
+    let log = state.join("output.log");
+    fs::create_dir_all(&log).unwrap();
+    fs::write(state.join("launch.json"), b"{").unwrap();
+    let error = fs_err::read(&log).unwrap_err();
+    assert_eq!(
+        assert_command_failure(&home.run(&["logs", "run"])),
+        format!("cannot stream to stdout from {}: {error}\n", log.display())
     );
 }
 
@@ -423,14 +481,20 @@ fn logs_read_bytes_without_decoding_the_plan() {
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("launch.json"), b"{").unwrap();
     let log = state.join("output.log");
-    assert!(
-        assert_command_failure(&home.run(&["logs", "run"]))
-            .starts_with("cannot create private Gondolin state: ")
+    assert_eq!(
+        assert_command_failure(&home.run(&["logs", "run"])),
+        format!("{}\n", fs_err::File::open(&log).unwrap_err())
     );
     let bytes = b"raw\xff\0\npartial";
     fs::write(log, bytes).unwrap();
     for args in [&["logs", "run"][..], &["logs", "run", "-f"]] {
-        let output = home.run(args);
+        let output = wait(
+            home.command(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
         assert_eq!(output.status.code(), Some(0), "{args:?}");
         assert_eq!(output.stdout, bytes, "{args:?}");
         assert_eq!(output.stderr, b"", "{args:?}");
@@ -443,7 +507,7 @@ fn resume_missing_state() {
     for command in ["stop", "resume", "logs"] {
         assert_eq!(
             assert_command_failure(&home.run(&[command, "run"])),
-            "cannot manage Gondolin run: no retained Gondolin run for this task\n",
+            "no retained Gondolin run for this task\n",
             "{command}"
         );
     }

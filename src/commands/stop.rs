@@ -2,9 +2,9 @@
 
 use super::CommandError;
 use crate::runs::{POLL, RunState};
-use crate::vm::{self, GondolinError, lifecycle_error};
+use crate::vm::{self, GondolinError};
 use clap::Args;
-use std::fs;
+use fs_err as fs;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,13 +32,11 @@ impl StopArgs {
         if !state.active()? {
             return Ok(());
         }
-        fs::write(state.stop_marker(), []).map_err(GondolinError::State)?;
+        fs::write(state.stop_marker(), [])?;
         let started = Instant::now();
         while state.active()? {
             if started.elapsed() >= STOP_TIMEOUT {
-                return Err(
-                    lifecycle_error("timed out waiting for the Gondolin VM to stop").into(),
-                );
+                return Err(GondolinError::StopTimeout.into());
             }
             thread::sleep(POLL);
         }

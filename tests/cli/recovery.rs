@@ -132,6 +132,17 @@ fn supervise_missing_claude_reports_login_required() {
 }
 
 #[test]
+fn supervise_missing_codex_names_the_program() {
+    let root = Sandbox::new();
+    fs::remove_file(root.path().join("bin/codex")).unwrap();
+    fs::write(root.path().join("prompt"), "task").unwrap();
+    let output = root.run(&["__supervise", "1", "5", "fresh", "prompt", "codex"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, RUNNING.replace("claude", "codex").as_bytes());
+    assert_eq!(output.stderr, b"ERROR [agentbox] recovery failed: cannot start codex: No such file or directory (os error 2)\n");
+}
+
+#[test]
 fn supervise_reports_invalid_auth_status() {
     for status_json in [
         r#"{"authMethod":"api_key"}"#,
@@ -255,6 +266,13 @@ fn supervise_setup_failure() {
         root.expect(&auth);
         let output = root.run(FRESH);
         assert_eq!(output.status.code(), Some(1), "{path}");
+        if path == ".claude-state.json" {
+            let error = fs_err::read(dir.join(path)).unwrap_err();
+            assert_eq!(
+                output.stderr,
+                format!("ERROR [agentbox] recovery failed: {error}\n").as_bytes()
+            );
+        }
         assert_eq!(
             output.stdout,
             if started { RUNNING } else { "" }.as_bytes(),

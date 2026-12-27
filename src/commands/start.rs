@@ -5,9 +5,9 @@ use crate::config::Config;
 use crate::guest::BINARY;
 use crate::runner::{SUPERVISE_COMMAND, SessionMode};
 use crate::runs::{self, RunState};
-use crate::vm::{self, Background, GondolinError, Request, lifecycle_error};
+use crate::vm::{self, Background, GondolinError, Request};
 use clap::Args;
-use std::fs;
+use fs_err as fs;
 use std::path::PathBuf;
 
 /// Guest path where the bridge mounts the run's control directory
@@ -40,10 +40,10 @@ impl StartArgs {
         vm::ensure_private_directory(state.dir())?;
         let _transition = vm::lock_path(&state.transition_lock())?;
         if state.active()? {
-            return Err(lifecycle_error("task already has a running VM").into());
+            return Err(GondolinError::Running.into());
         }
         if state.launch_plan().exists() {
-            return Err(lifecycle_error("task already has a retained run; use resume").into());
+            return Err(GondolinError::Retained.into());
         }
         let (disk, disk_lock) = vm::persistent_disk(
             &private_state,
@@ -54,8 +54,8 @@ impl StartArgs {
         )?;
         let control = state.control();
         vm::install_binary(&control)?;
-        fs::copy(&config.prompt, control.join(CONTROL_PROMPT)).map_err(GondolinError::State)?;
-        fs::create_dir_all(&config.output_dir).map_err(GondolinError::State)?;
+        fs::copy(&config.prompt, control.join(CONTROL_PROMPT))?;
+        fs::create_dir_all(&config.output_dir)?;
         vm::check_tree(&config.output_dir)?;
         request.disk = Some(disk);
         request.background = Some(Background {

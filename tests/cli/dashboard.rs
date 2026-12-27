@@ -24,7 +24,7 @@ fn dashboard_requires_a_registry_location_at_startup() {
         .unwrap();
     assert_eq!(
         assert_command_failure(&output),
-        "cannot manage Gondolin run: no host state directory is configured\n"
+        "no host state directory is configured\n"
     );
 }
 

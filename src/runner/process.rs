@@ -34,7 +34,11 @@ pub fn run_turn(
         .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|e| {
+            let program = provider_command.get_program().to_string_lossy();
+            io::Error::new(e.kind(), format!("cannot start {program}: {e}"))
+        })?;
     let group = Pid::from_child(&child);
     let stdout = child.stdout.take().expect("agent stdout was piped");
     let stderr = child.stderr.take().expect("agent stderr was piped");

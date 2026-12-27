@@ -139,7 +139,7 @@ fn health_phase_precedence_and_exit_bounds() {
         fs::write(state.join("exit"), value).unwrap();
         assert_eq!(
             assert_command_failure(&status()),
-            "cannot manage Gondolin run: invalid VM exit status\n",
+            "invalid VM exit status\n",
             "{value:?}"
         );
     }
@@ -151,8 +151,27 @@ fn health_phase_precedence_and_exit_bounds() {
     assert_eq!(output.stderr, b"");
     assert_eq!(output.stdout,b"{\"phase\":\"exited\",\"exit_code\":null,\"activity\":null,\"retry_at\":null,\"blocker\":null}\n");
     fs::remove_file(state.join("output.log")).unwrap();
-    assert!(
-        assert_command_failure(&status()).starts_with("cannot create private Gondolin state: ")
+    assert_eq!(
+        assert_command_failure(&status()),
+        format!(
+            "{}\n",
+            fs_err::File::open(state.join("output.log")).unwrap_err()
+        )
+    );
+}
+
+#[test]
+fn health_reports_an_unreadable_exit_record() {
+    let home = fixture();
+    let state = home.path().join("run/.agentbox-gondolin/run");
+    let exit = state.join("exit");
+    fs::create_dir_all(&exit).unwrap();
+    fs::write(state.join("launch.json"), "{}").unwrap();
+    fs::write(state.join("output.log"), []).unwrap();
+    let error = fs_err::read_to_string(exit).unwrap_err();
+    assert_eq!(
+        assert_command_failure(&home.run(&["health", "run"])),
+        format!("{error}\n")
     );
 }
 

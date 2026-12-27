@@ -4,7 +4,7 @@ use super::CommandError;
 use crate::config::Config;
 use crate::runner::DONE;
 use crate::runs::{self, RunState};
-use crate::vm::{self, lifecycle_error};
+use crate::vm::{self, GondolinError};
 use clap::Args;
 use std::path::PathBuf;
 
@@ -29,7 +29,7 @@ impl ResumeArgs {
         let _transition = vm::lock_path(&state.transition_lock())?;
         let mut request = state.plan()?;
         if state.active()? || runs::artifact(&config.output_dir, DONE)?.is_some() {
-            return Err(lifecycle_error("only an unfinished, stopped VM can be resumed").into());
+            return Err(GondolinError::CannotResume.into());
         }
         // The embedded bridge must speak the same protocol as guest setup.
         vm::install_binary(&state.control())?;

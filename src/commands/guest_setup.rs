@@ -4,10 +4,11 @@ use super::CommandError;
 use crate::agent::{REMOVE_ENV, SET_ENV};
 use crate::guest::{BINARY, HOME, Setup, Workspace};
 use clap::Args;
+use fs_err as fs;
+use fs_err::os::unix::fs::symlink;
 use std::env;
-use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,6 +30,9 @@ pub enum SetupError {
     /// Prevent accidental setup on the host.
     #[error("guest setup must run from {BINARY}")]
     OutsideGuest,
+    /// Private directories and staging areas need custom creation options.
+    #[error("cannot create {0} at {1}: {2}")]
+    Directory(&'static str, PathBuf, #[source] io::Error),
     /// The guest filesystem or a required utility was unavailable.
     #[error("cannot prepare guest workspace: {0}")]
     Workspace(#[from] io::Error),
@@ -109,11 +113,12 @@ fn prepare(root: &Path, setup: Setup, command: &mut Command) -> Result<(), Setup
 
 /// Create the private subscription directory or reuse an existing login.
 /// Returns directory creation errors.
-fn set_home(command: &mut Command, home: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
+fn set_home(command: &mut Command, home: &Path) -> Result<(), SetupError> {
+    std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(home)?;
+        .create(home)
+        .map_err(|e| SetupError::Directory("home", home.into(), e))?;
     command.env("HOME", home);
     Ok(())
 }
@@ -135,7 +140,8 @@ fn seed(base: &Path, source: &Path) -> Result<PathBuf, SetupError> {
     fs::create_dir_all(base)?;
     let staging = tempfile::Builder::new()
         .prefix(".project.")
-        .tempdir_in(base)?;
+        .tempdir_in(base)
+        .map_err(|e| SetupError::Directory("staging directory", base.into(), e))?;
     if source.is_dir() {
         run(Command::new("/usr/bin/cp")
             .arg("-RP")
@@ -153,7 +159,8 @@ fn background_links(root: &Path, project: &Path) -> io::Result<()> {
     let workspace = root.join("workspace");
     for path in [&workspace, &workspace.join("scratch")] {
         if let Err(error) = fs::create_dir(path)
-            && (error.kind() != io::ErrorKind::AlreadyExists || !path.symlink_metadata()?.is_dir())
+            && (error.kind() != io::ErrorKind::AlreadyExists
+                || !fs::symlink_metadata(path)?.is_dir())
         {
             return Err(error);
         }
@@ -191,7 +198,10 @@ fn run(command: &mut Command) -> Result<(), SetupError> {
 /// Only a failed exec returns here.
 fn replace(command: &mut Command) -> u8 {
     let error = command.exec();
-    log::error!("cannot run guest command: {error}");
+    log::error!(
+        "cannot run {}: {error}",
+        command.get_program().to_string_lossy()
+    );
     if error.kind() == io::ErrorKind::NotFound {
         127
     } else {

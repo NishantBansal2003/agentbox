@@ -2,12 +2,13 @@
 
 use crate::config::{Config, Gondolin, Limits, WorkspaceMode};
 use crate::guest::{self, Launch, LogoutOutcome};
+use fs_err as fs;
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
 use rustix::process::{Pid, Signal, kill_process};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::env;
-use std::fs;
+use std::fs::{DirBuilder, File, Permissions};
 use std::io::{self, Read, Seek};
 use std::num::NonZeroU16;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -48,9 +49,21 @@ pub enum GondolinError {
     /// Foreground commands cannot use nested virtualization.
     #[error("Gondolin exec cannot provide nested KVM")]
     NestedKvm,
-    /// A filesystem operation on the private state or its artifacts failed.
-    #[error("cannot create private Gondolin state: {0}")]
-    State(#[source] io::Error),
+    /// Filesystem errors already carry their operation and path.
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    /// Report a filesystem operation outside fs-err.
+    #[error("cannot {0} {1}: {2}")]
+    File(&'static str, PathBuf, #[source] io::Error),
+    /// The current binary is needed for the worker and guest.
+    #[error("cannot locate the running agentbox binary: {0}")]
+    CurrentExe(#[source] io::Error),
+    /// Starting or managing the worker failed.
+    #[error("cannot run the VM worker: {0}")]
+    Worker(#[source] io::Error),
+    /// The command could not write its response.
+    #[error("cannot write to stdout: {0}")]
+    Stdout(#[source] io::Error),
     /// The private state path overlaps a runtime asset or guest share.
     #[error("Gondolin state directory overlaps a guest mount: {0}")]
     StateOverlap(PathBuf),
@@ -60,15 +73,13 @@ pub enum GondolinError {
     /// The lock at this path is held by another invocation.
     #[error("another command is using this task's Gondolin disk: {0}")]
     StateBusy(PathBuf),
-    /// Creating the host directory for guest results failed.
-    #[error("cannot create task output directory {path}: {source}")]
-    Output {
-        /// Destination for guest results.
-        path: PathBuf,
-        /// Filesystem error from directory creation.
-        source: io::Error,
-    },
-    /// Encoding JSON for a run or its status failed.
+    /// A saved JSON file could not be written.
+    #[error("cannot write JSON to {0}: {1}")]
+    Save(PathBuf, #[source] serde_json::Error),
+    /// The bridge launch settings could not be encoded.
+    #[error("cannot encode bridge.json: {0}")]
+    Bridge(#[source] serde_json::Error),
+    /// The execution request could not be encoded.
     #[error("cannot encode the Gondolin execution request: {0}")]
     Request(#[source] serde_json::Error),
     /// The saved launch plan could not be decoded.
@@ -86,20 +97,44 @@ pub enum GondolinError {
     /// The bridge returned a nonzero status during subscription sign-in.
     #[error("Gondolin subscription login exited with status {0}")]
     LoginExit(u8),
-    /// A run's state prevents the requested operation.
-    #[error("cannot manage Gondolin run: {0}")]
-    Lifecycle(String),
-    /// A directory selected for sharing could not be opened for inspection.
-    #[error("cannot resolve {path}: {source}")]
-    ShareOpen {
-        /// Directory the walk was trying to open.
-        path: PathBuf,
-        /// Error returned when opening the directory.
-        source: io::Error,
-    },
-    /// Reading a directory entry or its type failed during the walk.
-    #[error("cannot inspect sandbox input: {0}")]
-    ShareInspect(#[source] io::Error),
+    #[error("no retained Gondolin run for this task")]
+    NoRun,
+    #[error("VM worker exited before launch; see agentbox logs")]
+    WorkerExited,
+    #[error("VM worker did not acknowledge launch")]
+    WorkerTimeout,
+    #[error("invalid VM exit status")]
+    InvalidExit,
+    #[error("no host state directory is configured")]
+    NoStateDirectory,
+    #[error("logout helper requires guest setup")]
+    OutsideGuest,
+    #[error("unknown logout provider")]
+    UnknownProvider,
+    #[error("missing retained VM disk")]
+    MissingDisk,
+    #[error("only an unfinished, stopped VM can be resumed")]
+    CannotResume,
+    #[error("task already has a running VM")]
+    Running,
+    #[error("task already has a retained run; use resume")]
+    Retained,
+    #[error("timed out waiting for the Gondolin VM to stop")]
+    StopTimeout,
+    #[error("cannot access temporary logout report: {0}")]
+    ReportIo(#[source] io::Error),
+    #[error("oversized logout report")]
+    OversizedReport,
+    #[error("invalid logout report")]
+    InvalidReport,
+    #[error("incomplete logout report")]
+    IncompleteReport,
+    #[error(
+        "logout VM did not start (exit {0}). Check KVM, SDK and image. The disk may be damaged"
+    )]
+    LogoutStart(u8),
+    #[error("{0}: {1}")]
+    Logout(String, String),
     /// Path to an unsupported entry, such as a socket, FIFO, or device.
     #[error("sandbox input contains a special file: {0}")]
     SpecialFile(PathBuf),
@@ -281,7 +316,7 @@ impl Target {
 
     /// Require a matching host response during this provider's invocation.
     fn confirmed(&self, report: Report) -> Result<bool, GondolinError> {
-        let fail = |reason: &str| lifecycle_error(format!("{}: {reason}", self.provider));
+        let fail = |reason: &str| GondolinError::Logout(self.provider.clone(), reason.into());
         if report.provider != self.provider {
             return Err(fail("unexpected logout report"));
         }
@@ -363,10 +398,10 @@ pub fn persistent_disk(
 ///
 /// Rejects symlinks and directories with unexpected ownership or permissions.
 pub fn ensure_private_directory(state: &Path) -> Result<(), GondolinError> {
-    match fs::DirBuilder::new().mode(0o700).create(state) {
+    match DirBuilder::new().mode(0o700).create(state) {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-        Err(error) => return Err(GondolinError::State(error)),
+        Err(error) => return Err(GondolinError::File("create directory", state.into(), error)),
     }
     validate_private_directory(state)
 }
@@ -377,7 +412,7 @@ pub fn ensure_private_directory(state: &Path) -> Result<(), GondolinError> {
 ///
 /// Reports inaccessible or unsafe state directories.
 pub fn validate_private_directory(state: &Path) -> Result<(), GondolinError> {
-    let metadata = fs::symlink_metadata(state).map_err(GondolinError::State)?;
+    let metadata = fs::symlink_metadata(state)?;
     if !metadata.is_dir()
         || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.mode() & 0o077 != 0
@@ -394,12 +429,13 @@ pub fn validate_private_directory(state: &Path) -> Result<(), GondolinError> {
 /// Reports insecure directories and failures to copy or replace the binary.
 pub fn install_binary(control: &Path) -> Result<(), GondolinError> {
     ensure_private_directory(control)?;
-    let binary = env::current_exe().map_err(GondolinError::State)?;
-    let staged = tempfile::NamedTempFile::new_in(control).map_err(GondolinError::State)?;
-    fs::copy(binary, staged.path()).map_err(GondolinError::State)?;
+    let binary = env::current_exe().map_err(GondolinError::CurrentExe)?;
+    let staged = tempfile::NamedTempFile::new_in(control)
+        .map_err(|e| GondolinError::File("create temporary file in", control.into(), e))?;
+    fs::copy(binary, staged.path())?;
     staged
         .persist(control.join("agentbox"))
-        .map_err(|e| GondolinError::State(e.error))?;
+        .map_err(|e| GondolinError::File("install", control.join("agentbox"), e.error))?;
     Ok(())
 }
 
@@ -428,11 +464,11 @@ fn open_lock(path: &Path, flags: OFlags) -> Result<rustix::fd::OwnedFd, Gondolin
         OFlags::WRONLY | flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )
-    .map_err(|error| GondolinError::State(error.into()))?;
+    .map_err(|error| GondolinError::File("open lock", path.into(), error.into()))?;
     match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(lock),
         Err(rustix::io::Errno::WOULDBLOCK) => Err(GondolinError::StateBusy(path.to_owned())),
-        Err(error) => Err(GondolinError::State(error.into())),
+        Err(error) => Err(GondolinError::File("lock", path.into(), error.into())),
     }
 }
 
@@ -501,13 +537,9 @@ pub fn resolve(path: &Path, kind: &'static str, directory: bool) -> Result<PathB
 ///
 /// Returns an error if an entry cannot be read or is a special file.
 pub fn check_tree(directory: &Path) -> Result<(), GondolinError> {
-    let entries = fs::read_dir(directory).map_err(|source| GondolinError::ShareOpen {
-        path: directory.into(),
-        source,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(GondolinError::ShareInspect)?;
-        let kind = entry.file_type().map_err(GondolinError::ShareInspect)?;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
         if kind.is_dir() {
             check_tree(&entry.path())?;
         } else if !kind.is_file() && !kind.is_symlink() {
@@ -528,7 +560,7 @@ pub fn run(request: &Request) -> Result<u8, GondolinError> {
 }
 
 /// Wait for Node to close the VM before propagating signals or errors.
-fn run_bridge(request: &Request, report: Option<fs::File>) -> Result<u8, GondolinError> {
+fn run_bridge(request: &Request, report: Option<File>) -> Result<u8, GondolinError> {
     // Bound the delay between a signal to the parent and Node's shutdown.
     const SIGNAL_POLL: Duration = Duration::from_millis(20);
     // Keep interrupts pending between disks during cleanup.
@@ -545,9 +577,9 @@ fn run_bridge(request: &Request, report: Option<fs::File>) -> Result<u8, Gondoli
             .find_map(|(signal, flag)| flag.load(Ordering::Relaxed).then_some(*signal))
     };
     let state = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
+        .permissions(Permissions::from_mode(0o700))
         .tempdir()
-        .map_err(GondolinError::State)?;
+        .map_err(|e| GondolinError::File("create temporary directory in", env::temp_dir(), e))?;
     let control = if let Some(background) = &request.background {
         background.control.clone()
     } else {
@@ -555,12 +587,11 @@ fn run_bridge(request: &Request, report: Option<fs::File>) -> Result<u8, Gondoli
         install_binary(&control)?;
         control
     };
-    let launch = Launch::new(request, control).map_err(GondolinError::Request)?;
+    let launch = Launch::new(request, control).map_err(GondolinError::Bridge)?;
     fs::write(
         state.path().join("bridge.json"),
-        serde_json::to_vec(&launch).map_err(GondolinError::Request)?,
-    )
-    .map_err(GondolinError::State)?;
+        serde_json::to_vec(&launch).map_err(GondolinError::Bridge)?,
+    )?;
     let request = serde_json::to_string(request).map_err(GondolinError::Request)?;
     let mut node = Command::new("node");
     node.env_clear()
@@ -608,11 +639,6 @@ pub fn exit_code(status: std::process::ExitStatus) -> u8 {
     u8::try_from(code).unwrap_or(1)
 }
 
-/// Report a run state that prevents the requested operation.
-pub fn lifecycle_error(message: impl Into<String>) -> GondolinError {
-    GondolinError::Lifecycle(message.into())
-}
-
 /// Boot one disk read-only and collect providers with confirmed sign-outs.
 ///
 /// # Errors
@@ -636,21 +662,20 @@ pub fn sign_out(
             Target::new("codex", "auth.openai.com", "/oauth/revoke"),
         ],
     });
-    let mut file = tempfile::tempfile().map_err(GondolinError::State)?;
-    let writer = file.try_clone().map_err(GondolinError::State)?;
+    let mut file = tempfile::tempfile()
+        .map_err(|e| GondolinError::File("create logout report in", env::temp_dir(), e))?;
+    let writer = file.try_clone().map_err(GondolinError::ReportIo)?;
     let code = run_bridge(&request, Some(writer))?;
     if code != 0 {
-        return Err(lifecycle_error(format!(
-            "logout VM did not start (exit {code}). Check KVM, SDK and image. The disk may be damaged"
-        )));
+        return Err(GondolinError::LogoutStart(code));
     }
 
-    if file.metadata().map_err(GondolinError::State)?.len() > REPORT_LIMIT {
-        return Err(lifecycle_error("oversized logout report"));
+    if file.metadata().map_err(GondolinError::ReportIo)?.len() > REPORT_LIMIT {
+        return Err(GondolinError::OversizedReport);
     }
-    file.rewind().map_err(GondolinError::State)?;
+    file.rewind().map_err(GondolinError::ReportIo)?;
     let reports: Vec<Report> = serde_json::from_reader(file.take(REPORT_LIMIT))
-        .map_err(|_| lifecycle_error("invalid logout report"))?;
+        .map_err(|_| GondolinError::InvalidReport)?;
     let mut confirmed = Vec::new();
     let targets = request.logout.expect("logout request").targets;
     let complete = reports.len() == targets.len();
@@ -660,7 +685,7 @@ pub fn sign_out(
         }
     }
     if !complete {
-        return Err(lifecycle_error("incomplete logout report"));
+        return Err(GondolinError::IncompleteReport);
     }
     Ok(confirmed)
 }

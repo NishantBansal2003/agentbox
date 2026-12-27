@@ -37,6 +37,9 @@ pub use vm_worker::VmWorkerArgs;
 /// Operation errors forwarded with their original messages to the CLI boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
+    /// A filesystem operation failed.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     /// Cleaning a task failed.
     #[error(transparent)]
     Clean(#[from] clean::CleanError),

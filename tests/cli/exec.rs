@@ -130,7 +130,7 @@ fn exec_reports_missing_assets_or_node() {
         ("sdk.mjs", "cannot resolve Gondolin SDK at run/../sdk.mjs: "),
         ("image", "cannot resolve Gondolin image at run/../image: "),
         ("bin/node", "cannot run the Gondolin SDK through Node.js: "),
-        ("tmp", "cannot create private Gondolin state: "),
+        ("tmp", "cannot create temporary directory in "),
     ] {
         let home = super::runs::fixture();
         fs::rename(home.path().join(path), home.path().join("missing")).unwrap();
@@ -286,7 +286,10 @@ fn exec_keeps_a_stable_disk_and_excludes_concurrent_use() {
     drop(lock);
     fs::rename(path.with_extension("lock"), root.join("other-lock")).unwrap();
     symlink(root.join("other-lock"), path.with_extension("lock")).unwrap();
-    assert!(assert_command_failure(&run()).contains("cannot create private Gondolin state"));
+    assert!(assert_command_failure(&run()).starts_with(&format!(
+        "cannot open lock {}: ",
+        path.with_extension("lock").display()
+    )));
 }
 
 #[test]

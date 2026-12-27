@@ -4,7 +4,7 @@ use super::CommandError;
 use crate::config::Config;
 use crate::vm::{self, GondolinError, Request};
 use clap::Args;
-use std::fs;
+use fs_err as fs;
 use std::path::PathBuf;
 
 /// Arguments for `agentbox exec`.
@@ -39,10 +39,7 @@ impl ExecArgs {
             .then(|| vm::persistent_disk(&state, &config, &request.image, project, None))
             .transpose()?
             .unzip();
-        fs::create_dir_all(&config.output_dir).map_err(|source| GondolinError::Output {
-            path: config.output_dir.clone(),
-            source,
-        })?;
+        fs::create_dir_all(&config.output_dir)?;
         vm::check_tree(&config.output_dir)?;
         request.disk = disk;
         Ok(vm::run(&request)?)

@@ -5,10 +5,11 @@ use crate::config::{CleanupSettings, ConfigError, WorkspaceMode};
 use crate::runs::{self, RunState};
 use crate::vm::{self, GondolinError, STATE_DIR};
 use clap::Args;
+use fs_err as fs;
 use rustix::fd::OwnedFd;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, Metadata};
+use std::fs::Metadata;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -52,7 +53,7 @@ pub enum CleanError {
     Terminal,
     /// Keep the original disk available for retry.
     #[error(
-        "cannot sign out {disk}: {reason}. You can retry agentbox clean.\nManual deletion: rm -rf {quoted}\nWarning: manual deletion may leave the token valid."
+        "cannot sign out {disk}: {reason}.\nYou can retry agentbox clean.\nManual deletion: rm -rf {quoted}\nWarning: manual deletion may leave the token valid."
     )]
     Logout {
         disk: String,
@@ -156,7 +157,7 @@ impl CleanArgs {
             }
             locks.recheck(&state, &disks)?;
             renameat_with(CWD, &state, CWD, &pending, RenameFlags::NOREPLACE)
-                .map_err(io::Error::from)?;
+                .map_err(|e| GondolinError::File("rename", state, e.into()))?;
         }
         // The preview and VM shutdown may have taken a long time.
         directory(&out)?;
@@ -202,7 +203,7 @@ fn sign_out(
         };
         confirmed.extend(result.map_err(|reason| CleanError::Logout {
             disk: display(disk),
-            reason,
+            reason: reason.trim_end().into(),
             quoted: quote(state),
         })?);
     }
@@ -259,7 +260,7 @@ impl Locks {
             let path = entry?.path();
             match path.extension().and_then(|s| s.to_str()) {
                 Some("ext4") => {
-                    let m = path.symlink_metadata()?;
+                    let m = fs::symlink_metadata(&path)?;
                     if !m.is_file() {
                         return Err(unsafe_path(&path));
                     }
@@ -280,7 +281,8 @@ impl Locks {
             return Err(unsafe_path(&path));
         }
         if let Some(fd) = self.held.get(&path) {
-            let held = rustix::fs::fstat(fd).map_err(io::Error::from)?;
+            let held = rustix::fs::fstat(fd)
+                .map_err(|e| GondolinError::File("inspect lock", path.clone(), e.into()))?;
             if !meta.is_some_and(|m| m.ino() == held.st_ino && m.dev() == held.st_dev) {
                 return Err(CleanError::Changed);
             }
@@ -331,7 +333,7 @@ fn unsafe_path(path: &Path) -> CleanError {
 
 /// Distinguish absence from inspection failures without dereferencing links.
 fn metadata(path: &Path) -> io::Result<Option<Metadata>> {
-    match path.symlink_metadata() {
+    match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         result => result.map(Some),
     }
@@ -374,7 +376,7 @@ fn measure(path: &Path, m: &Metadata) -> io::Result<Size> {
     }
     for entry in fs::read_dir(path)? {
         let path = entry?.path();
-        let child = measure(&path, &path.symlink_metadata()?)?;
+        let child = measure(&path, &fs::symlink_metadata(&path)?)?;
         size.allocated += child.allocated;
         size.bytes += child.bytes;
         size.files += child.files;
@@ -395,7 +397,7 @@ fn preview(out: &Path, finished: bool) -> io::Result<()> {
                 continue;
             }
             let path = entry.path();
-            let meta = path.symlink_metadata()?;
+            let meta = fs::symlink_metadata(&path)?;
             let size = measure(&path, &meta)?;
             total += size.bytes;
             entries.push((
