@@ -26,7 +26,7 @@ for (const [signal, status] of Object.entries(SIGNAL_EXIT_CODES)) {
     if (interrupted) return;
     interrupted = status;
     abort.abort();
-    if (logout && vm) closing = vm.close();
+    if (vm && !sandbox.rootDiskPath) closing = vm.close();
   });
 }
 
@@ -62,10 +62,11 @@ try {
     tmpfs: { '/tmp': {} },
     vfs: { mounts: Object.fromEntries(mounts.map(m => [m.path, provider(m)])) },
   });
-  // Gondolin queues exec until boot and ignores a previously aborted signal.
+  abort.signal.throwIfAborted();
+  // Gondolin sends a queued command after boot even if its signal was aborted.
+  await vm.start();
   abort.signal.throwIfAborted();
   if (logout) {
-    await vm.start();
     const reports = [];
     for (const target of logout.targets) {
       abort.signal.throwIfAborted();
