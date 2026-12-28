@@ -3,6 +3,7 @@
 use super::super::tests::*;
 use super::*;
 use std::io::Write;
+use std::time::UNIX_EPOCH;
 
 const CALL: &[u8] =
     br#"{"type":"assistant","message":{"model":"m","content":[{"type":"tool_use","name":"Bash"}]}}"#;

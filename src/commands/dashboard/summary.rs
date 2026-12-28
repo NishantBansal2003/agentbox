@@ -4,10 +4,10 @@ use crate::runner::events::{
     Assistant, Decoded, LogEvent, ProviderEvent, ProviderLine, RateLimit, SupervisorEvent, System,
     TaskKind,
 };
+use crate::runs::modified_seconds;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::time::UNIX_EPOCH;
 
 /// Number of rows shown under recent tool calls for each task. Consecutive
 /// identical calls share a row.
@@ -170,11 +170,7 @@ impl LogSummary {
         if metadata.len() < self.offset || !self.tail_matches(&mut log)? {
             *self = Self::default();
         }
-        self.summary.last_output = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|elapsed| elapsed.as_secs());
+        self.summary.last_output = modified_seconds(&metadata);
         log.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = Vec::new();
         log.read_to_end(&mut bytes)?;

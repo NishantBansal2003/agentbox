@@ -10,6 +10,7 @@ use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::env;
+use std::fs::Metadata;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -425,15 +426,16 @@ pub fn read_progress(output: &Path) -> Result<Option<Progress>, GondolinError> {
         &bytes
     };
     let tail = printable(lines);
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|elapsed| elapsed.as_secs());
     Ok((!tail.trim().is_empty()).then(|| Progress {
         text: tail.trim().to_owned(),
-        modified,
+        modified: modified_seconds(&metadata),
     }))
+}
+
+/// Return Unix seconds, or None for unavailable or pre-epoch timestamps.
+pub fn modified_seconds(metadata: &Metadata) -> Option<u64> {
+    let modified = metadata.modified().ok()?;
+    Some(modified.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
 /// Decode agent-written bytes as trimmed text without control characters
