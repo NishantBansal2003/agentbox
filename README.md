@@ -6,6 +6,8 @@ start it in the background and collect the results on your machine.
 Try a dependency upgrade on a private copy of a project, reproduce a
 failing test, or leave a build running overnight.
 
+Agentbox has four design goals.
+
 - Give the agent freedom to install tools and run commands inside the VM.
 - Keep the rest of your host out of reach. You choose which folders to share.
 - Let unattended work survive usage limits and restarts.

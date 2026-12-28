@@ -156,9 +156,10 @@ agentbox stop hello
 agentbox resume hello
 ```
 
-Stop keeps the disk and files. Resume uses the original prompt and settings
-except for the current CPU, memory and disk limits. It resets the attempt
-count. Use a new task to change other settings. A finished task can't resume.
+Stopping a task keeps its disk and files. Before you resume, you can change
+the CPU, memory and disk limits in `run.toml`. Agentbox keeps the original
+prompt and all other settings as they were when you started the task.
+Resuming resets the attempt count. You can't resume a finished task.
 
 ### Open a shell
 
@@ -228,9 +229,10 @@ numbers for sizes and counts.
 | `recovery.timeout_seconds` | Maximum seconds per turn | 3600 | `7200` |
 | `recovery.resume_session` | Continue the conversation across turns | `true` | `false` |
 
-Keep the output folder separate from all inputs. In host mode, keep
-references outside the checkout. Use a name such as `plan` for each
-reference. Names can contain letters, digits, underscores and hyphens.
+Keep the task folder outside the project and all reference folders.
+In host mode, keep references outside the checkout. Use a name such as
+`plan` for each reference. Names can contain letters, digits, underscores
+and hyphens.
 Tell the agent to read `/refs/plan`. If a tool needs the same absolute
 path it uses on your machine, set `host_path = true` for its reference.
 This also reveals that path to the agent. System paths such as `/usr`
