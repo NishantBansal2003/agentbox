@@ -618,18 +618,29 @@ fn supervise_reports_turn_timeout() {
 
 #[test]
 fn supervise_incomplete_run() {
-    // A successful final turn without DONE must reach the CLI as incomplete.
-    let root = Sandbox::new();
-    let dir = root.path();
-    let index = expect_turn(&root, &Step::new("claude", Action::Output, 0));
-    fs::write(dir.join("prompt"), "task").unwrap();
-    let output = root.run(FRESH);
-    assert_eq!(
-        root.call(index).argv,
-        [&["--append-system-prompt", NOTE][..], CLAUDE_START].concat()
-    );
-    assert_eq!(output.status.code(), Some(75), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    for symlink in [false, true] {
+        let root = Sandbox::new();
+        let dir = root.path();
+        if symlink {
+            fs::create_dir(dir.join("out")).unwrap();
+            std::os::unix::fs::symlink("../prompt", dir.join("out/DONE")).unwrap();
+        }
+        let index = expect_turn(&root, &Step::new("claude", Action::Output, 0));
+        fs::write(dir.join("prompt"), "task").unwrap();
+        let output = root.run(FRESH);
+        assert_eq!(
+            output.status.code(),
+            Some(75),
+            "symlink={symlink}: {output:?}"
+        );
+        assert_eq!(
+            root.call(index).argv,
+            [&["--append-system-prompt", NOTE][..], CLAUDE_START].concat(),
+            "symlink={symlink}"
+        );
+
+        assert!(output.stderr.is_empty(), "symlink={symlink}: {output:?}");
+    }
 }
 
 fn subscription() -> Step {

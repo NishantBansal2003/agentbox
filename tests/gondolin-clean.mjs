@@ -2,7 +2,7 @@
 // the SDK so the bridge can be interrupted deterministically during startup.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -13,6 +13,8 @@ export const createHttpHooks = () => ({});
 export const VM = {
   create({ sandbox, startTimeoutMs }) {
     const disk = sandbox.imagePath.rootfsPath;
+    const interrupt = !disk && existsSync(join(sandbox.imagePath, 'interrupt'));
+    if (interrupt) process.emit('SIGINT');
     const log = event => appendFileSync(disk, event + '\n');
     return {
       start() {
@@ -20,6 +22,7 @@ export const VM = {
         if (disk.endsWith('/interrupt.ext4')) process.emit('SIGINT');
       },
       async exec(argv) {
+        if (interrupt) process.stdout.write('unexpected exec');
         if (!disk) throw new Error('VM disconnected');
         log(argv.at(-1));
         return { ok: true, stdoutBuffer: Buffer.alloc(0), json: () => ({ exit: 0 }) };
@@ -42,6 +45,11 @@ if (process.argv[1] === import.meta.filename) {
     assert.equal(exec.status, 1);
     assert.equal(exec.stdout.length, 0);
     assert.equal(exec.stderr.toString(), 'Gondolin execution failed: VM disconnected\n');
+    mkdirSync(join(task, 'image', 'interrupt'));
+    const interrupted = spawnSync(process.argv[2], ['exec', task, '--', 'true'], { env });
+    assert.equal(interrupted.status, 130);
+    assert.equal(interrupted.stdout.toString(), '');
+    assert.equal(interrupted.stderr.toString(), '');
     for (const name of ['interrupt', 'unconfirmed']) {
       const disk = join(state, name + '.ext4');
       writeFileSync(disk, '');

@@ -262,6 +262,17 @@ fn commands_require_gondolin_before_creating_state() {
 }
 
 #[test]
+fn check_rejects_an_empty_image() {
+    let home = Sandbox::new();
+    fs::write(home.path().join("sdk.mjs"), "").unwrap();
+    let output = check_manifest(&home, &CLAUDE.replace("../image", ""));
+    assert_eq!(
+        assert_command_failure(&output),
+        "gondolin.image must not be empty\n"
+    );
+}
+
+#[test]
 fn check_rejects_incorrect_runtime_asset_types() {
     let home = Sandbox::new();
     let file = home.path().join("sdk.mjs");
@@ -269,6 +280,11 @@ fn check_rejects_incorrect_runtime_asset_types() {
     fs::write(&file, "").unwrap();
     fs::create_dir(&image).unwrap();
     for (kind, path, assets) in [
+        (
+            "SDK",
+            &home.path().join("run"),
+            "sdk = ''\nimage = '../image'",
+        ),
         ("SDK", &image, "sdk = '../image'\nimage = '../image'"),
         ("image", &file, "sdk = '../sdk.mjs'\nimage = '../sdk.mjs'"),
     ] {

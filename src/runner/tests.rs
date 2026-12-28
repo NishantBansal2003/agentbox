@@ -27,6 +27,34 @@ fn run_turns_saved_limit() {
 }
 
 #[test]
+fn run_turns_done_during_quota_wait() {
+    let fixture = RunFixture::new();
+    let root = fixture.root.path();
+    Checkpoint::load(root.join(".claude-state.json"))
+        .unwrap()
+        .set_reset(Some(1220))
+        .unwrap();
+    let mut log = Vec::new();
+    let code = fixture
+        .runner(Agent::Claude, 1)
+        .run_turns(
+            || panic!("launched a provider after DONE"),
+            |delay| {
+                assert_eq!(delay, 220);
+                fs::write(root.join("out/DONE"), []).unwrap();
+            },
+            &mut log,
+            io::sink(),
+        )
+        .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        log,
+        b"{\"agentbox\":\"waiting_for_limit\",\"until\":1220}\n"
+    );
+}
+
+#[test]
 fn run_turns_claude_resume() {
     let mut fixture = RunFixture::new();
     let init = event(include_str!(
@@ -329,19 +357,7 @@ impl RunFixture {
                 .current_dir(sandbox_dir);
             command
         };
-        let prompt = sandbox_dir.join("prompt");
-        let output_dir = sandbox_dir.join("out");
-        let runner = Runner {
-            agent,
-            model: None,
-            effort: None,
-            prompt,
-            output_dir,
-            attempts: attempts.try_into().unwrap(),
-            timeout: self.timeout,
-            resume_session: self.resume_session,
-            now: || 1000,
-        };
+        let runner = self.runner(agent, attempts);
         let mut waits = Vec::new();
         let code = runner
             .run_turns(
@@ -364,6 +380,23 @@ impl RunFixture {
             assert_eq!(call.stdin, b"literal $HOME");
         }
         (code, waits)
+    }
+
+    fn runner(&self, agent: Agent, attempts: u16) -> Runner {
+        let sandbox_dir = self.root.path();
+        let prompt = sandbox_dir.join("prompt");
+        let output_dir = sandbox_dir.join("out");
+        Runner {
+            agent,
+            model: None,
+            effort: None,
+            prompt,
+            output_dir,
+            attempts: attempts.try_into().unwrap(),
+            timeout: self.timeout,
+            resume_session: self.resume_session,
+            now: || 1000,
+        }
     }
 
     fn count(&self) -> usize {

@@ -56,8 +56,8 @@ impl StartArgs {
             nested_kvm: config.devices.kvm,
             kernel_args: config.gondolin.kernel_args.clone(),
         });
-        runs::write_json(&state.launch_plan(), &request)?;
         runs::register(config.canonical_task_dir())?;
+        runs::write_json(&state.launch_plan(), &request)?;
         // The worker acquires the disk lock before signalling readiness.
         // Keep the transition lock until that handoff is complete.
         drop(disk_lock);

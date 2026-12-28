@@ -181,6 +181,9 @@ fn start_reports_failed_registry_publication() {
             .starts_with(&format!("cannot replace {}: ", record.display()))
     );
     assert!(record.is_dir());
+    fs::remove_dir(&record).unwrap();
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
     assert_eq!(fs::read_dir(registry).unwrap().count(), 1);
 }
 

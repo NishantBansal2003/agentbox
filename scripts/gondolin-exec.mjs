@@ -62,9 +62,9 @@ try {
     tmpfs: { '/tmp': {} },
     vfs: { mounts: Object.fromEntries(mounts.map(m => [m.path, provider(m)])) },
   });
+  // Gondolin queues exec until boot and ignores a previously aborted signal.
+  abort.signal.throwIfAborted();
   if (logout) {
-    // Gondolin queues exec until boot and ignores a previously aborted signal.
-    abort.signal.throwIfAborted();
     await vm.start();
     const reports = [];
     for (const target of logout.targets) {

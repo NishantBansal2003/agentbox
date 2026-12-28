@@ -205,6 +205,8 @@ pub struct Devices {
 pub enum ConfigError {
     #[error("set [gondolin] sdk and image in run.toml")]
     MissingGondolin,
+    #[error("gondolin.image must not be empty")]
+    EmptyImage,
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("invalid {path}: {source}")]
@@ -297,8 +299,12 @@ impl Config {
 }
 
 impl Gondolin {
-    /// Resolve the two asset paths, failing if home expansion fails.
+    /// Reject an empty image before it resolves to the task directory.
+    /// Home expansion also fails if the home directory is unknown.
     fn resolve(self, task_dir: &Path) -> Result<Self, ConfigError> {
+        if self.image.as_os_str().is_empty() {
+            return Err(ConfigError::EmptyImage);
+        }
         Ok(Self {
             sdk: resolve_manifest_path(task_dir, &self.sdk)?,
             image: resolve_manifest_path(task_dir, &self.image)?,

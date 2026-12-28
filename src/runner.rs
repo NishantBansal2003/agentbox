@@ -76,7 +76,7 @@ struct Backoff {
 impl Runner {
     /// Run the guest supervisor after workspace initialization.
     pub fn supervise(&self) -> Result<u8, RunnerError> {
-        if self.output_dir.join(DONE).is_file() {
+        if self.done() {
             return Ok(0);
         }
         if matches!(self.agent, Agent::Claude) && !claude_signed_in() {
@@ -101,7 +101,6 @@ impl Runner {
         mut errors: impl Write + Send,
     ) -> io::Result<u8> {
         let provider_name = self.agent.name();
-        let done = self.output_dir.join(DONE);
         let progress = self.output_dir.join("PROGRESS.md");
         let progress_modified_at = || {
             progress
@@ -119,10 +118,13 @@ impl Runner {
         let mut backoff = Backoff::default();
         let mut turn = 1;
         loop {
-            if done.is_file() {
+            if self.done() {
                 return Ok(0);
             }
             checkpoint.wait_for_reset((self.now)(), &mut sleep, &mut output)?;
+            if self.done() {
+                return Ok(0);
+            }
             let progress_before_turn = progress_modified_at();
             let turn_started_at = Instant::now();
             SupervisorEvent::Running {
@@ -161,7 +163,7 @@ impl Runner {
                     checkpoint.set_reset(Some(until))?;
                     continue;
                 }
-                Outcome::Success if done.is_file() => {
+                Outcome::Success if self.done() => {
                     SupervisorEvent::Done.write(&mut output)?;
                     return Ok(0);
                 }
@@ -175,6 +177,14 @@ impl Runner {
             sleep(delay);
             turn = if progressed { 1 } else { turn + 1 };
         }
+    }
+
+    /// Only a regular DONE file counts, just as on the host.
+    fn done(&self) -> bool {
+        self.output_dir
+            .join(DONE)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
     }
 
     /// Apply session, provider and prompt settings to the next turn.
