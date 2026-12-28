@@ -95,10 +95,11 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Inline unit tests in a final `#[cfg(test)] mod tests` when the combined
   file stays around 500 lines or fewer. Name them
   `<function>_<situation>` and keep inline tests free of comments.
-- Run `./scripts/check.sh` for the same checks as CI. It requires Taplo, rustfmt
-  and Clippy. It checks TOML and Rust formatting, runs strict Clippy,
-  builds the project and runs all tests. Report skipped or failed checks.
-  Never weaken checks to get a passing result.
+- Run `./scripts/check.sh` for the same checks as CI. It requires Taplo,
+  rustfmt, Clippy and Node.js 22.19 or newer. It checks TOML and Rust
+  formatting, runs strict Clippy, builds the project, runs the Rust tests
+  and runs the offline Gondolin check in `tests/gondolin-clean.mjs`.
+  Report skipped or failed checks. Never weaken checks to get a passing result.
 - Mutation-test changed logic with `cargo mutants --in-diff <diff-file>`.
   Add a focused test for each viable, non-equivalent surviving mutation
   and rerun the mutation check. Manually mutate meaningful cases the
