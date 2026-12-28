@@ -52,3 +52,11 @@ pub enum CommandError {
     #[error(transparent)]
     Dashboard(#[from] DashboardError),
 }
+
+/// Quote the canonical path for the operator, including non-printable bytes.
+fn quote(path: &std::path::Path) -> String {
+    if let Some(s) = path.to_str().filter(|s| !s.contains(char::is_control)) {
+        return format!("'{}'", s.replace('\'', "'\"'\"'"));
+    }
+    format!("$'{}'", path.as_os_str().as_encoded_bytes().escape_ascii())
+}

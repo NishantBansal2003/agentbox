@@ -213,7 +213,7 @@ impl Run {
         clock: &Clock,
     ) -> Self {
         let running = phase == Phase::Running;
-        let path = task.display();
+        let path = crate::commands::quote(task);
         let resume = ("Continue", format!("agentbox resume {path}"));
         let (headline, steps) = match phase {
             Phase::Running => (

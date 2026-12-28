@@ -195,14 +195,6 @@ dd {
     gap: 2px;
   }
 }
-@media (max-width:900px) {
-  .grid {
-    grid-template-columns: minmax(0,1fr);
-  }
-  .timeline li {
-    grid-template-columns: 90px minmax(0,1fr);
-  }
-}
 details.card>summary {
   list-style: none;
   display: flex;
@@ -303,6 +295,14 @@ tr.old td, tr.old code, tr.old .note {
   gap: 10px;
   padding: 5px 0;
   border-top: 1px solid #f0f0f2;
+}
+@media (max-width:900px) {
+  .grid {
+    grid-template-columns: minmax(0,1fr);
+  }
+  .timeline li {
+    grid-template-columns: 90px minmax(0,1fr);
+  }
 }
 .timeline li:first-child {
   border-top: 0;

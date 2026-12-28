@@ -50,7 +50,7 @@ fn serve_lists_retained_runs() {
         "<div class=top><h2>run</h2><span class=\"phase stopped\">Stopped</span>".to_owned(),
         format!(
             "<p class=state><b>Stopped.</b></p><dl class=steps><dt>Continue</dt><dd><code \
-             class=copy>agentbox resume {}</code></dd></dl>",
+             class=copy>agentbox resume &#39;{}&#39;</code></dd></dl>",
             task.display()
         ),
     ] {
@@ -232,7 +232,7 @@ fn serve_tells_how_to_continue_an_exited_run() {
     )
     .unwrap();
     writeln!(log, "Gondolin execution failed: <vm> exited").unwrap();
-    let path = task.display();
+    let path = format!("&#39;{}&#39;", task.display());
     for (code, expected) in [
         (
             "77",
@@ -289,6 +289,15 @@ fn serve_shows_vm_use_only_while_running() {
     let vm = "<div class=card><h3>VM</h3>";
     assert!(running.contains(vm), "{running}");
     assert!(!stopped.contains(vm), "{stopped}");
+}
+
+#[test]
+fn serve_narrow_timeline_overrides_the_default_width() {
+    let html = dashboard_page(&tempfile::tempdir().unwrap());
+    let css = html.split_whitespace().collect::<String>();
+    let (wide, narrow) = css.split_once("@media(max-width:900px)").unwrap();
+    assert!(wide.contains(".timelineli{display:grid;grid-template-columns:130px"));
+    assert!(narrow.contains(".timelineli{grid-template-columns:90px"));
 }
 
 #[test]

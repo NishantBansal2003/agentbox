@@ -82,7 +82,7 @@
     <div class=alert><b>Blocker</b><pre>{{ blocker }}</pre></div>
     {%- endif %}
     {%- if run.last_turn %}
-    <div class=alert><b>This is the last allowed turn.</b> If it fails or ends without finishing, the run stops until it is resumed.</div>
+    <div class=alert><b>This is the last allowed turn.</b> Updating PROGRESS.md resets the turn count. Without an update or DONE, the run stops until you resume it.</div>
     {%- endif %}
     {%- if !run.failures.is_empty() %}
     <div class=alert>

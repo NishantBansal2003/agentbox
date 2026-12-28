@@ -1,6 +1,6 @@
 //! Sign out disks before removing private state and completion markers.
 
-use super::CommandError;
+use super::{CommandError, quote};
 use crate::config::{CleanupSettings, ConfigError, WorkspaceMode};
 use crate::runs::{self, RunState};
 use crate::vm::{self, GondolinError, STATE_DIR};
@@ -465,14 +465,6 @@ fn display(path: &Path) -> String {
         text.push_str(&chunk.invalid().escape_ascii().to_string());
     }
     text
-}
-
-/// Quote the canonical path for the operator, including non-printable bytes.
-fn quote(path: &Path) -> String {
-    if let Some(s) = path.to_str().filter(|s| !s.contains(char::is_control)) {
-        return format!("'{}'", s.replace('\'', "'\"'\"'"));
-    }
-    format!("$'{}'", path.as_os_str().as_encoded_bytes().escape_ascii())
 }
 
 #[cfg(test)]
