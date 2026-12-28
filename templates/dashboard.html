@@ -1,0 +1,244 @@
+{# The dashboard must load nothing from the network. -#}
+<!doctype html>
+<html>
+<head>
+  <meta charset=utf-8>
+  <meta name=viewport content="width=device-width,initial-scale=1">
+  <noscript><meta http-equiv=refresh content=3></noscript>
+  <script>{% include "page.js" %}</script>
+  <title>{{ title }}</title>
+  <style>{% include "page.css" %}</style>
+</head>
+<body>
+<main>
+  <p id=offline>Cannot reach the dashboard. This page shows its last update.</p>
+  <h1>Agentbox</h1>
+  {%- for task in tasks %}
+  <section data-task="{{ task.folder }}">
+    <div class=card>
+      <div class=top>
+        <h2>{{ task.name }}</h2>
+        {%- if let Ok(run) = task.run %}
+        <span class="phase {{ run.phase }}">{{ run.label }}</span>
+        {%- endif %}
+        {%- if let Some(age) = task.last_output %}
+        <span class="live{% if task.running() %} on{% endif %}">Last output {{ age }}</span>
+        {%- endif %}
+      </div>
+      {%- match task.run %}
+      {%- when Err with (error) %}
+      <pre>{{ error }}</pre>
+    </div>
+      {%- when Ok with (run) %}
+      <p class=state><b>{{ run.headline }}</b>{{ run.detail }}</p>
+      {%- if !run.problems.is_empty() %}
+      <div class=problems>
+        {%- for (label, problem) in run.problems %}
+        <div><span class=label>{{ label }}</span><div>{{ text(problem) }}</div></div>
+        {%- endfor %}
+      </div>
+      {%- endif %}
+      {%- if !run.steps.is_empty() %}
+      <dl class=steps>
+        {%- for (label, value) in run.steps %}
+        <dt>{{ label }}</dt><dd><code class=copy>{{ value }}</code></dd>
+        {%- endfor %}
+      </dl>
+      {%- endif %}
+      {%- if !run.tiles.is_empty() %}
+      <div class=tiles>
+        {%- for tile in run.tiles %}
+        <div class=tile>
+          <span class=label>{{ tile.label }}</span><b>{{ tile.value }}</b><span class=note>{{ tile.note }}</span>
+        </div>
+        {%- endfor %}
+      </div>
+      {%- endif %}
+      {%- if let Some(settings) = run.settings %}
+      <dl>
+        <dt>Task folder</dt><dd><code class=copy>{{ task.folder }}</code></dd>
+        {%- if let Some((prefix, project)) = settings.project %}
+        <dt>Project</dt><dd>{{ prefix }}<code>{{ project }}</code></dd>
+        {%- endif %}
+        {%- if settings.lead.is_some() || !settings.models.is_empty() %}
+        <dt>Models</dt>
+        <dd>
+          {%- if let Some(lead) = settings.lead -%}
+          lead <span class=chip>{{ lead }}</span>
+          {%- if !settings.models.is_empty() %} · {% endif -%}
+          {%- endif -%}
+          {%- if !settings.models.is_empty() -%}
+          subagents{% for model in settings.models %} <span class=chip>{{ model }}</span>{% endfor %}
+          {%- endif -%}
+        </dd>
+        {%- endif %}
+        {%- if let Some(effort) = settings.effort %}
+        <dt>Effort</dt><dd>{{ effort }}</dd>
+        {%- endif %}
+      </dl>
+      {%- endif %}
+    </div>
+    {%- if let Some(blocker) = run.blocker %}
+    <div class=alert><b>Blocker</b><pre>{{ blocker }}</pre></div>
+    {%- endif %}
+    {%- if run.last_turn %}
+    <div class=alert><b>This is the last allowed turn.</b> If it fails or ends without finishing, the run stops until it is resumed.</div>
+    {%- endif %}
+    {%- if !run.failures.is_empty() %}
+    <div class=alert>
+      <b>Subagents that failed in this session</b>
+      {%- for (name, failure) in run.failures %}
+      <div>{{ name }}</div><div class=error>{{ text(failure) }}</div>
+      {%- endfor %}
+    </div>
+    {%- endif %}
+    {%- if run.quotas.is_empty() && run.vm.is_empty() %}
+      {{- work(run) }}
+    {%- else %}
+    <div class=grid>
+      <div>{{ work(run) }}</div>
+      <aside>
+        {{- meters(run.quotas, "Usage limits", "How much of the agent's plan quota is used") }}
+        {{- meters(run.vm, "VM", "Measured on the host") }}
+      </aside>
+    </div>
+    {%- endif %}
+    {%- endmatch %}
+  </section>
+  {%- else %}
+  <div class=card><h3>No retained runs</h3><p class=sub>Start one with <code>agentbox start &lt;task folder&gt;</code>, and it shows here.</p></div>
+  {%- endfor %}
+  <footer>Page updated {{ updated }} · times in {{ zone }}</footer>
+</main>
+</body>
+</html>
+
+{%- macro work(run) %}
+  {%- if let Some(progress) = run.progress %}
+  <div class=card>
+    <h3>Progress</h3>
+    <p class=sub>What the agent wrote to <code>PROGRESS.md</code>, newest last</p>
+    {%- if !progress.earlier.is_empty() %}
+    <details class=earlier data-key=progress>
+      <summary>{{ progress.caption }}</summary>
+      <ol class="timeline scroll">{{ entries(progress.earlier) }}</ol>
+    </details>
+    {%- endif %}
+    <ol class="timeline latest">{{ entries(progress.latest) }}</ol>
+  </div>
+  {%- endif %}
+  {%- if !run.unfinished.is_empty() %}
+  <div class=card>
+    {%- if run.running %}
+    <h3>Working now</h3>
+    <p class=sub>Subagents and background commands still running · {{ run.unfinished.len() }}</p>
+    {%- else %}
+    <h3>Left unfinished</h3>
+    <p class=sub>Subagents and background commands that were running when the run stopped · {{ run.unfinished.len() }}</p>
+    {%- endif %}
+    <table>
+      {%- for row in run.unfinished %}
+      <tr>
+        {{- kind(row) }}
+        <td>{{ what(row) }}{% if let Some(progress) = row.progress %}<div class=note>Now: {{ progress }}</div>{% endif %}</td>
+        <td class="fit dim">{{ row.time }}</td>
+      </tr>
+      {%- endfor %}
+    </table>
+  </div>
+  {%- endif %}
+  {%- if !run.finished.is_empty() %}
+  <details class=card data-key=finished>
+    <summary><h3>Finished work</h3><span class=sub>Subagents and background commands that ended, newest first · {{ run.failed }}</span></summary>
+    <table>
+      <tr><th></th><th>What</th><th>Result</th><th>Ran</th><th>Ended</th></tr>
+      {%- for row in run.finished %}
+      <tr{% if row.status == "failed" %} class=failed{% endif %}>
+        {{- kind(row) }}
+        <td>{{ what(row) }}{{ failure(row.error) }}</td>
+        <td class=fit><span class={{ row.result }}>{{ row.status }}</span></td>
+        <td class="fit dim">{{ row.time }}</td>
+        <td class="fit dim">{{ row.ended }}</td>
+      </tr>
+      {%- endfor %}
+    </table>
+  </details>
+  {%- endif %}
+  {%- if !run.tools.is_empty() %}
+  <details class=card data-key=tools>
+    <summary><h3>Recent actions</h3><span class=sub>Tool calls by the lead and subagents, newest first{{ run.latest }}</span></summary>
+    <table>
+      <tr><th>When</th><th>Who</th><th>What it ran</th></tr>
+      {%- for action in run.tools %}
+      <tr class="{{ action.class }}">
+        <td class="fit dim">{{ action.age }}</td>
+        <td class="fit dim">{{ action.agent }}</td>
+        <td>
+          {%- if let Some(tool) = action.tool %}<span class=tool>{{ tool }}</span>{% endif -%}
+          {%- if let Some(command) = action.command %}{{ text(command) }}{% endif -%}
+          {%- if action.count > 1 %} <span class=tool>×{{ action.count }}</span>{% endif -%}
+          {{- failure(action.error) -}}
+        </td>
+      </tr>
+      {%- endfor %}
+    </table>
+  </details>
+  {%- endif %}
+{%- endmacro %}
+
+{%- macro entries(lines) %}
+  {%- for (time, line) in lines.iter() %}
+  <li><time>{{ time }}</time><span>{{ line }}</span></li>
+  {%- endfor %}
+{%- endmacro %}
+
+{%- macro kind(row) %}
+  {%- if row.subagent %}
+  <td class=fit><span class="kind subagent">Subagent</span></td>
+  {%- else %}
+  <td class=fit><span class=kind>Command</span></td>
+  {%- endif %}
+{%- endmacro %}
+
+{%- macro what(row) -%}
+  {% if let Some(name) = row.name %}<span class=name>{{ name }}</span>{% endif -%}
+  {% if let Some(model) = row.model %}<span class=chip>{{ model }}</span>{% endif -%}
+  {%- if let Some(command) = row.command %}{{ text(command) }}{% endif %}
+{%- endmacro %}
+
+{%- macro failure(error) -%}
+  {%- if let Some(problem) = error %}<div class=error>{{ text(problem) }}</div>{% endif %}
+{%- endmacro %}
+
+{%- macro text(value) -%}
+  {% if let Some(full) = value.full -%}
+  <details><summary><code>{{ value.headline }}</code> …{{ note(value.note) }}</summary><pre class=scroll>{{ full }}</pre></details>
+  {%- else -%}
+  <code>{{ value.headline }}</code>{{ note(value.note) }}
+  {%- endif %}
+{%- endmacro %}
+
+{%- macro note(note) -%}
+  {%- if let Some(label) = note %} <span class=note>{{ label }}</span>{% endif %}
+{%- endmacro %}
+
+{%- macro meters(items, title, subtitle) %}
+  {%- if !items.is_empty() %}
+  <div class=card>
+    <h3>{{ title }}</h3>
+    <p class=sub>{{ subtitle }}</p>
+    {%- for meter in items.iter() %}
+    <div class=meter>
+      <div class=row>
+        <span>{{ meter.name }}</span>
+        {%- if let Some(value) = meter.value %}<span>{{ value }}</span>{% endif %}
+      </div>
+      {%- if let Some(value) = meter.value %}
+      <div class=bar><span class="{{ meter.class }}" style="width:{{ value }}"></span></div>
+      {%- endif %}
+      <div class=note>{{ meter.note }}</div>
+    </div>
+    {%- endfor %}
+  </div>
+  {%- endif %}
+{%- endmacro %}

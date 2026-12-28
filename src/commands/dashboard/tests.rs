@@ -3,9 +3,10 @@
 use super::summary::RunSummary;
 use super::*;
 use crate::runner::events::LogEvent;
+use crate::runs::RunState;
 use crate::vm::Request;
 use std::fs;
-use std::io::{self, Read, Write as _};
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::thread;
 use std::time::Duration;
@@ -82,16 +83,48 @@ fn serve_sorts_tasks_and_skips_stale_records() {
     runs::write_json(&registry.join("old.json"), &home.path().join("old")).unwrap();
     let html = dashboard_page(&home);
     assert!(html.contains("<title>Agentbox · 0 running</title>"));
-    assert_eq!(html.matches("<section id=task-").count(), 2);
-    let (first, second) = html.split_once("<section id=task-1>").unwrap();
-    assert!(first.contains("<section id=task-0>"));
-    assert!(first.contains("<h2>a&lt;b&gt;</h2>"));
+    assert_eq!(html.matches("<section data-task=").count(), 2);
+    let (first, second) = html
+        .split_once(&format!(
+            "<section data-task=\"{}/run\">",
+            home.path().display()
+        ))
+        .unwrap();
+    assert!(first.contains(&format!(
+        "<section data-task=\"{}/a&#60;b&#62;\">",
+        home.path().display()
+    )));
+    assert!(first.contains("<h2>a&#60;b&#62;</h2>"));
     assert!(first.contains("Finished."));
     assert!(first.contains("still here"));
-    assert!(first.contains("a&lt;b&gt;/out"));
+    assert!(first.contains("a&#60;b&#62;/out"));
     assert!(!first.contains("<dt>Task folder</dt>"));
     assert!(!first.contains("<h3>VM</h3>"));
     assert!(second.contains("<h2>run</h2>"));
+}
+
+#[test]
+fn serve_keeps_expanded_parts_with_their_task_after_removal() {
+    let home = retained_run();
+    let registry = home.path().join("state/agentbox/gondolin-runs");
+    for name in ["a", "z"] {
+        let task = home.path().join(name);
+        let state = RunState::new(&task.join(crate::vm::STATE_DIR));
+        fs::create_dir_all(state.dir()).unwrap();
+        fs::write(state.launch_plan(), "{}").unwrap();
+        runs::write_json(&registry.join(format!("{name}.json")), &task).unwrap();
+    }
+    let before = dashboard_page(&home);
+    fs::remove_file(registry.join("a.json")).unwrap();
+    let after = dashboard_page(&home);
+    let section = format!("<section data-task=\"{}/run\">", home.path().display());
+    for (page, position) in [(&before, 1), (&after, 0)] {
+        let (prefix, _) = page
+            .split_once(&section)
+            .expect("section keyed by task folder");
+        assert_eq!(prefix.matches("<section ").count(), position);
+        assert!(page.contains("closest('section')?.dataset.task"));
+    }
 }
 
 #[test]
@@ -102,9 +135,10 @@ fn serve_reports_unreadable_registry() {
     fs::write(&registry, []).unwrap();
     let response = dashboard_response(&home);
     assert!(response.starts_with("HTTP/1.1 500 "));
+    assert!(response.contains("Content-Type: text/plain; charset=UTF-8\r\n"));
     let (_, body) = response.split_once("\r\n\r\n").unwrap();
     let error = fs_err::read_dir(registry).unwrap_err();
-    assert_eq!(body, format!("<p>{error}</p>"));
+    assert_eq!(body, error.to_string());
 }
 
 #[test]
@@ -117,11 +151,12 @@ fn serve_reports_corrupt_registry() {
     .unwrap();
     let response = dashboard_response(&home);
     assert!(response.starts_with("HTTP/1.1 500 "));
+    assert!(response.contains("Content-Type: text/plain; charset=UTF-8\r\n"));
     let (_, body) = response.split_once("\r\n\r\n").unwrap();
     let error = serde_json::from_str::<PathBuf>("{").unwrap_err();
     assert_eq!(
         body,
-        format!("<p>cannot read the Agentbox run registry: {error}</p>")
+        format!("cannot read the Agentbox run registry: {error}")
     );
 }
 
@@ -162,7 +197,7 @@ fn serve_highlights_a_blocker() {
     fs::write(home.path().join("run/out/BLOCKERS.md"), "needs <a> key").unwrap();
     let html = dashboard_page(&home);
     assert!(
-        html.contains("<div class=alert><b>Blocker</b><pre>needs &lt;a&gt; key</pre></div>"),
+        html.contains("<div class=alert><b>Blocker</b><pre>needs &#60;a&#62; key</pre></div>"),
         "{html}"
     );
 }
@@ -188,7 +223,7 @@ fn serve_tells_how_to_continue_an_exited_run() {
         (
             "77",
             format!(
-                "<b>The agent's sign-in has expired.</b></p><dl class=steps><dt>Sign in</dt><dd>\
+                "<b>The agent&#39;s sign-in has expired.</b></p><dl class=steps><dt>Sign in</dt><dd>\
                  <code class=copy>agentbox login {path}</code></dd><dt>Continue</dt>"
             ),
         ),
@@ -201,8 +236,8 @@ fn serve_tells_how_to_continue_an_exited_run() {
             format!(
                 "<b>Exited with code 1.</b></p><div class=problems><div><span class=label>Last \
                  turn failed</span><div><code>API Error: 502 dns lookup failed</code></div></div>\
-                 <div><span class=label>Sandbox's last message</span><div><code>Gondolin \
-                 execution failed: &lt;vm&gt; exited</code></div></div></div><dl class=steps>\
+                 <div><span class=label>Sandbox&#39;s last message</span><div><code>Gondolin \
+                 execution failed: &#60;vm&#62; exited</code></div></div></div><dl class=steps>\
                  <dt>Read the log</dt><dd><code class=copy>agentbox logs {path}</code></dd><dt>\
                  Continue</dt><dd><code class=copy>agentbox resume {path}</code></dd></dl>"
             ),
@@ -224,7 +259,7 @@ fn serve_shows_progress() {
     let html = dashboard_page(&home);
     assert!(html.contains("<h3>Progress</h3>"), "{html}");
     assert!(
-        html.contains("<li><time></time><span>unit 01 &lt;done&gt;</span></li>"),
+        html.contains("<li><time></time><span>unit 01 &#60;done&#62;</span></li>"),
         "{html}"
     );
 }
@@ -343,7 +378,8 @@ fn retained_run() -> tempfile::TempDir {
 fn dashboard_page(home: &tempfile::TempDir) -> String {
     let response = dashboard_response(home);
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
-    response
+    assert!(response.contains("Content-Type: text/html; charset=utf-8\r\n"));
+    response.lines().map(str::trim).collect()
 }
 
 fn dashboard_response(home: &tempfile::TempDir) -> String {
@@ -355,9 +391,7 @@ fn dashboard_response(home: &tempfile::TempDir) -> String {
         scope.spawn(|| serve(&server, &source, &zone));
         let response = request_page(address, "GET /", &address.to_string());
         server.unblock();
-        let response = response.unwrap();
-        assert!(response.contains("Content-Type: text/html; charset=utf-8\r\n"));
-        response
+        response.unwrap()
     })
 }
 
