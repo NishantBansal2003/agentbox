@@ -20,10 +20,6 @@ pub struct LogsArgs {
 
 impl LogsArgs {
     /// Stream the retained log, waiting for a running worker with `--follow`.
-    ///
-    /// # Errors
-    ///
-    /// Reports a missing run or input/output failures.
     pub fn execute(&self) -> Result<(), CommandError> {
         let state = RunState::of_task(&self.task_dir)?;
         let mut log = state.open_log()?;

@@ -23,12 +23,12 @@ Rust, Node.js, Docker, QEMU with `qemu-img` and e2fsprogs, which provides
    npm install @earendil-works/gondolin@0.14.0
    ```
 
-3. Build the guest image, the VM's operating system. From the Agentbox
-   checkout, with `npx` from the tools folder:
+3. Build the guest image, the VM's operating system. Run these commands
+   from the Agentbox checkout.
 
    ```sh
    docker build -t agentbox-guest docs/image
-   npx gondolin build --config docs/image/build.json --output ~/agentbox-guest
+   npx --prefix ~/agentbox-tools gondolin build --config docs/image/build.json --output ~/agentbox-guest
    ```
 
 The image is Ubuntu 26.04 with Claude Code, Codex and common development tools.
@@ -410,9 +410,10 @@ Docker, Go, Rust, JDK 21, Maven, Node.js, tmux and common build tools. It also
 has the libraries a host-built AFL++ with Nyx mode needs. Use an Ubuntu 26.04
 host, so programs built on your host also run in the VM.
 
-Rebuild the image only when no stopped task still needs `agentbox resume`.
-Resuming boots the new kernel with the old kernel modules on the task's
-disk. If the versions differ, Docker can no longer start on that disk.
+Rebuild the image only when no unfinished task has a disk. Even a task
+you signed in to with `agentbox login` but haven't started has a disk.
+Booting it with the new kernel uses the old kernel modules on disk.
+If the versions differ, Docker can no longer start on that disk.
 
 Every VM runs the host's Agentbox binary, including `login` and `exec`.
 The guest needs the same CPU architecture, a compatible ELF loader and

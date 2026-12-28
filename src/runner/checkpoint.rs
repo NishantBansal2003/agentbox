@@ -29,10 +29,6 @@ struct CheckpointFields {
 
 impl Checkpoint {
     /// Load saved state or start empty if the checkpoint is missing or invalid.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if an existing checkpoint cannot be read.
     pub fn load(path: PathBuf) -> io::Result<Self> {
         let fields = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
@@ -43,10 +39,6 @@ impl Checkpoint {
     }
 
     /// Wait out a saved quota deadline before starting a turn.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if reporting or clearing the deadline fails.
     pub fn wait_for_reset(
         &mut self,
         now: u64,
@@ -66,20 +58,12 @@ impl Checkpoint {
     }
 
     /// Persist the retry deadline in Unix seconds, or clear it with `None`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the checkpoint cannot be saved.
     pub fn set_reset(&mut self, reset: Option<u64>) -> io::Result<()> {
         self.fields.reset = reset;
         self.save()
     }
 
     /// Save a conversation ID only when the provider reports a new value.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the checkpoint cannot be saved.
     pub fn record_session(&mut self, session: Option<Uuid>) -> io::Result<()> {
         if session.is_none() || session == self.fields.session {
             return Ok(());
@@ -95,10 +79,6 @@ impl Checkpoint {
 
     /// Replace the checkpoint atomically so an interrupted write preserves the
     /// previous state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the volume cannot store the new state.
     fn save(&self) -> io::Result<()> {
         let checkpoint_dir = self.path.parent().unwrap_or(Path::new("."));
         let mut temp = NamedTempFile::new_in(checkpoint_dir)?;

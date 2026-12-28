@@ -2,16 +2,13 @@
 
 use super::CommandError;
 use crate::config::Config;
-use crate::guest::{BINARY, PROMPT};
+use crate::guest::{self, CONTROL, PROMPT};
 use crate::runner::SUPERVISE_COMMAND;
 use crate::runs::{self, RunState};
 use crate::vm::{self, Background, GondolinError, Request};
 use clap::Args;
 use fs_err as fs;
 use std::path::PathBuf;
-
-/// Task prompt copied into the control directory.
-const CONTROL_PROMPT: &str = "PROMPT.md";
 
 /// Arguments for `agentbox start`.
 #[derive(Debug, Args)]
@@ -22,10 +19,6 @@ pub struct StartArgs {
 
 impl StartArgs {
     /// Save the task's launch plan and start a detached VM worker.
-    ///
-    /// # Errors
-    ///
-    /// Reports invalid VM settings, insecure mounts and worker startup failures.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
         let mut request = Request::task(&config, supervisor_args(&config))?;
@@ -51,7 +44,7 @@ impl StartArgs {
         )?;
         let control = state.control();
         vm::install_binary(&control)?;
-        fs::copy(&config.prompt, control.join(CONTROL_PROMPT))?;
+        fs::copy(&config.prompt, control.join(PROMPT))?;
         fs::create_dir_all(&config.output_dir)?;
         vm::check_tree(&config.output_dir)?;
         request.disk = Some(disk);
@@ -77,11 +70,11 @@ impl StartArgs {
 fn supervisor_args(config: &Config) -> Vec<String> {
     let recovery = &config.recovery;
     let mut args = vec![
-        BINARY.into(),
+        guest::binary(),
         SUPERVISE_COMMAND.into(),
         recovery.attempts.to_string(),
         recovery.timeout_seconds.to_string(),
-        PROMPT.into(),
+        format!("{CONTROL}/{PROMPT}"),
         config.agent.name().into(),
     ];
     if recovery.resume_session {

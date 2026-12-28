@@ -3,16 +3,14 @@
 use self::checkpoint::Checkpoint;
 use self::events::{Outcome, SupervisorEvent};
 use crate::agent::Agent;
-use crate::commands::SuperviseArgs;
 use fs_err::{self as fs, File};
 use serde::Deserialize;
-use std::env;
 use std::io::{self, Write};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 mod checkpoint;
 pub mod events;
@@ -30,7 +28,6 @@ pub const DONE: &str = "DONE";
 /// Failures that prevent the supervisor from returning a task exit status.
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
-    /// The guest has no output directory configured.
     #[error("missing AGENTBOX_OUT")]
     MissingOutput,
     /// A run file, provider process or output stream failed.
@@ -46,25 +43,25 @@ struct AuthStatus {
 }
 
 /// Settings and clock for one invocation of the guest supervisor.
-struct Runner {
+pub struct Runner {
     /// Provider CLI that runs each turn.
-    agent: Agent,
+    pub agent: Agent,
     /// Optional provider model override.
-    model: Option<String>,
+    pub model: Option<String>,
     /// Optional provider reasoning effort override.
-    effort: Option<String>,
+    pub effort: Option<String>,
     /// Guest prompt file opened as stdin for each turn.
-    prompt: PathBuf,
+    pub prompt: PathBuf,
     /// Guest path for task artifacts and progress markers.
-    output_dir: PathBuf,
+    pub output_dir: PathBuf,
     /// Turns in a row without a progress update before the supervisor stops.
-    attempts: NonZeroU16,
+    pub attempts: NonZeroU16,
     /// Wall-clock limit applied to each provider process group.
-    timeout: Duration,
+    pub timeout: Duration,
     /// Whether the next turn may reuse a saved conversation.
-    resume_session: bool,
+    pub resume_session: bool,
     /// Clock returning Unix seconds for retry and quota deadlines.
-    now: fn() -> u64,
+    pub now: fn() -> u64,
 }
 
 /// Retry state for consecutive failures or short turns without progress.
@@ -76,79 +73,25 @@ struct Backoff {
     fast_turns: u16,
 }
 
-/// Run the guest supervisor after workspace initialization.
-///
-/// # Errors
-///
-/// Returns an error for invalid settings or a run setup or I/O failure.
-///
-/// # Panics
-///
-/// Panics if a provider worker panics or a piped stream is missing.
-pub fn supervise(args: SuperviseArgs) -> Result<u8, RunnerError> {
-    let runner = Runner {
-        agent: args.agent,
-        prompt: args.prompt,
-        attempts: args.attempts,
-        timeout: Duration::from_secs(args.timeout_seconds.get().into()),
-        resume_session: args.resume_session,
-        model: env::var("AGENTBOX_MODEL").ok(),
-        effort: env::var("AGENTBOX_EFFORT").ok(),
-        output_dir: env::var_os("AGENTBOX_OUT")
-            .ok_or(RunnerError::MissingOutput)?
-            .into(),
-        now: || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
-    };
-    if runner.output_dir.join(DONE).is_file() {
-        return Ok(0);
-    }
-    if matches!(runner.agent, Agent::Claude) && !claude_signed_in() {
-        return Ok(login_required(io::stdout().lock())?);
-    }
-    Ok(runner.run_turns(
-        || runner.agent.command(),
-        |delay| thread::sleep(Duration::from_secs(delay)),
-        io::stdout(),
-        io::stderr(),
-    )?)
-}
-
-/// The subscription report decides login even if Claude exits nonzero.
-/// Run outside the project so local configuration cannot affect sign-in.
-fn claude_signed_in() -> bool {
-    let result = Agent::Claude
-        .command()
-        .args(["auth", "status", "--json"])
-        .current_dir("/tmp")
-        .env("PWD", "/tmp")
-        .stderr(Stdio::inherit())
-        .output();
-    let report = match result {
-        Ok(output) => output.stdout,
-        Err(error) => {
-            log::warn!("cannot run claude auth status: {error}");
-            return false;
-        }
-    };
-    serde_json::from_slice::<AuthStatus>(&report).is_ok_and(|status| status.method == "claude.ai")
-}
-
-/// Report an expired subscription. Fails if the event cannot be written.
-fn login_required(output: impl Write) -> io::Result<u8> {
-    SupervisorEvent::LoginRequired.write(output)?;
-    Ok(LOGIN_REQUIRED)
-}
-
 impl Runner {
+    /// Run the guest supervisor after workspace initialization.
+    pub fn supervise(&self) -> Result<u8, RunnerError> {
+        if self.output_dir.join(DONE).is_file() {
+            return Ok(0);
+        }
+        if matches!(self.agent, Agent::Claude) && !claude_signed_in() {
+            return Ok(login_required(io::stdout().lock())?);
+        }
+        Ok(self.run_turns(
+            || self.agent.command(),
+            |delay| thread::sleep(Duration::from_secs(delay)),
+            io::stdout(),
+            io::stderr(),
+        )?)
+    }
+
     /// Run turns until DONE, a login failure or `attempts` turns in a row
     /// without a PROGRESS.md update.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for inaccessible run files, output or agent processes.
-    ///
-    /// # Panics
-    ///
     /// Panics if a provider worker panics or a piped stream is missing.
     fn run_turns(
         &self,
@@ -235,10 +178,6 @@ impl Runner {
     }
 
     /// Apply session, provider and prompt settings to the next turn.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the prompt cannot be opened.
     fn configure_turn_command(
         &self,
         mut provider_command: Command,
@@ -262,6 +201,32 @@ impl Runner {
         provider_command.stdin(File::open(&self.prompt)?.into_file());
         Ok(provider_command)
     }
+}
+
+/// The subscription report decides login even if Claude exits nonzero.
+/// Run outside the project so local configuration cannot affect sign-in.
+fn claude_signed_in() -> bool {
+    let result = Agent::Claude
+        .command()
+        .args(["auth", "status", "--json"])
+        .current_dir("/tmp")
+        .env("PWD", "/tmp")
+        .stderr(Stdio::inherit())
+        .output();
+    let report = match result {
+        Ok(output) => output.stdout,
+        Err(error) => {
+            log::warn!("cannot run claude auth status: {error}");
+            return false;
+        }
+    };
+    serde_json::from_slice::<AuthStatus>(&report).is_ok_and(|status| status.method == "claude.ai")
+}
+
+/// Report an expired subscription. Fails if the event cannot be written.
+fn login_required(output: impl Write) -> io::Result<u8> {
+    SupervisorEvent::LoginRequired.write(output)?;
+    Ok(LOGIN_REQUIRED)
 }
 
 impl Backoff {

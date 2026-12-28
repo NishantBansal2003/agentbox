@@ -345,16 +345,28 @@ fn resume_reports_a_launch_plan_from_another_version() {
     assert_success(&home, &["stop", "run"]);
     let state = home.path().join(STATE);
     let current = home.launch();
-    let previous=current
-        .replace(r#""3600","/data"#,r#""3600","resume","/data"#)
-        .replace(r#""--resume-session""#,r#""exec","-c","forced_login_method=chatgpt","-c","cli_auth_credentials_store=file","--ignore-user-config","--skip-git-repo-check","--dangerously-bypass-approvals-and-sandbox","--json","-""#)
-        .replace(r#""references":[]"#,r#""references":[],"host_path_references":[]"#)
-        .replace(r#""background":{"#,r#""login":false,"background":{"#);
+    let flags = concat!(
+        r#""exec","-c","forced_login_method=chatgpt","-c","cli_auth_credentials_store=file","#,
+        r#""--ignore-user-config","--skip-git-repo-check","#,
+        r#""--dangerously-bypass-approvals-and-sandbox","--json","-""#,
+    );
+    let previous = current
+        .replace(r#""3600","/data"#, r#""3600","resume","/data"#)
+        .replace(r#""--resume-session""#, flags)
+        .replace(
+            r#""references":[]"#,
+            r#""references":[],"host_path_references":[]"#,
+        )
+        .replace(r#""background":{"#, r#""login":false,"background":{"#);
     let extra = current.replacen('{', r#"{"extra":true,"#, 1);
     let nested = current.replace(r#""background":{"#, r#""background":{"extra":true,"#);
+    let reference = current.replace(
+        r#""references":[]"#,
+        r#""references":[{"name":"docs","directory":"/docs","host_path":false,"extra":true}]"#,
+    );
     let binary = state.join("control/agentbox");
     fs::write(&binary, "old agentbox").unwrap();
-    for plan in ["{}", &previous, &extra, &nested] {
+    for plan in ["{}", &previous, &extra, &nested, &reference] {
         fs::write(state.join("launch.json"), plan).unwrap();
         let output = home.run(&["resume", "run"]);
         assert!(

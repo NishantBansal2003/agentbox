@@ -1,6 +1,7 @@
 //! Validate a run without starting an agent or modifying its workspace.
 
 use crate::agent::Agent;
+use crate::guest::WORKSPACE;
 use fs_err as fs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -11,21 +12,8 @@ use std::path::{Path, PathBuf};
 
 /// Guest directories that a reference shown at its host path must not cover.
 const GUEST_SYSTEM_PATHS: [&str; 15] = [
-    "/bin",
-    "/boot",
-    "/data",
-    "/dev",
-    "/etc",
-    "/lib",
-    "/lib32",
-    "/lib64",
-    "/proc",
-    "/run",
-    "/sbin",
-    "/sys",
-    "/usr",
-    "/var",
-    crate::guest::WORKSPACE,
+    "/bin", "/boot", "/data", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/proc", "/run", "/sbin",
+    "/sys", "/usr", "/var", WORKSPACE,
 ];
 
 /// Task settings shared by validation and VM launch commands.
@@ -216,13 +204,10 @@ pub struct Devices {
 /// Settings or paths that prevent a task from being started safely.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    /// The task has no VM runtime settings.
     #[error("set [gondolin] sdk and image in run.toml")]
     MissingGondolin,
-    /// The manifest could not be read or a task path could not be resolved.
     #[error(transparent)]
     Io(#[from] io::Error),
-    /// The manifest TOML did not match the task schema.
     #[error("invalid {path}: {source}")]
     Parse {
         /// Path to the manifest that was read.
@@ -230,7 +215,6 @@ pub enum ConfigError {
         /// TOML syntax or deserialization error.
         source: toml::de::Error,
     },
-    /// Model override is unsuitable as a provider CLI argument.
     #[error("model must be a nonempty model name without whitespace or a leading dash")]
     Model,
     /// Reasoning effort is empty or contains characters outside ASCII a–z.
@@ -239,7 +223,6 @@ pub enum ConfigError {
     /// Reference name cannot be used as a single mount path component.
     #[error("invalid reference name {0:?}, use letters, digits, hyphens or underscores")]
     Name(String),
-    /// Reference name and path for a directory the task cannot share.
     #[error("reference {0:?} is not an accessible directory: {1}")]
     Reference(String, PathBuf),
     /// Reference name and canonical path of a `host_path` reference that
@@ -252,16 +235,12 @@ pub enum ConfigError {
          its ACPI tables at exactly 2 GiB; use 1 or 3 or more"
     )]
     UnbootableMemory,
-    /// Host workspace mode needs an explicit checkout path.
     #[error("workspace.mode = 'host' requires workspace.path")]
     MissingHostPath,
-    /// An explicit empty project path was supplied.
     #[error("workspace.path must not be empty")]
     EmptyPath,
-    /// A path starts with a tilde but the process has no home directory.
     #[error("cannot expand '~' without a home directory")]
     NoHome,
-    /// The resolved project path is unavailable as a directory.
     #[error("workspace is not an accessible directory: {0}")]
     Workspace(PathBuf),
     /// Git metadata cannot be mounted as a standalone host checkout.
@@ -272,20 +251,14 @@ pub enum ConfigError {
     /// A writable checkout and read-only reference share a path.
     #[error("reference {0:?} overlaps the writable host checkout")]
     HostReference(String),
-    /// The expected PROMPT.md is unavailable as a file.
     #[error("prompt is not an accessible file: {0}")]
     Prompt(PathBuf),
-    /// The output path has an unsafe type or overlaps task inputs.
     #[error("out must be a separate directory outside the project and references")]
     Output,
 }
 
 impl Config {
     /// Validate settings and mount paths without creating the output directory.
-    ///
-    /// # Errors
-    ///
-    /// Rejects unreadable manifests, invalid settings and invalid mount paths.
     pub fn load(task_dir: &Path) -> Result<Self, ConfigError> {
         let config: Manifest = read_manifest(task_dir)?;
         config.validate()?;
@@ -337,9 +310,6 @@ impl Gondolin {
 
 impl CleanupSettings {
     /// Read only the settings needed for sign-out.
-    ///
-    /// # Errors
-    ///
     /// Reports invalid manifests, unbootable memory and asset path errors.
     pub fn load(task: &Path) -> Result<Self, ConfigError> {
         let mut settings: Self = read_manifest(task)?;
@@ -402,10 +372,6 @@ impl Manifest {
 
 impl WorkspaceManifest {
     /// Resolve the optional project and reference paths relative to the task.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a path or reference name is invalid.
     fn resolve_workspace(self, task_dir: &Path) -> Result<Workspace, ConfigError> {
         let references = self
             .references
@@ -488,10 +454,6 @@ impl ReferenceManifest {
 
 impl Workspace {
     /// Resolve the output path and keep its mount separate from inputs.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if paths cannot be resolved or the output is unsafe.
     fn output_directory(&self, task_dir: &Path, prompt: &Path) -> Result<PathBuf, ConfigError> {
         // The canonical parent lets us compare out before it exists.
         let output_dir = task_dir.join("out");
@@ -515,9 +477,6 @@ impl Workspace {
 
     /// Require standalone Git metadata and keep references outside the writable
     /// checkout.
-    ///
-    /// # Errors
-    ///
     /// Returns an error for a linked or incomplete checkout, unresolved paths
     /// or overlapping references.
     fn validate_host_checkout(&self) -> Result<(), ConfigError> {
@@ -562,10 +521,6 @@ impl Default for Recovery {
 }
 
 /// Expand a leading `~` or resolve the path against the task directory.
-///
-/// # Errors
-///
-/// Returns an error if the home directory cannot be found for a tilde path.
 fn resolve_manifest_path(task_dir: &Path, path: &Path) -> Result<PathBuf, ConfigError> {
     match path.strip_prefix("~") {
         Ok(rest) => Ok(env::home_dir().ok_or(ConfigError::NoHome)?.join(rest)),

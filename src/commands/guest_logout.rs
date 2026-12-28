@@ -2,7 +2,7 @@
 
 use super::CommandError;
 use crate::agent::Agent;
-use crate::guest::{BINARY, HOME, LogoutOutcome};
+use crate::guest::{self, HOME, LogoutOutcome};
 use crate::vm::{GondolinError, exit_code};
 use clap::Args;
 use std::env;
@@ -18,9 +18,6 @@ pub struct GuestLogoutArgs {
 
 impl GuestLogoutArgs {
     /// Report only the credential check and process status.
-    ///
-    /// # Errors
-    ///
     /// Reject calls outside guest setup.
     pub fn execute(self) -> Result<(), CommandError> {
         if !in_guest(
@@ -54,7 +51,7 @@ impl GuestLogoutArgs {
 }
 
 fn in_guest(binary: Option<&Path>, home: Option<&std::ffi::OsStr>) -> bool {
-    binary == Some(Path::new(BINARY)) && home == Some(HOME.as_ref())
+    binary == Some(Path::new(&guest::binary())) && home == Some(HOME.as_ref())
 }
 
 /// Check metadata only. Reject links and unexpected file types.
@@ -93,7 +90,7 @@ mod tests {
 
     #[test]
     fn in_guest_requires_binary_and_home() {
-        let binary = Some(Path::new(BINARY));
+        let binary = Some(Path::new("/data/control/agentbox"));
         let home = Some(HOME.as_ref());
         assert!(in_guest(binary, home));
         assert!(!in_guest(binary, None));

@@ -15,10 +15,6 @@ pub struct LoginArgs {
 
 impl LoginArgs {
     /// Open the provider's subscription sign-in without sharing task files.
-    ///
-    /// # Errors
-    ///
-    /// Reports incompatible settings, unsafe state or a failed login process.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
         let command = std::iter::once(config.agent.name())

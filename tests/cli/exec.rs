@@ -14,27 +14,6 @@ const ARGS: &[&str] = &["exec", "run", "--", "printf", "a b"];
 
 pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-pub fn sandbox(root: &std::path::Path) -> Value {
-    let mut options = json!({"imagePath":root.join("image"),"vmm":"qemu","accel":"kvm"});
-    if cfg!(target_arch = "x86_64") {
-        options["cpu"] = json!("host,vmx=off,svm=off");
-    }
-    options
-}
-
-pub fn task_env() -> Value {
-    json!({
-        "PATH": PATH, "AGENTBOX_OUT": "/data/out", "IS_SANDBOX": "1",
-        "GIT_CONFIG_NOSYSTEM":"1", "GIT_CONFIG_GLOBAL":"/dev/null",
-        "GIT_AUTHOR_NAME":"Agentbox", "GIT_AUTHOR_EMAIL":"agentbox@localhost",
-        "GIT_COMMITTER_NAME":"Agentbox", "GIT_COMMITTER_EMAIL":"agentbox@localhost",
-        "GIT_CONFIG_COUNT":"3", "GIT_CONFIG_KEY_0":"safe.directory",
-        "GIT_CONFIG_VALUE_0":"/data/project", "GIT_CONFIG_KEY_1":"core.hooksPath",
-        "GIT_CONFIG_VALUE_1":"/dev/null", "GIT_CONFIG_KEY_2":"commit.gpgSign",
-        "GIT_CONFIG_VALUE_2":"false"
-    })
-}
-
 #[test]
 fn exec_sends_validated_settings_to_a_clean_node_process() {
     let home = Sandbox::new();
@@ -65,7 +44,7 @@ fn exec_sends_validated_settings_to_a_clean_node_process() {
         assert_eq!(output.status.code(), Some(23), "{mode}: {output:?}");
         assert_eq!(output.stdout, b"", "{mode}");
         let call = home.call(index);
-        let mut options = sandbox(root);
+        let mut options = sandbox_options(root);
         options["memory"] = json!("3G");
         options["cpus"] = json!(1);
         let setup = format!(
@@ -382,7 +361,7 @@ fn login_in_a_vm_uses_subscription_args_without_task_shares() {
         "login\0codex\0\0{0}/image\0{0}/run/project\0",
         root.display()
     ));
-    let mut options = sandbox(root);
+    let mut options = sandbox_options(root);
     options["memory"] = json!("3G");
     options["rootDiskFormat"] = json!("raw");
     options["rootDiskPath"] = json!(root.join(format!("run/.agentbox-gondolin/{digest:x}.ext4")));
@@ -541,4 +520,25 @@ fn guest_setup_validates_before_side_effects() {
         assert_command_failure(&run(task, "missing")),
         "guest setup must run from /data/control/agentbox\n"
     );
+}
+
+pub fn sandbox_options(root: &std::path::Path) -> Value {
+    let mut options = json!({"imagePath":root.join("image"),"vmm":"qemu","accel":"kvm"});
+    if cfg!(target_arch = "x86_64") {
+        options["cpu"] = json!("host,vmx=off,svm=off");
+    }
+    options
+}
+
+pub fn task_env() -> Value {
+    json!({
+        "PATH": PATH, "AGENTBOX_OUT": "/data/out", "IS_SANDBOX": "1",
+        "GIT_CONFIG_NOSYSTEM":"1", "GIT_CONFIG_GLOBAL":"/dev/null",
+        "GIT_AUTHOR_NAME":"Agentbox", "GIT_AUTHOR_EMAIL":"agentbox@localhost",
+        "GIT_COMMITTER_NAME":"Agentbox", "GIT_COMMITTER_EMAIL":"agentbox@localhost",
+        "GIT_CONFIG_COUNT":"3", "GIT_CONFIG_KEY_0":"safe.directory",
+        "GIT_CONFIG_VALUE_0":"/data/project", "GIT_CONFIG_KEY_1":"core.hooksPath",
+        "GIT_CONFIG_VALUE_1":"/dev/null", "GIT_CONFIG_KEY_2":"commit.gpgSign",
+        "GIT_CONFIG_VALUE_2":"false"
+    })
 }

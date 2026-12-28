@@ -18,9 +18,6 @@ pub struct StopArgs {
 
 impl StopArgs {
     /// Request cancellation and wait for the VM to close.
-    ///
-    /// # Errors
-    ///
     /// Reports missing state or a VM that fails to stop within the deadline.
     pub fn execute(&self) -> Result<(), CommandError> {
         /// How long to wait for the VM to close. A busy guest flushes its

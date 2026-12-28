@@ -186,5 +186,4 @@ fn cpu_fraction(ticks: u64, elapsed: Duration, ticks_per_second: u64, cpus: u16)
 }
 
 #[cfg(test)]
-#[path = "monitor_tests.rs"]
 mod tests;

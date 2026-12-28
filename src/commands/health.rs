@@ -18,10 +18,6 @@ pub struct HealthArgs {
 
 impl HealthArgs {
     /// Print the run's phase, activity, retry time and blockers.
-    ///
-    /// # Errors
-    ///
-    /// Reports a missing run or unreadable status files.
     pub fn execute(&self) -> Result<(), CommandError> {
         Status::read(&self.task_dir)?.write(self.json, io::stdout().lock())?;
         Ok(())

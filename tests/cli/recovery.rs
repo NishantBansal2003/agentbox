@@ -105,7 +105,7 @@ fn supervise_accepts_subscription_despite_nonzero_status() {
     auth.stderr = b"auth diagnostic\n".to_vec();
     root.expect(&auth);
     let turn = root.expect(&Step::new("claude", Action::Done, 0));
-    let mut command = root.command(FRESH);
+    let mut command = root.command(&["__supervise", "2", "5", "prompt", "claude"]);
     command.env_remove("HOME");
     let removed = [
         "OPENAI_API_KEY",
@@ -127,7 +127,8 @@ fn supervise_accepts_subscription_despite_nonzero_status() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         output.stdout,
-        format!("{RUNNING}{{\"agentbox\":\"done\"}}\n").as_bytes()
+        b"{\"agentbox\":\"running\",\"agent\":\"claude\",\"turn\":1,\"turns\":2}\n\
+          {\"agentbox\":\"done\"}\n"
     );
     assert_eq!(output.stderr, auth.stderr);
     assert_eq!(

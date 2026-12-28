@@ -18,11 +18,6 @@ pub struct ResumeArgs {
 impl ResumeArgs {
     /// Restart the detached worker for an unfinished, stopped run, with the
     /// memory, CPU and disk limits now in run.toml.
-    ///
-    /// # Errors
-    ///
-    /// Reports an invalid run.toml, unavailable state and runs that are
-    /// active or complete.
     pub fn execute(&self) -> Result<(), CommandError> {
         let config = Config::load(&self.task_dir)?;
         let state = RunState::of_task(&self.task_dir)?;

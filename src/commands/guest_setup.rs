@@ -2,7 +2,9 @@
 
 use super::CommandError;
 use crate::agent::{REMOVE_ENV, SET_ENV};
-use crate::guest::{BINARY, HOME, OUT, PROJECT, PROMPT, REFS, SOURCE, Setup, WORKSPACE, Workspace};
+use crate::guest::{
+    self, CONTROL, HOME, OUT, PROJECT, PROMPT, REFS, SOURCE, Setup, WORKSPACE, Workspace,
+};
 use clap::Args;
 use fs_err as fs;
 use fs_err::os::unix::fs::symlink;
@@ -24,16 +26,14 @@ pub struct GuestSetupArgs {
 /// Failures before the guest target can run.
 #[derive(Debug, thiserror::Error)]
 pub enum SetupError {
-    /// The guest request violates the launch protocol.
     #[error("invalid guest setup request")]
     Invalid,
     /// Prevent accidental setup on the host.
-    #[error("guest setup must run from {BINARY}")]
+    #[error("guest setup must run from {}", guest::binary())]
     OutsideGuest,
     /// Private directories and staging areas need custom creation options.
     #[error("cannot create {0} at {1}: {2}")]
     Directory(&'static str, PathBuf, #[source] io::Error),
-    /// The guest filesystem or a required utility was unavailable.
     #[error("cannot prepare guest workspace: {0}")]
     Workspace(#[from] io::Error),
     /// Preserve a failing utility's exit code and inherited diagnostics.
@@ -43,16 +43,12 @@ pub enum SetupError {
 
 impl GuestSetupArgs {
     /// Validate the whole request before making any guest changes.
-    ///
-    /// # Errors
-    ///
-    /// Reports malformed input, execution outside the guest and setup errors.
     pub fn execute(self) -> Result<u8, CommandError> {
         let setup: Setup = serde_json::from_str(&self.request).map_err(|_| SetupError::Invalid)?;
         let Some((program, args)) = self.command.split_first() else {
             return Err(SetupError::Invalid.into());
         };
-        if env::current_exe().ok().as_deref() != Some(Path::new(BINARY)) {
+        if env::current_exe().ok().as_deref() != Some(Path::new(&guest::binary())) {
             return Err(SetupError::OutsideGuest.into());
         }
         let mut command = Command::new(program);
@@ -177,7 +173,7 @@ fn background_links(root: &Path, project: &Path) -> io::Result<()> {
     if references.is_dir() && !refs.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         link(&references, &refs)?;
     }
-    link(&guest_path(root, PROMPT), &root.join("PROMPT.md"))
+    link(&guest_path(root, CONTROL).join(PROMPT), &root.join(PROMPT))
 }
 
 /// Replace the link itself without following a previous target.

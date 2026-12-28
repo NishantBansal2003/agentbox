@@ -73,7 +73,7 @@ fn main() -> ExitCode {
         Action::Done => touch("DONE"),
         Action::Progress => touch("PROGRESS.md"),
         Action::Timeout => {
-            // Longer than the supervisor test allows, to expose a broken watchdog.
+            // Exceed the turn limit to expose a broken watchdog.
             const FALLBACK: Duration = Duration::from_secs(10);
             thread::park_timeout(FALLBACK);
         }

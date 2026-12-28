@@ -71,9 +71,6 @@ enum Commands {
 }
 
 /// Initialize logging and report runtime failures once at the CLI boundary.
-///
-/// # Panics
-///
 /// Panics if another global logger was installed before startup.
 fn main() -> ExitCode {
     simple_logger::SimpleLogger::new()
@@ -93,10 +90,6 @@ fn main() -> ExitCode {
 
 impl Commands {
     /// Dispatch the command and preserve the supervisor's run status.
-    ///
-    /// # Errors
-    ///
-    /// Propagates failures from the selected command.
     fn execute(self) -> Result<ExitCode, CommandError> {
         match self {
             Self::Check(args) => args.execute()?,

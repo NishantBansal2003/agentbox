@@ -1,4 +1,4 @@
-//! Sign out retained task disks before removing private state and finished signals.
+//! Sign out disks before removing private state and completion markers.
 
 use super::CommandError;
 use crate::config::{CleanupSettings, ConfigError, WorkspaceMode};
@@ -33,22 +33,18 @@ pub struct CleanArgs {
 /// Failures before or during cleanup.
 #[derive(Debug, thiserror::Error)]
 pub enum CleanError {
-    /// Invalid or inaccessible state.
     #[error(transparent)]
     State(#[from] GondolinError),
-    /// Filesystem or terminal operation failed.
     #[error("cannot clean task: {0}")]
     Io(#[from] io::Error),
     /// Entry could redirect cleanup or overwrite results.
     #[error("unsafe cleanup path: {0}")]
     Unsafe(String),
-    /// Another command owns a lock.
     #[error("task is busy. Run agentbox stop {0} or wait for login or exec to finish.")]
     Busy(String),
     /// A new disk could contain a sign-in.
     #[error("task disks changed during cleanup. Retry clean.")]
     Changed,
-    /// Cleanup needs a terminal or prior consent.
     #[error("confirmation requires a terminal. Use -y to skip the question.")]
     Terminal,
     /// Keep the original disk available for retry.
@@ -78,10 +74,6 @@ struct Size {
 
 impl CleanArgs {
     /// Delete only signed-out state while retaining results.
-    ///
-    /// # Errors
-    ///
-    /// Stop on busy or unsafe paths, refusal, failed logout or deletion error.
     pub fn execute(&self) -> Result<ExitCode, CommandError> {
         self.clean().map_err(Into::into)
     }

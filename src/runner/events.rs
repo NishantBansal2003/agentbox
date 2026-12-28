@@ -553,19 +553,12 @@ impl ToolResult {
 }
 
 /// Detect login and quota errors from the tail of provider stderr.
-///
-/// # Panics
-///
 /// Panics if the built-in reset timestamp expression is invalid.
 pub fn classify_stderr(message: &str, now: u64) -> Outcome {
     classify_provider_error(message, None, now)
 }
 
 /// Classify a structured or text error, using the reported reset if supplied.
-///
-/// # Panics
-///
-/// Panics if the built-in reset timestamp expression is invalid.
 fn classify_provider_error(message: &str, reset: Option<u64>, now: u64) -> Outcome {
     // Some providers embed the reset timestamp in the error message.
     static RESET: LazyLock<Regex> = LazyLock::new(|| {

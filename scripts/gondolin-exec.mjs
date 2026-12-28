@@ -1,4 +1,5 @@
 // Run an Agentbox command in a local VM through Gondolin 0.14.0.
+// Launch in src/guest.rs defines bridge.json.
 import { execFile } from 'node:child_process';
 import { constants, existsSync, lstatSync } from 'node:fs';
 import { copyFile, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
@@ -70,7 +71,7 @@ try {
       abort.signal.throwIfAborted();
       const report = await observeLogout(target);
       reports.push(report);
-      // Avoid touching a second sign-in after failure. Rust verifies the reports.
+      // Stop on failure to protect the next sign-in. Rust checks the reports.
       const { outcome, observations } = report;
       if (outcome === 'absent' && !observations.length) continue;
       if (outcome?.exit !== 0 || !observations.some(r => r.status >= 200 && r.status < 300)) break;

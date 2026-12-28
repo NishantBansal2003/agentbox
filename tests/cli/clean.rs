@@ -1,6 +1,6 @@
 //! Exercise cleanup through the CLI and the isolated Node fake.
 
-use super::exec::{PATH, sandbox};
+use super::exec::{PATH, sandbox_options};
 use super::runs::{assert_success, fixture};
 use crate::common::{Action, Sandbox, Step};
 use serde_json::json;
@@ -289,7 +289,7 @@ fn clean_all_disks_and_retain_results() {
     assert!(result.status.success(), "{result:?}");
     for (i, disk) in ["a.ext4", "z.ext4"].iter().enumerate() {
         let call = home.call(i);
-        let mut options = sandbox(root);
+        let mut options = sandbox_options(root);
         options["memory"] = json!("1G");
         assert_eq!(
             call.bridge,

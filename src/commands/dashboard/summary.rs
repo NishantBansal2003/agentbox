@@ -165,10 +165,6 @@ impl LogSummary {
     /// Summarize the complete lines added since the last update. A log that
     /// is shorter, or whose bytes before the offset changed, was started
     /// again, so the summary starts again.
-    ///
-    /// # Errors
-    ///
-    /// Reports a log that cannot be read.
     pub fn update(&mut self, mut log: File) -> io::Result<()> {
         let metadata = log.metadata()?;
         if metadata.len() < self.offset || !self.tail_matches(&mut log)? {
@@ -203,10 +199,6 @@ impl LogSummary {
 
     /// Check whether the log still holds the kept tail just before the
     /// offset.
-    ///
-    /// # Errors
-    ///
-    /// Reports a log that cannot be read.
     fn tail_matches(&self, log: &mut File) -> io::Result<bool> {
         let length = u64::try_from(self.tail.len()).expect("the tail length fits in u64");
         log.seek(SeekFrom::Start(self.offset - length))?;
@@ -540,5 +532,4 @@ pub fn cut(text: &str, chars: usize) -> String {
 }
 
 #[cfg(test)]
-#[path = "summary_tests.rs"]
 mod tests;

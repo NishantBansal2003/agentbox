@@ -14,13 +14,6 @@ const TAIL: usize = 4096;
 
 /// Run one process group. Drain both pipes concurrently and stop leftover
 /// children.
-///
-/// # Errors
-///
-/// Returns an error if launch, streaming, checkpointing or waiting fails.
-///
-/// # Panics
-///
 /// Panics if a piped child has no pipes or a worker thread panics.
 pub fn run_turn(
     provider_command: &mut Command,
@@ -83,10 +76,6 @@ pub fn run_turn(
 }
 
 /// Forward diagnostics, retaining only the tail for failure classification.
-///
-/// # Errors
-///
-/// Returns an error if either stream fails.
 fn forward_stderr(mut reader: impl Read, writer: &mut impl Write) -> io::Result<Vec<u8>> {
     let mut tail = Vec::with_capacity(TAIL);
     let mut read_buffer = [0; TAIL];
@@ -103,10 +92,6 @@ fn forward_stderr(mut reader: impl Read, writer: &mut impl Write) -> io::Result<
 }
 
 /// Forward every line and use valid JSON events to update recovery state.
-///
-/// # Errors
-///
-/// Returns an error on a stream or checkpoint failure.
 fn forward_provider_events(
     reader: impl Read,
     writer: &mut impl Write,

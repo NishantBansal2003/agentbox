@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// Guest-side command for all three launch modes.
+/// Guest-side command for all launch modes.
 pub const SETUP: &str = "__guest-setup";
 /// Provider logout inside the isolated subscription home.
 pub const LOGOUT: &str = "__guest-logout";
@@ -18,12 +18,12 @@ pub const REFS: &str = "/data/refs";
 pub const SOURCE: &str = "/data/source";
 /// Host-mode checkout.
 pub const PROJECT: &str = "/data/project";
-/// Stable background paths.
+/// Stable background workspace.
 pub const WORKSPACE: &str = "/workspace";
+/// Read-only share for the guest entry point and supervisor prompt.
+pub const CONTROL: &str = "/data/control";
 /// Supervisor prompt on the control share.
-pub const PROMPT: &str = "/data/control/PROMPT.md";
-/// Executable on the read-only control share.
-pub const BINARY: &str = "/data/control/agentbox";
+pub const PROMPT: &str = "PROMPT.md";
 /// Persistent subscription home shared by login and background work.
 pub const HOME: &str = "/var/lib/agentbox/auth";
 /// The SDK default omits /usr/local, where image tools often live.
@@ -140,9 +140,6 @@ struct Sandbox {
 
 impl Launch {
     /// Encode the setup argument separately from the target's literal argv.
-    ///
-    /// # Errors
-    ///
     /// Reports bind paths that cannot be encoded as JSON.
     pub fn new(request: &Request, control: PathBuf) -> Result<Self, serde_json::Error> {
         let (setup, mut env) = if request.login {
@@ -172,7 +169,7 @@ impl Launch {
         };
         env.insert("PATH".into(), PATH.into());
         let mut command = vec![
-            BINARY.into(),
+            binary(),
             SETUP.into(),
             serde_json::to_string(&setup)?,
             "--".into(),
@@ -192,37 +189,6 @@ impl Launch {
             }),
         })
     }
-}
-
-/// Gondolin prefixes each mount with /data.
-fn mounts(request: &Request, control: PathBuf) -> Vec<Mount> {
-    use MountKind::{Checkout, ReadOnly, Writable};
-    let mut mounts = Vec::new();
-    let mut add = |path: &str, source, kind| {
-        mounts.push(Mount {
-            path: path.trim_start_matches("/data").into(),
-            source,
-            kind,
-        });
-    };
-    if let Some(output) = &request.output {
-        add(OUT, output.clone(), Writable);
-    }
-    for reference in &request.references {
-        add(
-            &format!("{REFS}/{}", reference.name),
-            reference.directory.clone(),
-            ReadOnly,
-        );
-    }
-    if let Some(source) = &request.source {
-        add(SOURCE, source.clone(), ReadOnly);
-    }
-    add("/data/control", control, ReadOnly);
-    if let Some(checkout) = &request.checkout {
-        add(PROJECT, checkout.clone(), Checkout);
-    }
-    mounts
 }
 
 impl Sandbox {
@@ -254,6 +220,45 @@ impl Sandbox {
             root_disk_format: request.disk.as_ref().map(|_| "raw"),
         }
     }
+}
+
+/// Executable on the read-only control share.
+pub fn binary() -> String {
+    format!("{CONTROL}/agentbox")
+}
+
+/// Gondolin prefixes each mount with /data.
+fn mounts(request: &Request, control: PathBuf) -> Vec<Mount> {
+    use MountKind::{Checkout, ReadOnly, Writable};
+    let mut mounts = Vec::new();
+    let mut add = |path: &str, source, kind| {
+        mounts.push(Mount {
+            path: path
+                .strip_prefix("/data")
+                .expect("guest shares start with /data")
+                .into(),
+            source,
+            kind,
+        });
+    };
+    if let Some(output) = &request.output {
+        add(OUT, output.clone(), Writable);
+    }
+    for reference in &request.references {
+        add(
+            &format!("{REFS}/{}", reference.name),
+            reference.directory.clone(),
+            ReadOnly,
+        );
+    }
+    if let Some(source) = &request.source {
+        add(SOURCE, source.clone(), ReadOnly);
+    }
+    add(CONTROL, control, ReadOnly);
+    if let Some(checkout) = &request.checkout {
+        add(PROJECT, checkout.clone(), Checkout);
+    }
+    mounts
 }
 
 /// Trust the mounted checkout without host Git configuration, hooks or keys.

@@ -37,25 +37,18 @@ pub use vm_worker::VmWorkerArgs;
 /// Operation errors forwarded with their original messages to the CLI boundary.
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
-    /// A filesystem operation failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    /// Cleaning a task failed.
     #[error(transparent)]
     Clean(#[from] clean::CleanError),
-    /// Invalid run settings or paths.
     #[error(transparent)]
     Config(#[from] ConfigError),
-    /// The Gondolin command could not be run.
     #[error(transparent)]
     Gondolin(#[from] GondolinError),
-    /// Guest setup failed before handing off to the requested program.
     #[error(transparent)]
     Guest(#[from] guest_setup::SetupError),
-    /// The recovery supervisor failed.
     #[error(transparent)]
     Runner(#[from] RunnerError),
-    /// The dashboard could not be displayed.
     #[error(transparent)]
     Dashboard(#[from] DashboardError),
 }

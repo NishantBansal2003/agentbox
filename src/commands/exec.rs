@@ -22,10 +22,6 @@ pub struct ExecArgs {
 
 impl ExecArgs {
     /// Validate the task and run its command in a fresh VM.
-    ///
-    /// # Errors
-    ///
-    /// Reports invalid task settings, inaccessible assets and launch errors.
     pub fn execute(self) -> Result<u8, CommandError> {
         let config = Config::load(&self.task_dir)?;
         if config.devices.kvm {

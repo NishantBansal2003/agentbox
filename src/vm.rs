@@ -28,7 +28,6 @@ pub const STATE_DIR: &str = ".agentbox-gondolin";
 /// Failures at the host side of the Gondolin bridge.
 #[derive(Debug, thiserror::Error)]
 pub enum GondolinError {
-    /// Canonicalizing a host path failed.
     #[error("cannot resolve Gondolin {kind} at {path}: {source}")]
     Path {
         /// What the path is for, such as the SDK, image, or a guest share.
@@ -38,7 +37,6 @@ pub enum GondolinError {
         /// Filesystem error from path resolution.
         source: io::Error,
     },
-    /// A resolved host path has the wrong filesystem type.
     #[error("Gondolin {kind} has the wrong file type: {path}")]
     FileType {
         /// What the path is expected to contain.
@@ -46,7 +44,6 @@ pub enum GondolinError {
         /// Canonical path whose type failed validation.
         path: PathBuf,
     },
-    /// Foreground commands cannot use nested virtualization.
     #[error("Gondolin exec cannot provide nested KVM")]
     NestedKvm,
     /// Filesystem errors already carry their operation and path.
@@ -58,40 +55,30 @@ pub enum GondolinError {
     /// The current binary is needed for the worker and guest.
     #[error("cannot locate the running agentbox binary: {0}")]
     CurrentExe(#[source] io::Error),
-    /// Starting or managing the worker failed.
     #[error("cannot run the VM worker: {0}")]
     Worker(#[source] io::Error),
-    /// The command could not write its response.
     #[error("cannot write to stdout: {0}")]
     Stdout(#[source] io::Error),
-    /// The private state path overlaps a runtime asset or guest share.
     #[error("Gondolin state directory overlaps a guest mount: {0}")]
     StateOverlap(PathBuf),
     /// The state path failed its directory, owner, or permissions check.
     #[error("Gondolin state must be a private directory owned by the current user: {0}")]
     StatePermissions(PathBuf),
-    /// The lock at this path is held by another invocation.
     #[error("another command is using this task's Gondolin disk: {0}")]
     StateBusy(PathBuf),
-    /// A saved JSON file could not be written.
     #[error("cannot write JSON to {0}: {1}")]
     Save(PathBuf, #[source] serde_json::Error),
-    /// The bridge launch settings could not be encoded.
     #[error("cannot encode bridge.json: {0}")]
     Bridge(#[source] serde_json::Error),
-    /// The saved launch plan could not be decoded.
     #[error(
         "cannot read the saved launch plan; start a new task if another Agentbox version \
          started this run: {0}"
     )]
     LaunchPlan(#[source] serde_json::Error),
-    /// A record in the run registry could not be decoded.
     #[error("cannot read the Agentbox run registry: {0}")]
     Registry(#[source] serde_json::Error),
-    /// Starting or waiting for a host process failed.
     #[error("cannot run the Gondolin SDK through Node.js: {0}")]
     Launch(#[source] io::Error),
-    /// The bridge returned a nonzero status during subscription sign-in.
     #[error("Gondolin subscription login exited with status {0}")]
     LoginExit(u8),
     #[error("no retained Gondolin run for this task")]
@@ -225,10 +212,6 @@ pub struct Background {
 
 impl Request {
     /// Build a request with the task's VM limits and no shares.
-    ///
-    /// # Errors
-    ///
-    /// Reports a missing or mistyped SDK or image.
     pub fn new(config: &Config, command: Vec<String>) -> Result<Self, GondolinError> {
         let mut request = Self::isolated(&config.gondolin, command)?;
         request.apply_limits(&config.limits);
@@ -265,10 +248,6 @@ impl Request {
 
     /// Build a request that shares the task's workspace, references and
     /// output, as foreground and background task commands do.
-    ///
-    /// # Errors
-    ///
-    /// Reports inaccessible assets or directories that cannot be shared.
     pub fn task(config: &Config, command: Vec<String>) -> Result<Self, GondolinError> {
         let mut request = Self::new(config, command)?;
         let workspace = &config.workspace;
@@ -344,10 +323,6 @@ impl Target {
 }
 
 /// Check the operator's SDK entry point and local VM assets.
-///
-/// # Errors
-///
-/// Reports missing or incorrectly typed runtime paths.
 pub fn validate_assets(assets: &Gondolin) -> Result<(), GondolinError> {
     resolve(&assets.sdk, "SDK", false)?;
     resolve(&assets.image, "image", true)?;
@@ -356,10 +331,6 @@ pub fn validate_assets(assets: &Gondolin) -> Result<(), GondolinError> {
 
 /// Select and lock a private disk using the task, image and workspace identity.
 /// Login and background tasks pass their provider so they share credentials.
-///
-/// # Errors
-///
-/// Reports unsafe directory metadata and competing runs.
 pub fn persistent_disk(
     state: &Path,
     config: &Config,
@@ -388,9 +359,6 @@ pub fn persistent_disk(
 }
 
 /// Create owner-only runtime storage or validate an existing directory.
-///
-/// # Errors
-///
 /// Rejects symlinks and directories with unexpected ownership or permissions.
 pub fn ensure_private_directory(state: &Path) -> Result<(), GondolinError> {
     match DirBuilder::new().mode(0o700).create(state) {
@@ -402,10 +370,6 @@ pub fn ensure_private_directory(state: &Path) -> Result<(), GondolinError> {
 }
 
 /// Reject linked, foreign or non-private state without creating it.
-///
-/// # Errors
-///
-/// Reports inaccessible or unsafe state directories.
 pub fn validate_private_directory(state: &Path) -> Result<(), GondolinError> {
     let metadata = fs::symlink_metadata(state)?;
     if !metadata.is_dir()
@@ -418,10 +382,6 @@ pub fn validate_private_directory(state: &Path) -> Result<(), GondolinError> {
 }
 
 /// Publish the current executable atomically in a private control share.
-///
-/// # Errors
-///
-/// Reports insecure directories and failures to copy or replace the binary.
 pub fn install_binary(control: &Path) -> Result<(), GondolinError> {
     ensure_private_directory(control)?;
     let binary = env::current_exe().map_err(GondolinError::CurrentExe)?;
@@ -435,18 +395,11 @@ pub fn install_binary(control: &Path) -> Result<(), GondolinError> {
 }
 
 /// Take an exclusive, non-blocking lock on a file, creating it if needed.
-///
-/// # Errors
-///
-/// Reports a lock held by another process or a file that cannot be opened.
 pub fn lock_path(path: &Path) -> Result<rustix::fd::OwnedFd, GondolinError> {
     open_lock(path, OFlags::CREATE)
 }
 
 /// Lock an existing path without changing state during the preview.
-///
-/// # Errors
-///
 /// Reports missing, inaccessible or busy locks.
 pub fn lock_existing(path: &Path) -> Result<rustix::fd::OwnedFd, GondolinError> {
     open_lock(path, OFlags::empty())
@@ -468,10 +421,6 @@ fn open_lock(path: &Path, flags: OFlags) -> Result<rustix::fd::OwnedFd, Gondolin
 }
 
 /// Keep the task's private state outside every guest share.
-///
-/// # Errors
-///
-/// Returns an error for an overlapping host path.
 pub fn checked_state_path(
     config: &Config,
     image: &Path,
@@ -494,9 +443,6 @@ pub fn checked_state_path(
 }
 
 /// Resolve an absolute directory and check that it can be shared.
-///
-/// # Errors
-///
 /// Reports missing directories, invalid file types and special files.
 pub fn mount_path(path: &Path, kind: &'static str) -> Result<PathBuf, GondolinError> {
     let path = resolve(path, kind, true)?;
@@ -505,10 +451,6 @@ pub fn mount_path(path: &Path, kind: &'static str) -> Result<PathBuf, GondolinEr
 }
 
 /// Resolve an operator-supplied path and confirm its type.
-///
-/// # Errors
-///
-/// Reports missing paths and mismatched file types.
 pub fn resolve(path: &Path, kind: &'static str, directory: bool) -> Result<PathBuf, GondolinError> {
     let resolved = path.canonicalize().map_err(|source| GondolinError::Path {
         kind,
@@ -531,9 +473,6 @@ pub fn resolve(path: &Path, kind: &'static str, directory: bool) -> Result<PathB
 
 /// Reject special files such as host sockets before sharing a directory.
 /// Walk directories without following symlinks.
-///
-/// # Errors
-///
 /// Returns an error if an entry cannot be read or is a special file.
 pub fn check_tree(directory: &Path) -> Result<(), GondolinError> {
     for entry in fs::read_dir(directory)? {
@@ -550,10 +489,6 @@ pub fn check_tree(directory: &Path) -> Result<(), GondolinError> {
 
 /// Send the request to the Node bridge and return its process exit status.
 /// Node inherits stdout and stderr, which the worker redirects for saved runs.
-///
-/// # Errors
-///
-/// Reports state directory, JSON serialization or child process failures.
 pub fn run(request: &Request) -> Result<u8, GondolinError> {
     run_bridge(request, None)
 }
@@ -638,9 +573,6 @@ pub fn exit_code(status: std::process::ExitStatus) -> u8 {
 }
 
 /// Boot one disk read-only and collect providers with confirmed sign-outs.
-///
-/// # Errors
-///
 /// Reject missing assets, VM failures and incomplete or unconfirmed reports.
 pub fn sign_out(
     assets: &Gondolin,
@@ -649,7 +581,7 @@ pub fn sign_out(
 ) -> Result<Vec<String>, GondolinError> {
     // Two bounded observation lists and the guest outcomes fit in 8 KiB.
     const REPORT_LIMIT: u64 = 8192;
-    let mut request = Request::isolated(assets, vec![guest::BINARY.into(), guest::LOGOUT.into()])?;
+    let mut request = Request::isolated(assets, vec![guest::binary(), guest::LOGOUT.into()])?;
     request.apply_limits(limits);
     request.disk_gib = None;
     request.login = true;

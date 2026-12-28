@@ -16,10 +16,6 @@ pub struct VmWorkerArgs {
 
 impl VmWorkerArgs {
     /// Own the run and disk locks until Gondolin closes the VM.
-    ///
-    /// # Errors
-    ///
-    /// Reports invalid state, lock failures and SDK launch errors.
     pub fn execute(self) -> Result<u8, CommandError> {
         vm::ensure_private_directory(&self.state)?;
         let state = RunState::from_dir(self.state);

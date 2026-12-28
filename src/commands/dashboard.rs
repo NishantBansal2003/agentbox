@@ -43,7 +43,6 @@ pub enum DashboardError {
     /// Underlying listener startup error, rendered as text by the HTTP server.
     #[error("cannot serve dashboard at {ADDRESS}: {0}")]
     Listen(String),
-    /// The dashboard template could not be rendered.
     #[error("cannot render dashboard: {0}")]
     Render(#[source] askama::Error),
 }
@@ -59,9 +58,6 @@ struct TaskCache {
 
 impl DashboardArgs {
     /// Serve retained VM status on host loopback.
-    ///
-    /// # Errors
-    /// Reports an unavailable task, registry location or listener.
     pub fn execute(self) -> Result<(), CommandError> {
         let source = self.source()?;
         let server =
@@ -113,10 +109,6 @@ fn serve(server: &Server, source: &Source, zone: &TimeZone) {
 
 /// Render the page for one task or every registered task. The tab title
 /// names a single task's phase, or counts the running tasks.
-///
-/// # Errors
-///
-/// Reports registry and template errors.
 fn render(
     source: &Source,
     zone: &TimeZone,
