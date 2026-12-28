@@ -70,7 +70,9 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Start each module with a short `//!` summary, except inline test
   modules. List modules in the crate root once it has them. Document
   public items and fields.
-- Document error and panic conditions, including on private functions.
+- Document error and panic conditions when the signature and error type
+  do not already make them clear. An error variant needs no doc comment
+  when its message already explains it.
   Explain non-obvious decisions in short, complete sentences. Omit
   comments that repeat the code.
 - Wrap source comments at 80 columns, including indentation and comment markers.
