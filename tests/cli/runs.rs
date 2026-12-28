@@ -339,25 +339,12 @@ fn resume_refuses_completed_runs() {
 }
 
 #[test]
-fn resume_reports_a_launch_plan_from_another_version() {
+fn resume_rejects_a_damaged_launch_plan() {
     let home = fixture();
     assert_success(&home, &["start", "run"]);
     assert_success(&home, &["stop", "run"]);
     let state = home.path().join(STATE);
     let current = home.launch();
-    let flags = concat!(
-        r#""exec","-c","forced_login_method=chatgpt","-c","cli_auth_credentials_store=file","#,
-        r#""--ignore-user-config","--skip-git-repo-check","#,
-        r#""--dangerously-bypass-approvals-and-sandbox","--json","-""#,
-    );
-    let previous = current
-        .replace(r#""3600","/data"#, r#""3600","resume","/data"#)
-        .replace(r#""--resume-session""#, flags)
-        .replace(
-            r#""references":[]"#,
-            r#""references":[],"host_path_references":[]"#,
-        )
-        .replace(r#""background":{"#, r#""login":false,"background":{"#);
     let extra = current.replacen('{', r#"{"extra":true,"#, 1);
     let nested = current.replace(r#""background":{"#, r#""background":{"extra":true,"#);
     let reference = current.replace(
@@ -366,14 +353,11 @@ fn resume_reports_a_launch_plan_from_another_version() {
     );
     let binary = state.join("control/agentbox");
     fs::write(&binary, "old agentbox").unwrap();
-    for plan in ["{}", &previous, &extra, &nested, &reference] {
+    for plan in ["{}", "{", &extra, &nested, &reference] {
         fs::write(state.join("launch.json"), plan).unwrap();
         let output = home.run(&["resume", "run"]);
         assert!(
-            assert_command_failure(&output).starts_with(
-                "cannot read the saved launch plan; start a new task if another Agentbox \
-             version started this run:"
-            ),
+            assert_command_failure(&output).starts_with("cannot read the saved launch plan: "),
             "{output:?}"
         );
         assert_eq!(fs::read(&binary).unwrap(), b"old agentbox");

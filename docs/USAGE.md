@@ -419,7 +419,7 @@ Every VM runs the host's Agentbox binary, including `login` and `exec`.
 The guest needs the same CPU architecture, a compatible ELF loader and
 compatible libraries (including glibc for a GNU build). The control share
 must allow execution. If the binary cannot start, check the loader error
-and rebuild Agentbox for a compatible system. There is no shell fallback.
+and rebuild Agentbox for a compatible system.
 
 For `login` and `exec`, Agentbox mounts a temporary directory containing
 only that binary read-only at `/data/control`. Login receives no project,
@@ -427,7 +427,6 @@ prompt, references, output directory or task environment. Background
 runs also share the saved prompt. Each `resume` replaces the saved binary
 with the current host executable before starting the worker. It keeps the
 original prompt and agent settings and reapplies the current resource limits.
-Start a new task for runs saved before the direct supervisor command.
 
 To build your own image instead, include Claude Code or Codex, a shell, Git, CA
 certificates and `resize2fs`, and match your host's processor and C library.

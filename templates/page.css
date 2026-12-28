@@ -204,7 +204,6 @@ dd {
   }
 }
 details.card>summary {
-  cursor: pointer;
   list-style: none;
   display: flex;
   flex-wrap: wrap;

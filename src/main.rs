@@ -21,7 +21,6 @@ mod vm;
 // Clap turns `///` comments into help text, so the parser types and hidden
 // commands use `//` comments.
 
-// Package metadata and command parsing common to every invocation.
 #[derive(Debug, Parser)]
 #[command(
     name = "agentbox",
@@ -29,7 +28,6 @@ mod vm;
     about = "Run coding agents in local Gondolin VMs"
 )]
 struct Cli {
-    // Selected public command or internal worker entry point.
     #[command(subcommand)]
     command: Commands,
 }

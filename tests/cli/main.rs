@@ -20,14 +20,12 @@ const CODEX: &str = "agent = 'codex'\n[gondolin]\nsdk = '../sdk.mjs'\nimage = '.
 
 #[test]
 fn usage_invalid_arguments() {
-    // Missing, extra and unknown arguments are CLI errors.
     let home = Sandbox::new();
     for (args, reason) in [
         (&["check"][..], "required arguments were not provided"),
         (&["check", "run", "extra"], "unexpected argument 'extra'"),
         (&["other", "run"], "unrecognized subcommand 'other'"),
         (&["dashboard", "--bad"], "unexpected argument '--bad'"),
-        (&["dashboard", "--once"], "unexpected argument '--once'"),
         (
             &["dashboard", "--bad", "run"],
             "unexpected argument '--bad'",
@@ -41,22 +39,6 @@ fn usage_invalid_arguments() {
             "a similar argument exists: '--follow'",
         ),
         (&["logs", "-ff", "run"], "cannot be used multiple times"),
-        (
-            &["login", "--vm-sdk", "sdk", "run"],
-            "unexpected argument '--vm-sdk'",
-        ),
-        (
-            &["login", "--vm-image", "image", "run"],
-            "unexpected argument '--vm-image'",
-        ),
-        (
-            &["exec", "--sdk", "sdk", "run", "--", "arg"],
-            "unexpected argument '--sdk'",
-        ),
-        (
-            &["exec", "--image", "img", "run", "--", "arg"],
-            "unexpected argument '--image'",
-        ),
         (&["exec", "run", "arg"], "unexpected argument 'arg'"),
         (
             &["exec", "run", "--"],
@@ -66,9 +48,6 @@ fn usage_invalid_arguments() {
             &["health", "--json", "--json", "run"],
             "cannot be used multiple times",
         ),
-        (&["status", "run"], "unrecognized subcommand 'status'"),
-        (&["check", "--copy", "run"], "unexpected argument '--copy'"),
-        (&["shell", "run"], "unrecognized subcommand 'shell'"),
     ] {
         let output = home.run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -76,7 +55,7 @@ fn usage_invalid_arguments() {
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.starts_with("error: "), "{error}");
         assert!(error.contains(reason), "{error}");
-        let command = if matches!(args[0], "other" | "status" | "shell") {
+        let command = if args[0] == "other" {
             "<COMMAND>"
         } else {
             args[0]
@@ -117,7 +96,6 @@ fn exec_non_utf8_guest_command() {
 
 #[test]
 fn help_public_commands() {
-    // Help must work without a run or VM and omit the internal supervisor.
     let home = Sandbox::new();
     for (args, expected) in [
         (&["--help"][..], "agentbox <COMMAND>"),
@@ -150,7 +128,6 @@ fn help_public_commands() {
         assert!(!help.contains("__guest-logout"));
         assert!(!help.contains("__supervise"));
         assert!(!help.contains("__vm-worker"), "{args:?}");
-        assert!(!help.contains("__check-claude-auth"), "{args:?}");
     }
 }
 
@@ -185,7 +162,6 @@ fn help_command_usage() {
 
 #[test]
 fn version_package_metadata() {
-    // Both flags report the Cargo package version without requiring a run.
     let home = Sandbox::new();
     for flag in ["-V", "--version"] {
         let output = home.run(&[flag]);

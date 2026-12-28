@@ -236,7 +236,6 @@ fn exec_keeps_a_stable_disk_and_excludes_concurrent_use() {
         )
     };
     let path = disk();
-    assert!(path.starts_with(root.join("run/.agentbox-gondolin")));
     let digest = Sha256::digest(format!("\0{}/image\0", root.display()));
     assert_eq!(
         path,
@@ -505,8 +504,8 @@ fn guest_setup_validates_before_side_effects() {
     let task = r#"{"mode":"task","options":{"workspace":"host","background":false,"binds":[]}}"#;
     for input in [
         "{",
-        r#"{"task":["host",false,[]]}"#,
-        r#"{"mode":"login","remove":[],"set":{}}"#,
+        r#"{"options":{}}"#,
+        r#"{"mode":"login","extra":true}"#,
         r#"{"mode":"task","options":{"workspace":"host","background":false,"binds":[],"env":{}}}"#,
         r#"{"mode":"task","options":{"workspace":"other","background":false,"binds":[]}}"#,
     ] {

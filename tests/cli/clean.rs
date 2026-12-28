@@ -653,7 +653,7 @@ fn task() -> Sandbox {
     let state = root.join(STATE);
     private(&state);
     private(&state.join("run"));
-    fs::write(state.join("run/launch.json"), "unreadable old format").unwrap();
+    fs::write(state.join("run/launch.json"), "{").unwrap();
     fs::write(state.join("a.ext4"), "disk").unwrap();
     fs::create_dir(root.join("run/out")).unwrap();
     for name in ["DONE", "PROGRESS.md"] {

@@ -211,33 +211,20 @@ fn run_turns_error_backoff() {
 }
 
 #[test]
-fn run_turns_emits_retry_status() {
+fn run_turns_reports_retry_and_turn_limit() {
     let mut output = Vec::new();
-    RunFixture::new().run_provider(Agent::Claude, &[exit(9), exit(9)], 2, &mut output);
-    let statuses = std::str::from_utf8(&output).unwrap();
-    assert!(
-        statuses
-            .lines()
-            .any(|line| line == r#"{"agentbox":"retry","until":1060}"#)
-    );
-}
-
-#[test]
-fn run_turns_reports_the_turn_limit_on_each_turn() {
-    let mut output = Vec::new();
-    RunFixture::new().run_provider(Agent::Claude, &[exit(9), exit(9)], 2, &mut output);
-    let starts: Vec<_> = std::str::from_utf8(&output)
-        .unwrap()
-        .lines()
-        .filter(|line| line.contains(r#""agentbox":"running""#))
-        .map(str::to_owned)
-        .collect();
     assert_eq!(
-        starts,
-        [
-            r#"{"agentbox":"running","agent":"claude","turn":1,"turns":2}"#,
-            r#"{"agentbox":"running","agent":"claude","turn":2,"turns":2}"#
-        ]
+        RunFixture::new().run_provider(Agent::Claude, &[exit(9), exit(9)], 2, &mut output),
+        (1, vec![60])
+    );
+    assert_eq!(
+        output,
+        br#"{"agentbox":"running","agent":"claude","turn":1,"turns":2}
+{"agentbox":"turn_failed","turn":1}
+{"agentbox":"retry","until":1060}
+{"agentbox":"running","agent":"claude","turn":2,"turns":2}
+{"agentbox":"turn_failed","turn":2}
+"#
     );
 }
 

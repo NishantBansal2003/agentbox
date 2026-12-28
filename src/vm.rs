@@ -70,10 +70,7 @@ pub enum GondolinError {
     Save(PathBuf, #[source] serde_json::Error),
     #[error("cannot encode bridge.json: {0}")]
     Bridge(#[source] serde_json::Error),
-    #[error(
-        "cannot read the saved launch plan; start a new task if another Agentbox version \
-         started this run: {0}"
-    )]
+    #[error("cannot read the saved launch plan: {0}")]
     LaunchPlan(#[source] serde_json::Error),
     #[error("cannot read the Agentbox run registry: {0}")]
     Registry(#[source] serde_json::Error),
@@ -400,7 +397,6 @@ pub fn lock_path(path: &Path) -> Result<rustix::fd::OwnedFd, GondolinError> {
 }
 
 /// Lock an existing path without changing state during the preview.
-/// Reports missing, inaccessible or busy locks.
 pub fn lock_existing(path: &Path) -> Result<rustix::fd::OwnedFd, GondolinError> {
     open_lock(path, OFlags::empty())
 }
@@ -443,8 +439,7 @@ pub fn checked_state_path(
 }
 
 /// Resolve an absolute directory and check that it can be shared.
-/// Reports missing directories, invalid file types and special files.
-pub fn mount_path(path: &Path, kind: &'static str) -> Result<PathBuf, GondolinError> {
+fn mount_path(path: &Path, kind: &'static str) -> Result<PathBuf, GondolinError> {
     let path = resolve(path, kind, true)?;
     check_tree(&path)?;
     Ok(path)
@@ -473,7 +468,6 @@ pub fn resolve(path: &Path, kind: &'static str, directory: bool) -> Result<PathB
 
 /// Reject special files such as host sockets before sharing a directory.
 /// Walk directories without following symlinks.
-/// Returns an error if an entry cannot be read or is a special file.
 pub fn check_tree(directory: &Path) -> Result<(), GondolinError> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;

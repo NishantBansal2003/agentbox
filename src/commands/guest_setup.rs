@@ -62,7 +62,6 @@ impl GuestSetupArgs {
 }
 
 /// Set the home and working directory after preparing any required shares.
-/// Returns the first filesystem or utility failure.
 fn prepare(root: &Path, setup: Setup, command: &mut Command) -> Result<(), SetupError> {
     let original = env::current_dir()?;
     let home = guest_path(root, HOME);
@@ -108,7 +107,6 @@ fn prepare(root: &Path, setup: Setup, command: &mut Command) -> Result<(), Setup
 }
 
 /// Create the private subscription directory or reuse an existing login.
-/// Returns directory creation errors.
 fn set_home(command: &mut Command, home: &Path) -> Result<(), SetupError> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -153,8 +151,7 @@ fn seed(base: &Path, source: &Path) -> Result<PathBuf, SetupError> {
     Ok(project)
 }
 
-/// Keep the stable paths used by prompts and checkpoints. Propagates
-/// directory creation and link replacement errors.
+/// Keep the stable paths used by prompts and checkpoints.
 fn background_links(root: &Path, project: &Path) -> io::Result<()> {
     let references = guest_path(root, REFS);
     let workspace = guest_path(root, WORKSPACE);
@@ -177,7 +174,6 @@ fn background_links(root: &Path, project: &Path) -> io::Result<()> {
 }
 
 /// Replace the link itself without following a previous target.
-/// Returns errors removing or creating the directory entry.
 fn link(target: &Path, path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),

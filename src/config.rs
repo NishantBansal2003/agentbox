@@ -167,12 +167,11 @@ pub struct Reference {
     pub host_path: bool,
 }
 
-/// Per-start retry budget and provider session policy. Omitted keys take
-/// their values from `Recovery::default()`.
+/// Turn limits and session policy.
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Recovery {
-    /// Turn budget per start or manual resume. Quota retries keep their turn.
+    /// Turns without progress. Quota retries keep their turn.
     pub attempts: NonZeroU16,
     /// Wall-clock budget for each individual invocation.
     pub timeout_seconds: NonZeroU32,

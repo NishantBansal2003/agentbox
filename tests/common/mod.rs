@@ -104,7 +104,7 @@ impl Sandbox {
         scenario::call(self.path(), index)
     }
 
-    /// Read the saved launch request exactly as transmitted to Node.
+    /// Read the saved background launch plan.
     pub fn launch(&self) -> String {
         fs::read_to_string(self.path().join("run/.agentbox-gondolin/run/launch.json")).unwrap()
     }

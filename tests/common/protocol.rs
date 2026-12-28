@@ -26,12 +26,6 @@ pub enum Action {
     TerminalInterrupt,
     /// Interrupt the launcher again while the bridge flushes.
     RepeatedInterrupt,
-    /// Report the model and effort flags.
-    Options,
-    /// Report the provider's environment note.
-    Note,
-    /// Report the resume arguments and finish.
-    Resume,
     /// Simulate a provider disappearing after preflight.
     RemoveSelf,
     /// Write DONE.

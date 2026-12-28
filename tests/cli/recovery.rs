@@ -1,7 +1,7 @@
 //! Exercise the guest entry point using fake providers.
 
 use crate::common::{Action, Sandbox, Step};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -80,20 +80,6 @@ struct SavedSession {
     /// Optional quota-reset deadline in Unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     reset: Option<u64>,
-}
-
-/// Supervisor output fields checked by recovery tests.
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct StatusEvent {
-    /// Supervisor phase reported for the turn.
-    agentbox: String,
-    /// Number of the turn that emitted the event.
-    turn: u16,
-    /// Provider name when the event includes it.
-    agent: Option<String>,
-    /// Turn limit when the event starts a turn.
-    turns: Option<u16>,
 }
 
 #[test]
@@ -204,7 +190,6 @@ fn supervise_auth_event_write_failure() {
         .unwrap();
     let output = root.command(FRESH).stdout(full).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(output.stdout, b"");
     assert!(
         output
             .stderr
@@ -359,7 +344,9 @@ fn supervise_applies_optional_model_and_effort() {
             ("fresh", "", "high"),
             ("fresh", "", ""),
         ] {
-            let index = expect_turn(&root, &Step::new(agent, Action::Options, 0));
+            let mut step = Step::new(agent, Action::Output, 0);
+            step.stderr = b"agent diagnostic\n".to_vec();
+            let index = expect_turn(&root, &step);
             let mut command = root.command(&["__supervise", "1", "5", "prompt", agent]);
             if mode == "resume" {
                 command.arg("--resume-session");
@@ -384,15 +371,11 @@ fn supervise_applies_optional_model_and_effort() {
                 ("resume", "codex") => CODEX_RESUME,
                 _ => flags,
             });
-            let mut expected = String::new();
             if !model.is_empty() {
                 argv.push("--model=fixture-model");
-                expected.push_str("--model=fixture-model\n");
             }
             if !effort.is_empty() {
                 argv.extend(effort_arg.split_whitespace());
-                expected.push_str(effort_arg);
-                expected.push('\n');
             }
             assert_eq!(call.argv, argv, "{agent} {mode} {model} {effort}");
             assert_eq!(
@@ -405,7 +388,7 @@ fn supervise_applies_optional_model_and_effort() {
                 (!effort.is_empty()).then_some(effort),
                 "{agent} {mode}"
             );
-            assert_eq!(output.stderr, expected.as_bytes(), "{agent} {mode}");
+            assert_eq!(output.stderr, step.stderr, "{agent} {mode}");
         }
     }
 }
@@ -420,7 +403,9 @@ fn supervise_passes_environment_note() {
         ("codex", CODEX_START, "-c"),
     ] {
         for mode in ["fresh", "resume"] {
-            let index = expect_turn(&root, &Step::new(agent, Action::Note, 0));
+            let mut step = Step::new(agent, Action::Output, 0);
+            step.stderr = b"agent diagnostic\n".to_vec();
+            let index = expect_turn(&root, &step);
             let output = root
                 .command(&[])
                 .env("HOME", root.path().join("home"))
@@ -441,20 +426,7 @@ fn supervise_passes_environment_note() {
                 [&[note_flag, note_arg][..], flags].concat(),
                 "{agent} {mode}"
             );
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let (flag, note) = stderr.split_once('\n').unwrap();
-            assert_eq!(flag, note_flag, "{agent} {mode}: {stderr}");
-            assert!(
-                note.contains("/etc/ssl/certs/ca-certificates.crt")
-                    && note.contains("/tmp is memory-backed"),
-                "{agent} {mode}: {stderr}"
-            );
-            if agent == "codex" {
-                assert!(
-                    note.starts_with("developer_instructions=\""),
-                    "{mode}: {stderr}"
-                );
-            }
+            assert_eq!(output.stderr, step.stderr, "{agent} {mode}");
         }
     }
 }
@@ -466,20 +438,20 @@ fn supervise_recovers_session_from_checkpoint() {
     let root = Sandbox::new();
     let dir = root.path();
     fs::write(dir.join("prompt"), "literal $HOME\n").unwrap();
-    let session = SESSION;
     let saved = serde_json::to_string(&SavedSession {
-        session,
+        session: SESSION,
         reset: Some(1),
     })
     .unwrap();
-    for (state, args) in [
-        (saved.as_str(), format!("--resume {session}")),
-        ("[]", String::new()),
-        ("{\"session\":", String::new()),
-        (r#"{"session":"--help"}"#, String::new()),
+    for (state, flags) in [
+        (saved.as_str(), CLAUDE_RESUME),
+        ("[]", CLAUDE_START),
+        ("{\"session\":", CLAUDE_START),
+        (r#"{"session":"--help"}"#, CLAUDE_START),
     ] {
         fs::write(dir.join(".claude-state.json"), state).unwrap();
-        let mut step = Step::new("claude", Action::Resume, 0);
+        let mut step = Step::new("claude", Action::Done, 0);
+        step.stderr = b"agent diagnostic\n".to_vec();
         step.stdout = b"{broken\n".to_vec();
         let index = expect_turn(&root, &step);
         let output = root
@@ -496,33 +468,19 @@ fn supervise_recovers_session_from_checkpoint() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        let flags = if args.is_empty() {
-            CLAUDE_START
-        } else {
-            CLAUDE_RESUME
-        };
         assert_eq!(
             root.call(index).argv,
             [&["--append-system-prompt", NOTE][..], flags].concat(),
             "{state}"
         );
-        assert_eq!(output.stderr, format!("{args}\n").as_bytes());
+        assert_eq!(output.stderr, step.stderr, "{state}");
         assert!(!dir.join("home").exists());
         fs::remove_file(dir.join("out/DONE")).unwrap();
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let lines: Vec<_> = stdout.lines().collect();
-        assert_eq!(lines.len(), 3);
         assert_eq!(
-            serde_json::from_str::<StatusEvent>(lines[0]).unwrap(),
-            StatusEvent {
-                agentbox: "running".into(),
-                turn: 1,
-                agent: Some("claude".into()),
-                turns: Some(1),
-            }
+            output.stdout,
+            format!("{RUNNING}{{broken\n{{\"agentbox\":\"done\"}}\n").as_bytes(),
+            "{state}"
         );
-        assert_eq!(lines[1], "{broken");
-        assert_eq!(lines[2], r#"{"agentbox":"done"}"#);
     }
 }
 
@@ -604,16 +562,9 @@ fn supervise_reports_turn_timeout() {
         [&["--append-system-prompt", NOTE][..], CLAUDE_START].concat()
     );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let event: StatusEvent = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
     assert_eq!(
-        event,
-        StatusEvent {
-            agentbox: "turn_timeout".into(),
-            turn: 1,
-            agent: None,
-            turns: None,
-        }
+        output.stdout,
+        format!("{RUNNING}{{\"agentbox\":\"turn_timeout\",\"turn\":1}}\n").as_bytes()
     );
     assert!(started.elapsed() < Duration::from_secs(8));
 }

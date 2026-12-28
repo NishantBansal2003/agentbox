@@ -132,7 +132,6 @@ impl RunState {
     }
 
     /// Read the launch plan saved when the run started.
-    /// Reports an unreadable plan or one written by another Agentbox version.
     pub fn plan(&self) -> Result<Request, GondolinError> {
         let bytes = fs::read(self.launch_plan())?;
         serde_json::from_slice(&bytes).map_err(GondolinError::LaunchPlan)

@@ -37,7 +37,6 @@ fn main() -> ExitCode {
     if call.program == "node" {
         check_node(root, &call.bridge, step.action);
     }
-    let args = &call.argv;
     match step.action {
         Action::Worker | Action::Output | Action::AddDisk | Action::ReplaceLock => {}
         Action::InterruptAfterReport => {
@@ -59,16 +58,6 @@ fn main() -> ExitCode {
         }
         Action::TerminalInterrupt | Action::RepeatedInterrupt => shutdown(step.action, step.code),
         Action::Signal => kill_process(getpid(), Signal::TERM).unwrap(),
-        Action::Options => print_options(args),
-        Action::Note => eprintln!("{}\n{}", args[0], args[1]),
-        Action::Resume => {
-            let resume = args
-                .iter()
-                .position(|s| s == "--resume")
-                .unwrap_or(args.len());
-            eprintln!("{}", args[resume..].join(" "));
-            touch("DONE");
-        }
         Action::RemoveSelf => fs::remove_file(bin.join(&call.program)).unwrap(),
         Action::Done => touch("DONE"),
         Action::Progress => touch("PROGRESS.md"),
@@ -165,16 +154,6 @@ fn check_node(root: &Path, bridge: &Value, action: Action) {
 
 fn touch(name: &str) {
     File::create(PathBuf::from(env::var_os("AGENTBOX_OUT").unwrap()).join(name)).unwrap();
-}
-
-fn print_options(args: &[String]) {
-    for (index, arg) in args.iter().enumerate() {
-        if arg.starts_with("--model=") || arg.starts_with("--effort=") {
-            eprintln!("{arg}");
-        } else if arg.starts_with("model_reasoning_effort=") {
-            eprintln!("{} {arg}", args[index - 1]);
-        }
-    }
 }
 
 fn shutdown(action: Action, code: u8) {
