@@ -714,6 +714,28 @@ fn clean_diskless_unfinished_needs_no_assets() {
 }
 
 #[test]
+fn clean_warns_without_creating_missing_output() {
+    let home = fixture();
+    let state = home.path().join(STATE);
+    private(&state);
+    let disk = state.join("login.ext4");
+    fs::write(&disk, "disk").unwrap();
+    queue(&home, EMPTY);
+    let result = home.run(CLEAN);
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert_eq!(home.call(0).bridge["logout"]["disk"], json!(disk));
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "Warning: out/ is missing."),
+        "{stderr}"
+    );
+    assert!(!state.exists());
+    assert!(!home.path().join("run/out").exists());
+}
+
+#[test]
 fn clean_reports_allocated_blocks_and_keeps_unfinished_signals() {
     let home = fixture();
     let state = home.path().join(STATE);
