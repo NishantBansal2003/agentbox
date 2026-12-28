@@ -23,7 +23,16 @@ fn main() -> ExitCode {
         program: program.file_name().unwrap().to_str().unwrap().into(),
         argv: args.collect(),
         cwd: env::current_dir().unwrap(),
-        env: env::vars().collect(),
+        // LLVM sets a runtime variable before main. Read the original
+        // environment passed to exec so every inherited key is checked.
+        env: fs::read_to_string("/proc/self/environ")
+            .unwrap()
+            .split_terminator('\0')
+            .map(|entry| {
+                let (key, value) = entry.split_once('=').unwrap();
+                (key.to_owned(), value.to_owned())
+            })
+            .collect(),
         stdin: vec![],
         bridge: Value::Null,
     };

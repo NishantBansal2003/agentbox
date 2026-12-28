@@ -125,6 +125,7 @@ fn help_public_commands() {
         assert!(output.status.success(), "{output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
         assert!(help.contains(expected), "{help}");
+        assert!(!help.contains("__guest-setup"), "{args:?}");
         assert!(!help.contains("__guest-logout"));
         assert!(!help.contains("__supervise"));
         assert!(!help.contains("__vm-worker"), "{args:?}");
@@ -187,7 +188,11 @@ fn check_from_outside_task_directory() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"run configuration is valid\n");
     assert_eq!(output.stderr, b"");
+}
 
+#[test]
+fn check_rejects_an_empty_workspace_path() {
+    let home = Sandbox::new();
     let output = check_manifest(&home, "agent = 'claude'\nworkspace.path = ''");
     assert_eq!(
         assert_command_failure(&output),

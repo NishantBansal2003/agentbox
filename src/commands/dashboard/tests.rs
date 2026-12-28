@@ -61,10 +61,24 @@ fn serve_lists_retained_runs() {
 #[test]
 fn serve_drops_a_removed_registry_record() {
     let home = retained_run();
-    fs::remove_file(home.path().join("state/agentbox/gondolin-runs/run.json")).unwrap();
-    let html = dashboard_page(&home);
-    assert!(html.contains("No retained runs"), "{html}");
-    assert!(!html.contains("<h2>run</h2>"));
+    let registry = home.path().join("state/agentbox/gondolin-runs");
+    let source = Source::Registry(registry.clone());
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let address = server.server_addr().to_ip().unwrap();
+    let get = || request_page(address, "GET /", &address.to_string());
+    thread::scope(|scope| {
+        scope.spawn(|| serve(&server, &source, &TimeZone::UTC));
+        let first = get();
+        let removed = fs::remove_file(registry.join("run.json"));
+        let second = get();
+        server.unblock();
+        assert!(first.unwrap().contains("<h2>run</h2>"));
+        removed.unwrap();
+        let html = second.unwrap();
+        assert!(html.starts_with("HTTP/1.1 200 OK"));
+        assert!(html.contains("No retained runs"), "{html}");
+        assert!(!html.contains("<h2>run</h2>"));
+    });
 }
 
 #[test]

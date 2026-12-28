@@ -304,26 +304,69 @@ mod tests {
 
     #[test]
     fn describe_activity_names_phases_and_tools() {
+        use crate::agent::Agent;
+        use Activity::{Responding, SessionStarted, Starting, Supervisor, Tool, TurnEnded};
+        use SupervisorEvent as Event;
         for (activity, expected) in [
-            (Activity::Starting, "Starting a turn"),
+            (Starting, "Starting a turn"),
             (
-                Activity::Supervisor(SupervisorEvent::WaitingForLimit { until: 10 }),
+                Supervisor(Event::Running {
+                    agent: Agent::Codex,
+                    turn: 1,
+                    turns: 2,
+                }),
+                "Starting a turn",
+            ),
+            (
+                Supervisor(Event::Continuing { until: 10 }),
+                "Starting a turn",
+            ),
+            (
+                Supervisor(Event::WaitingForLimit { until: 10 }),
                 "Waiting for the usage limit to reset",
             ),
             (
-                Activity::Supervisor(SupervisorEvent::Stalled { until: 20 }),
+                Supervisor(Event::Retry { until: 10 }),
+                "Waiting to retry after a failed turn",
+            ),
+            (
+                Supervisor(Event::Stalled { until: 20 }),
                 "Paused because recent turns made no progress",
             ),
-            (Activity::Responding, "Thinking and writing"),
-            (Activity::Tool("Bash".into()), "Running a shell command"),
+            (Supervisor(Event::TurnFailed { turn: 1 }), "The turn failed"),
             (
-                Activity::Tool("command_execution".into()),
-                "Running a shell command",
+                Supervisor(Event::TurnTimeout { turn: 1 }),
+                "The turn reached its time limit",
             ),
-            (Activity::Tool("Grep".into()), "Searching files"),
-            (Activity::Tool("Skill".into()), "Using Skill"),
+            (
+                Supervisor(Event::LoginRequired),
+                "The agent's sign-in has expired",
+            ),
+            (Supervisor(Event::Done), "Finished"),
+            (SessionStarted, "Starting the agent"),
+            (TurnEnded, "The turn ended"),
+            (Responding, "Thinking and writing"),
         ] {
             assert_eq!(describe_activity(&activity), expected, "{activity:?}");
+        }
+        for (tools, expected) in [
+            ("reasoning agent_message", "Thinking and writing"),
+            ("Bash command_execution", "Running a shell command"),
+            ("Read", "Reading a file"),
+            (
+                "Edit MultiEdit Write NotebookEdit file_change",
+                "Editing files",
+            ),
+            ("Grep Glob", "Searching files"),
+            ("Agent Task", "Starting a subagent"),
+            ("WebFetch WebSearch web_search", "Searching the web"),
+            ("TodoWrite todo_list", "Updating its plan"),
+            ("working", "Working"),
+            ("Skill", "Using Skill"),
+        ] {
+            for tool in tools.split_whitespace() {
+                assert_eq!(describe_activity(&Tool(tool.into())), expected, "{tool}");
+            }
         }
     }
 

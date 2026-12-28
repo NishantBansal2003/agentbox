@@ -4,9 +4,11 @@ use super::runs::{assert_success, fixture};
 use crate::common::{Sandbox, assert_command_failure};
 use serde::Deserialize;
 use std::fs;
+use std::path::PathBuf;
 
 /// Public JSON fields checked by the health command tests.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Status {
     /// Overall run state.
     phase: String,
@@ -24,7 +26,10 @@ struct Status {
 fn health_requires_a_retained_run() {
     let home = Sandbox::new();
     let output = home.run(&["health", "run", "--json"]);
-    assert!(assert_command_failure(&output).contains("no retained Gondolin run"));
+    assert_eq!(
+        assert_command_failure(&output),
+        "no retained Gondolin run for this task\n"
+    );
 }
 
 #[test]
@@ -122,7 +127,7 @@ fn health_reports_when_a_provider_sign_in_is_required() {
 }
 
 #[test]
-fn health_phase_precedence_and_exit_bounds() {
+fn health_prefers_running_then_done_then_stopped_over_login_required() {
     let home = fixture();
     let state = home.path().join("run/.agentbox-gondolin/run");
     let done = home.path().join("run/out/DONE");
@@ -135,7 +140,13 @@ fn health_phase_precedence_and_exit_bounds() {
     assert_eq!(status().stdout, b"phase: done\nexit code: 77\n");
     fs::remove_file(done).unwrap();
     assert_eq!(status().stdout, b"phase: stopped\nexit code: 77\n");
-    fs::remove_file(state.join("stop")).unwrap();
+}
+
+#[test]
+fn health_exit_code_bounds() {
+    let home = Sandbox::new();
+    let state = retained_run(&home);
+    let status = || home.run(&["health", "run"]);
     for value in ["", "256", "-1", "7x"] {
         fs::write(state.join("exit"), value).unwrap();
         assert_eq!(
@@ -146,14 +157,29 @@ fn health_phase_precedence_and_exit_bounds() {
     }
     fs::write(state.join("exit"), "255").unwrap();
     assert_eq!(status().stdout, b"phase: exited\nexit code: 255\n");
-    fs::remove_file(state.join("exit")).unwrap();
+}
+
+#[test]
+fn health_without_exit_record_or_output_directory() {
+    let home = Sandbox::new();
+    retained_run(&home);
     let output = home.run(&["health", "run", "--json"]);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(output.stderr, b"");
-    assert_eq!(output.stdout,b"{\"phase\":\"exited\",\"exit_code\":null,\"activity\":null,\"retry_at\":null,\"blocker\":null}\n");
+    assert_eq!(
+        output.stdout,
+        b"{\"phase\":\"exited\",\"exit_code\":null,\"activity\":null,\
+          \"retry_at\":null,\"blocker\":null}\n"
+    );
+}
+
+#[test]
+fn health_reports_missing_log() {
+    let home = Sandbox::new();
+    let state = retained_run(&home);
     fs::remove_file(state.join("output.log")).unwrap();
     assert_eq!(
-        assert_command_failure(&status()),
+        assert_command_failure(&home.run(&["health", "run"])),
         format!(
             "{}\n",
             fs_err::File::open(state.join("output.log")).unwrap_err()
@@ -163,17 +189,46 @@ fn health_phase_precedence_and_exit_bounds() {
 
 #[test]
 fn health_reports_an_unreadable_exit_record() {
-    let home = fixture();
-    let state = home.path().join("run/.agentbox-gondolin/run");
-    let exit = state.join("exit");
-    fs::create_dir_all(&exit).unwrap();
-    fs::write(state.join("launch.json"), "{}").unwrap();
-    fs::write(state.join("output.log"), []).unwrap();
+    let home = Sandbox::new();
+    let exit = retained_run(&home).join("exit");
+    fs::create_dir(&exit).unwrap();
     let error = fs_err::read_to_string(exit).unwrap_err();
     assert_eq!(
         assert_command_failure(&home.run(&["health", "run"])),
         format!("{error}\n")
     );
+}
+
+#[test]
+fn health_reports_an_obstructed_worker_lock() {
+    let home = Sandbox::new();
+    let lock = retained_run(&home).join("worker.lock");
+    fs::create_dir(&lock).unwrap();
+    let error = fs::OpenOptions::new().write(true).open(&lock).unwrap_err();
+    assert_eq!(
+        assert_command_failure(&home.run(&["health", "run"])),
+        format!("cannot open lock {}: {error}\n", lock.display())
+    );
+}
+
+#[test]
+fn health_reports_stdout_failure() {
+    let home = Sandbox::new();
+    retained_run(&home);
+    for args in [&["health", "run"][..], &["health", "run", "--json"]] {
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let output = home.command(args).stdout(full).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            output
+                .stderr
+                .starts_with(b"ERROR [agentbox] cannot write to stdout: "),
+            "{args:?}: {output:?}"
+        );
+    }
 }
 
 #[test]
@@ -202,4 +257,12 @@ fn health_reads_only_the_log_tail_and_blocker_prefix() {
         );
         log.push(b'x');
     }
+}
+
+fn retained_run(home: &Sandbox) -> PathBuf {
+    let state = home.path().join("run/.agentbox-gondolin/run");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("launch.json"), "{}").unwrap();
+    fs::write(state.join("output.log"), []).unwrap();
+    state
 }

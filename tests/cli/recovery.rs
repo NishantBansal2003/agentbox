@@ -93,6 +93,26 @@ fn supervise_accepts_subscription_despite_nonzero_status() {
     let turn = root.expect(&Step::new("claude", Action::Done, 0));
     let mut command = root.command(&["__supervise", "2", "5", "prompt", "claude"]);
     command.env_remove("HOME");
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"{\"agentbox\":\"running\",\"agent\":\"claude\",\"turn\":1,\"turns\":2}\n\
+          {\"agentbox\":\"done\"}\n"
+    );
+    assert_eq!(output.stderr, auth.stderr);
+    assert_eq!(
+        root.call(turn).argv,
+        [&["--append-system-prompt", NOTE][..], CLAUDE_START].concat()
+    );
+}
+
+#[test]
+fn supervise_removes_provider_overrides_from_preflight_and_turn() {
+    let root = Sandbox::new();
+    fs::write(root.path().join("prompt"), "task").unwrap();
+    let turn = expect_turn(&root, &Step::new("claude", Action::Done, 0));
+    let mut command = root.command(FRESH);
     let removed = [
         "OPENAI_API_KEY",
         "CODEX_API_KEY",
@@ -113,14 +133,9 @@ fn supervise_accepts_subscription_despite_nonzero_status() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         output.stdout,
-        b"{\"agentbox\":\"running\",\"agent\":\"claude\",\"turn\":1,\"turns\":2}\n\
-          {\"agentbox\":\"done\"}\n"
+        format!("{RUNNING}{{\"agentbox\":\"done\"}}\n").as_bytes()
     );
-    assert_eq!(output.stderr, auth.stderr);
-    assert_eq!(
-        root.call(turn).argv,
-        [&["--append-system-prompt", NOTE][..], CLAUDE_START].concat()
-    );
+    assert_eq!(output.stderr, b"");
     for index in [0, turn] {
         let env = root.call(index).env;
         for key in removed {
@@ -153,6 +168,35 @@ fn supervise_missing_codex_names_the_program() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, RUNNING.replace("claude", "codex").as_bytes());
     assert_eq!(output.stderr, b"ERROR [agentbox] recovery failed: cannot start codex: No such file or directory (os error 2)\n");
+}
+
+#[test]
+fn supervise_recognizes_signed_out_providers() {
+    for agent in ["claude", "codex"] {
+        let home = Sandbox::new();
+        fs::write(home.path().join("prompt"), "hello").unwrap();
+        let mut step = Step::new(agent, Action::Output, 1);
+        let mut expected = String::new();
+        if agent == "claude" {
+            step.stdout = include_bytes!("../fixtures/claude-2.1.357-signed-out.json").to_vec();
+        } else {
+            step.stderr = include_bytes!("../fixtures/codex-0.180.0-signed-out.stderr").to_vec();
+            expected = RUNNING.replace("claude", agent);
+        }
+        let index = home.expect(&step);
+        let output = home.run(&["__supervise", "1", "5", "prompt", agent]);
+        if agent == "codex" {
+            let note = format!("developer_instructions=\"{NOTE}\"");
+            assert_eq!(
+                home.call(index).argv,
+                [&["-c", &note][..], CODEX_START].concat()
+            );
+        }
+        expected.push_str("{\"agentbox\":\"login_required\"}\n");
+        assert_eq!(output.status.code(), Some(77), "{agent}");
+        assert_eq!(output.stdout, expected.as_bytes(), "{agent}");
+        assert_eq!(output.stderr, step.stderr, "{agent}");
+    }
 }
 
 #[test]
@@ -289,35 +333,38 @@ fn supervise_setup_failure() {
         let root = Sandbox::new();
         let dir = root.path();
         let mut auth = subscription();
-        match path {
-            "out" => fs::write(dir.join(path), []).unwrap(),
-            ".claude-state.json" => fs::create_dir(dir.join(path)).unwrap(),
+        let missing = std::io::Error::from_raw_os_error(2);
+        let reason = match path {
+            "out" => {
+                fs::write(dir.join(path), []).unwrap();
+                fs_err::create_dir_all(dir.join(path))
+                    .unwrap_err()
+                    .to_string()
+            }
+            ".claude-state.json" => {
+                fs::create_dir(dir.join(path)).unwrap();
+                fs_err::read(dir.join(path)).unwrap_err().to_string()
+            }
             "bin/claude" => {
                 fs::write(dir.join("prompt"), "task").unwrap();
                 auth.action = Action::RemoveSelf;
+                format!("cannot start claude: {missing}")
             }
-            _ => {}
-        }
+            "prompt" => format!("failed to open file `prompt`: {missing}"),
+            _ => unreachable!(),
+        };
         root.expect(&auth);
         let output = root.run(FRESH);
         assert_eq!(output.status.code(), Some(1), "{path}");
-        if path == ".claude-state.json" {
-            let error = fs_err::read(dir.join(path)).unwrap_err();
-            assert_eq!(
-                output.stderr,
-                format!("ERROR [agentbox] recovery failed: {error}\n").as_bytes()
-            );
-        }
+        assert_eq!(
+            output.stderr,
+            format!("ERROR [agentbox] recovery failed: {reason}\n").as_bytes(),
+            "{path}"
+        );
         assert_eq!(
             output.stdout,
             if started { RUNNING } else { "" }.as_bytes(),
             "{path}"
-        );
-        assert!(
-            output
-                .stderr
-                .starts_with(b"ERROR [agentbox] recovery failed: "),
-            "{path}: {output:?}"
         );
     }
 }

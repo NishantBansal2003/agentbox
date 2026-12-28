@@ -622,3 +622,16 @@ fn rewind_report(file: &mut File) -> io::Result<u64> {
     file.rewind()?;
     Ok(size)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::ExitStatus;
+
+    #[test]
+    fn exit_code_preserves_signal_status() {
+        for (signal, code) in [(2, 130), (15, 143)] {
+            assert_eq!(exit_code(ExitStatus::from_raw(signal)), code, "{signal}");
+        }
+    }
+}

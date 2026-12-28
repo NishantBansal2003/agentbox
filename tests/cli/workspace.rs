@@ -6,41 +6,26 @@ use std::fs;
 use std::os::unix::fs::symlink;
 
 #[test]
-fn start_host_checkout_rejects_read_only_reference_inside_checkout() {
-    let home = Sandbox::new();
-    let dir = home.path().join("run");
-    fs::create_dir_all(dir.join("project/.git/hooks")).unwrap();
-    fs::write(dir.join("project/.git/config"), "").unwrap();
-    fs::create_dir(dir.join("project/docs")).unwrap();
-    fs::write(
-        dir.join("run.toml"),
-        format!("{CLAUDE}\n[workspace]\npath = 'project'\nmode = 'host'\nreferences.docs = 'project/docs'"),
-    )
-    .unwrap();
-    let output = home.run(&["start", "run"]);
-    assert_eq!(
-        assert_command_failure(&output),
-        "reference \"docs\" overlaps the writable host checkout\n"
-    );
-}
-
-#[test]
-fn start_host_checkout_rejects_read_only_reference_containing_checkout() {
+fn start_host_checkout_rejects_overlapping_references() {
     let home = Sandbox::new();
     let dir = home.path().join("run");
     let checkout = dir.join("sources/project");
     fs::create_dir_all(checkout.join(".git/hooks")).unwrap();
     fs::write(checkout.join(".git/config"), "").unwrap();
-    fs::write(
-        dir.join("run.toml"),
-        format!("{CLAUDE}\n[workspace]\npath = 'sources/project'\nmode = 'host'\nreferences.docs = 'sources'"),
-    )
-    .unwrap();
-    let output = home.run(&["start", "run"]);
-    assert_eq!(
-        assert_command_failure(&output),
-        "reference \"docs\" overlaps the writable host checkout\n"
-    );
+    fs::create_dir(checkout.join("docs")).unwrap();
+    for reference in ["sources", "sources/project/docs"] {
+        fs::write(
+            dir.join("run.toml"),
+            format!("{CLAUDE}\n[workspace]\npath = 'sources/project'\nmode = 'host'\nreferences.docs = '{reference}'"),
+        )
+        .unwrap();
+        let output = home.run(&["start", "run"]);
+        assert_eq!(
+            assert_command_failure(&output),
+            "reference \"docs\" overlaps the writable host checkout\n",
+            "{reference}"
+        );
+    }
 }
 
 #[test]
@@ -60,6 +45,7 @@ fn start_host_checkout_metadata() {
         "missing config",
         "missing hooks",
         "worktree",
+        "linked metadata",
         "linked config",
         "linked hooks",
     ] {
@@ -68,6 +54,12 @@ fn start_host_checkout_metadata() {
         match defect {
             "missing metadata" => (),
             "worktree" => fs::write(&git, "gitdir: ../git-metadata").unwrap(),
+            "linked metadata" => {
+                let metadata = home.path().join("metadata");
+                fs::create_dir_all(metadata.join("hooks")).unwrap();
+                fs::write(metadata.join("config"), "").unwrap();
+                symlink(metadata, &git).unwrap();
+            }
             _ => fs::create_dir(&git).unwrap(),
         }
         if defect == "linked config" {

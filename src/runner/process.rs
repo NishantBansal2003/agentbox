@@ -142,6 +142,41 @@ mod tests {
     }
 
     #[test]
+    fn forward_stderr_propagates_write_failures() {
+        let error = forward_stderr(b"diagnostic".as_slice(), &mut io::Cursor::new([])).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn forward_provider_events_requires_a_successful_flush_before_recording() {
+        let mut output = io::BufWriter::new(io::Cursor::new([]));
+        let error = forward_provider_events(
+            b"{\"type\":\"turn.completed\"}\n".as_slice(),
+            &mut output,
+            || 0,
+            |_| panic!("unflushed event"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn forward_provider_events_stops_on_checkpoint_failure() {
+        let first = "{\"type\":\"thread.started\"}\n";
+        let input = format!("{first}{{\"type\":\"turn.completed\"}}\n");
+        let mut output = Vec::new();
+        let error = forward_provider_events(
+            input.as_bytes(),
+            &mut output,
+            || 0,
+            |_| Err(io::Error::other("checkpoint failed")),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "checkpoint failed");
+        assert_eq!(output, first.as_bytes());
+    }
+
+    #[test]
     fn forward_provider_events_recognizes_event_after_malformed_line() {
         let input = b"not JSON\n{\"type\":\"turn.completed\"}\n";
         let outcome =
@@ -160,6 +195,22 @@ mod tests {
         let outcome =
             forward_provider_events(input.as_bytes(), &mut io::sink(), || 100, |_| Ok(())).unwrap();
         assert_eq!(outcome, Some(Outcome::Limited(1120)));
+    }
+
+    #[test]
+    fn forward_provider_events_keeps_specific_cause_after_generic_failure() {
+        for (message, expected) in [
+            ("login required", Outcome::Login),
+            ("rate limit", Outcome::Limited(1900)),
+        ] {
+            let input = format!(
+                "{{\"type\":\"error\",\"message\":\"{message}\"}}\n{{\"type\":\"turn.failed\"}}\n"
+            );
+            let outcome =
+                forward_provider_events(input.as_bytes(), &mut io::sink(), || 100, |_| Ok(()))
+                    .unwrap();
+            assert_eq!(outcome, Some(expected), "{message}");
+        }
     }
 
     #[test]

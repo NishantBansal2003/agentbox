@@ -2,7 +2,7 @@
 
 use super::exec::{PATH, sandbox_options};
 use super::runs::{assert_success, fixture};
-use crate::common::{Action, Sandbox, Step};
+use crate::common::{Action, Sandbox, Step, wait_until};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -102,7 +102,19 @@ fn clean_rejects_unsafe_entries() {
 }
 
 #[test]
-fn clean_confirmation_requires_terminal_and_explicit_yes() {
+fn clean_confirmation_requires_a_terminal() {
+    let home = task();
+    private(&home.path().join(OLD));
+    let denied = home.run(&["clean", "run"]);
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(denied.stderr.ends_with(
+        b"ERROR [agentbox] confirmation requires a terminal. Use -y to skip the question.\n"
+    ));
+    assert!(home.path().join(OLD).exists() && home.path().join(STATE).exists());
+}
+
+#[test]
+fn clean_confirmation_requires_explicit_yes() {
     for (answer, accept) in [
         ("Y\n", true),
         ("yes\n", true),
@@ -115,18 +127,10 @@ fn clean_confirmation_requires_terminal_and_explicit_yes() {
         let home = task();
         let old = home.path().join(OLD);
         private(&old);
-        let args = ["clean", "run"];
-        let denied = home.run(&args);
-        assert_eq!(denied.status.code(), Some(1));
-        assert!(
-            denied
-                .stderr
-                .ends_with(b"confirmation requires a terminal. Use -y to skip the question.\n")
-        );
         if accept {
             queue(&home, EMPTY);
         }
-        let (mut cmd, mut input) = home.terminal(&args);
+        let (mut cmd, mut input) = home.terminal(&["clean", "run"]);
         input.write_all(answer.as_bytes()).unwrap();
         let result = cmd.output().unwrap();
         let stderr = String::from_utf8(result.stderr).unwrap();
@@ -192,6 +196,27 @@ fn clean_rechecks_recovery_paths_after_confirmation() {
             "{change}"
         );
     }
+}
+
+#[test]
+fn clean_rejects_a_directory_in_place_of_finished_progress() {
+    let home = task();
+    let path = home.path().join("run/out/PROGRESS.md");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let result = home.run(CLEAN);
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stdout, b"");
+    assert_eq!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+        format!("ERROR [agentbox] unsafe cleanup path: {}", path.display())
+    );
+    assert!(path.is_dir());
+    assert!(home.path().join(STATE).exists());
 }
 
 #[test]
@@ -262,6 +287,78 @@ fn clean_limits_host_report_bytes() {
 }
 
 #[test]
+fn clean_after_a_stopped_resumed_and_finished_task() {
+    let home = fixture();
+    let output = home.run(&["check", "run"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stdout, b"run configuration is valid\n");
+    assert_eq!(output.stderr, b"");
+    assert_success(&home, &["start", "run"]);
+    assert_eq!(home.run(&["health", "run"]).stdout, b"phase: running\n");
+    assert_eq!(home.run(&["logs", "run"]).stdout, b"fixture started\n");
+    assert_success(&home, &["stop", "run"]);
+    let bridge = home.call(0).bridge;
+    let disk = Path::new(bridge["sandbox"]["rootDiskPath"].as_str().unwrap());
+    fs::write(disk, "disk").unwrap();
+    let index = home.expect(&Step::new("node", Action::Output, 0));
+    let resumed = home.run(&["resume", "run"]);
+    assert_eq!(resumed.status.code(), Some(0), "{resumed:?}");
+    assert_eq!(resumed.stdout, b"");
+    assert_eq!(resumed.stderr, b"");
+    let out = home.path().join("run/out");
+    fs::write(out.join("result"), "completed").unwrap();
+    fs::write(out.join("DONE"), []).unwrap();
+    wait_until(|| home.run(&["health", "run"]).stdout == b"phase: done\nexit code: 0\n");
+    assert_eq!(home.call(index).bridge, bridge);
+    queue(&home, EMPTY);
+    let cleaned = home.run(CLEAN);
+    assert!(cleaned.status.success(), "{cleaned:?}");
+    assert_eq!(home.call(2).bridge["logout"]["disk"], json!(disk));
+    assert_eq!(fs::read(out.join("result")).unwrap(), b"completed");
+    assert!(!out.join("DONE").exists());
+    assert!(!home.path().join(STATE).exists());
+}
+
+#[test]
+fn clean_sends_isolated_logout_requests_for_all_disks() {
+    let home = task();
+    let root = home.path();
+    let state = root.join(STATE);
+    fs::write(state.join("z.ext4"), "disk2").unwrap();
+    queue(&home, BOTH);
+    queue(&home, EMPTY);
+    let result = home.run(CLEAN);
+    assert!(result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .starts_with("Signed out: claude, codex. Estimated space freed: ")
+    );
+    for (i, disk) in ["a.ext4", "z.ext4"].iter().enumerate() {
+        let call = home.call(i);
+        let mut options = sandbox_options(root);
+        options["memory"] = json!("1G");
+        assert_eq!(
+            call.bridge,
+            json!({
+                "sdk":root.join("sdk.mjs"), "sandbox":options, "terminal":false,
+                "stop_marker":null, "env":{"PATH":PATH},
+                "mounts":[{"path":"/control","source":call.cwd.join("control"),"kind":"read-only"}],
+                "command":["/data/control/agentbox","__guest-setup",r#"{"mode":"login"}"#,"--",
+                    "/data/control/agentbox","__guest-logout"],
+                "logout":{"disk":state.join(disk),"targets":[
+                    {"provider":"claude","method":"POST","host":"platform.claude.com","path":"/v1/oauth/token/revoke"},
+                    {"provider":"codex","method":"POST","host":"auth.openai.com","path":"/oauth/revoke"}
+                ]}
+            }),
+            "{disk}"
+        );
+        assert_eq!(call.stdin, b"");
+        assert!(!call.cwd.exists());
+    }
+}
+
+#[test]
 fn clean_all_disks_and_retain_results() {
     let home = task();
     let root = home.path();
@@ -287,33 +384,6 @@ fn clean_all_disks_and_retain_results() {
     queue(&home, EMPTY);
     let result = home.run(CLEAN);
     assert!(result.status.success(), "{result:?}");
-    for (i, disk) in ["a.ext4", "z.ext4"].iter().enumerate() {
-        let call = home.call(i);
-        let mut options = sandbox_options(root);
-        options["memory"] = json!("1G");
-        assert_eq!(
-            call.bridge,
-            json!({
-                "sdk":root.join("sdk.mjs"), "sandbox":options, "terminal":false,
-                "stop_marker":null, "env":{"PATH":PATH},
-                "mounts":[{"path":"/control","source":call.cwd.join("control"),"kind":"read-only"}],
-                "command":["/data/control/agentbox","__guest-setup",r#"{"mode":"login"}"#,"--",
-                    "/data/control/agentbox","__guest-logout"],
-                "logout":{"disk":state.join(disk),"targets":[
-                    {"provider":"claude","method":"POST","host":"platform.claude.com","path":"/v1/oauth/token/revoke"},
-                    {"provider":"codex","method":"POST","host":"auth.openai.com","path":"/oauth/revoke"}
-                ]}
-            }),
-            "{disk}"
-        );
-        assert_eq!(call.stdin, b"");
-        assert!(!call.cwd.exists());
-    }
-    assert!(
-        String::from_utf8(result.stdout)
-            .unwrap()
-            .starts_with("Signed out: claude, codex. Estimated space freed: ")
-    );
     assert!(!state.exists() && !root.join(OLD).exists() && !record.exists());
     assert!(!out.join("DONE").exists() && !out.join("PROGRESS.md").exists());
     for path in keep {
@@ -324,6 +394,14 @@ fn clean_all_disks_and_retain_results() {
         fs::read(root.join("run/PROMPT.md")).unwrap(),
         b"Run the tests."
     );
+}
+
+#[test]
+fn clean_allows_a_fresh_login_and_start() {
+    let home = task();
+    queue(&home, EMPTY);
+    let result = home.run(CLEAN);
+    assert!(result.status.success(), "{result:?}");
     assert_eq!(home.run(CLEAN).stdout, b"Nothing to clean.\n");
     for op in ["logs", "resume", "health"] {
         let result = home.run(&[op, "run"]);
@@ -361,29 +439,91 @@ fn clean_interrupt_after_first_report_keeps_both_disks() {
 }
 
 #[test]
+fn clean_second_disk_failure_keeps_both_disks() {
+    let home = task();
+    let root = home.path();
+    let state = root.join(STATE);
+    fs::write(state.join("b.ext4"), "second").unwrap();
+    queue(&home, BOTH);
+    queue(&home, &EMPTY.replace("absent", "timeout"));
+    let result = home.run(CLEAN);
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stdout, b"");
+    assert_logout_error(&result.stderr, root, "b.ext4", "claude: logout timed out");
+    for (index, (disk, contents)) in [("a.ext4", "disk"), ("b.ext4", "second")]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            home.call(index).bridge["logout"]["disk"],
+            json!(state.join(disk))
+        );
+        assert_eq!(fs::read(state.join(disk)).unwrap(), contents.as_bytes());
+    }
+}
+
+#[test]
 fn clean_failed_signout_preserves_current_run_only() {
-    for report in [
-        EMPTY.replace(
-            r#""absent""#,
-            r#"{"exit":0,"observations":[{"status":200}]}"#,
+    let missing = "claude: no matching revocation response";
+    let invalid = "claude: invalid guest logout result";
+    for (report, reason) in [
+        (
+            EMPTY.replace(
+                r#""absent""#,
+                r#"{"exit":0,"observations":[{"status":200}]}"#,
+            ),
+            "invalid logout report",
         ),
-        BOTH.replace("299", "300"),
-        BOTH.replace("200", "199"),
-        BOTH.replace("200", "500"),
-        BOTH.replace("POST", "GET"),
-        BOTH.replace("auth.openai.com", "other"),
-        BOTH.replace("/oauth/revoke", "/wrong"),
-        BOTH.replace("exit\":0", "exit\":1"),
-        BOTH.replacen("claude", "codex", 1),
-        BOTH.replace("codex", "claude"),
-        EMPTY.replace("\"absent\"", r#"{"exit":0}"#),
-        EMPTY.replace("absent", "timeout"),
-        EMPTY.replace("absent", "unavailable"),
-        EMPTY.replace("absent", "invalid_store"),
-        EMPTY.replace("absent", "failed"),
-        BOTH.replace(r#"{"exit":0}"#, r#""absent""#),
-        "[]".into(),
-        "bad".into(),
+        (
+            BOTH.replace("299", "300"),
+            "codex: revocation returned HTTP 300",
+        ),
+        (
+            BOTH.replace("200", "199"),
+            "claude: revocation returned HTTP 199",
+        ),
+        (
+            BOTH.replace("200", "500"),
+            "claude: revocation returned HTTP 500",
+        ),
+        (BOTH.replace("POST", "GET"), missing),
+        (
+            BOTH.replace("auth.openai.com", "other"),
+            "codex: no matching revocation response",
+        ),
+        (
+            BOTH.replace("/oauth/revoke", "/wrong"),
+            "codex: no matching revocation response",
+        ),
+        (
+            BOTH.replace("exit\":0", "exit\":1"),
+            "claude: logout exited 1",
+        ),
+        (
+            BOTH.replacen("claude", "codex", 1),
+            "claude: unexpected logout report",
+        ),
+        (
+            BOTH.replace("codex", "claude"),
+            "codex: unexpected logout report",
+        ),
+        (EMPTY.replace("\"absent\"", r#"{"exit":0}"#), missing),
+        (
+            EMPTY.replace("absent", "timeout"),
+            "claude: logout timed out",
+        ),
+        (
+            EMPTY.replace("absent", "unavailable"),
+            "claude: cannot run provider CLI",
+        ),
+        (
+            EMPTY.replace("absent", "invalid_store"),
+            "claude: cannot check credential store",
+        ),
+        (EMPTY.replace("absent", "failed"), invalid),
+        (BOTH.replace(r#"{"exit":0}"#, r#""absent""#), invalid),
+        ("[]".into(), "incomplete logout report"),
+        ("bad".into(), "invalid logout report"),
     ] {
         let home = task();
         let root = home.path();
@@ -393,6 +533,7 @@ fn clean_failed_signout_preserves_current_run_only() {
         let result = home.run(CLEAN);
         assert_eq!(result.status.code(), Some(1), "{report}");
         assert_eq!(result.stdout, b"");
+        assert_logout_error(&result.stderr, root, "a.ext4", reason);
         assert!(!root.join(OLD).exists(), "{report}");
         assert_eq!(fs::read(record).unwrap(), b"registered");
         assert_eq!(fs::read(root.join(STATE).join("a.ext4")).unwrap(), b"disk");
@@ -644,6 +785,21 @@ fn clean_hidden_helper_refuses_host_execution() {
     assert_eq!(
         result.stderr,
         b"ERROR [agentbox] logout helper requires guest setup\n"
+    );
+}
+
+fn assert_logout_error(stderr: &[u8], root: &Path, disk: &str, reason: &str) {
+    let state = root.join(STATE);
+    let state = state.display();
+    let expected = format!(
+        "ERROR [agentbox] cannot sign out {state}/{disk}: {reason}.\n\
+         You can retry agentbox clean.\nManual deletion: rm -rf '{state}'\n\
+         Warning: manual deletion may leave the token valid.\n"
+    );
+    let stderr = std::str::from_utf8(stderr).unwrap();
+    assert!(
+        stderr.ends_with(&expected),
+        "{stderr}expected suffix {expected}"
     );
 }
 

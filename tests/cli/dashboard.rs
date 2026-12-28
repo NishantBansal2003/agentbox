@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 fn dashboard_missing_run() {
     let home = Sandbox::new();
     let output = home.run(&["dashboard", "run"]);
-    assert!(assert_command_failure(&output).contains("no retained Gondolin run"));
+    assert_eq!(
+        assert_command_failure(&output),
+        "no retained Gondolin run for this task\n"
+    );
 }
 
 #[test]

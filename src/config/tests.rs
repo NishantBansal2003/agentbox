@@ -40,6 +40,7 @@ fn check_unknown_manifest_fields() {
     let task_fixture = create_task_fixture();
     for manifest in [
         format!("extra = true\n{VALID}"),
+        VALID.replace("[gondolin]", "[gondolin]\nextra = true"),
         format!("{VALID}\nextra = true"),
         format!("{VALID}\n[limits]\nextra = 1"),
         format!("{VALID}\n[devices]\nextra = true"),
@@ -87,7 +88,12 @@ fn check_invalid_limits() {
 #[test]
 fn check_invalid_recovery_bounds() {
     let task_fixture = create_task_fixture();
-    for (attempts, timeout) in [(0, 5), (1, 0)] {
+    for (attempts, timeout) in [
+        (0, 5),
+        (1, 0),
+        (u32::from(u16::MAX) + 1, 5),
+        (1, u64::from(u32::MAX) + 1),
+    ] {
         let manifest =
             format!("{VALID}\n[recovery]\nattempts = {attempts}\ntimeout_seconds = {timeout}");
         let error = manifest_error(task_fixture.path(), &manifest);
@@ -101,23 +107,12 @@ fn check_invalid_recovery_bounds() {
 #[test]
 fn check_partial_recovery_keeps_defaults() {
     let task_fixture = create_task_fixture();
-    let defaults = Recovery::default();
     for (recovery, attempts, timeout, resume_session) in [
-        (
-            "",
-            defaults.attempts.get(),
-            defaults.timeout_seconds.get(),
-            true,
-        ),
-        ("attempts = 3", 3, defaults.timeout_seconds.get(), true),
-        ("timeout_seconds = 9", defaults.attempts.get(), 9, true),
+        ("", 8, 3600, true),
+        ("attempts = 3", 3, 3600, true),
+        ("timeout_seconds = 9", 8, 9, true),
         ("attempts = 3\ntimeout_seconds = 9", 3, 9, true),
-        (
-            "resume_session = false",
-            defaults.attempts.get(),
-            defaults.timeout_seconds.get(),
-            false,
-        ),
+        ("resume_session = false", 8, 3600, false),
     ] {
         let manifest = format!("{VALID}\n[recovery]\n{recovery}");
         let config = check_manifest(task_fixture.path(), &manifest).unwrap();
@@ -216,6 +211,24 @@ fn check_reference_on_guest_system_path() {
 }
 
 #[test]
+fn validate_guest_path_reserves_mounts_and_their_children() {
+    for path in ["/workspace", "/workspace/out", "/data", "/data/control"] {
+        let error = validate_guest_path("tools", Path::new(path)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("reference \"tools\" at {path} would hide a guest system directory"),
+            "{path}"
+        );
+    }
+    for path in ["/workspaces", "/dataset"] {
+        assert!(
+            validate_guest_path("tools", Path::new(path)).is_ok(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn check_malformed_reference() {
     let task_fixture = create_task_fixture();
     for reference in [
@@ -251,32 +264,18 @@ fn check_reference_host_path_option() {
 }
 
 #[test]
-fn check_relative_workspace_path() {
-    let task_fixture = create_task_fixture();
-    let task_dir = task_fixture.path();
-    assert_eq!(
-        check_manifest(task_dir, VALID)
-            .unwrap()
-            .workspace
-            .directory
-            .unwrap(),
-        task_dir.join("project")
-    );
-}
-
-#[test]
-fn check_absolute_workspace_path() {
-    let task_fixture = create_task_fixture();
-    let project = task_fixture.path().join("project");
+fn check_resolves_relative_and_absolute_workspace_paths() {
+    let task = create_task_fixture();
+    let project = task.path().join("project");
     let absolute = VALID.replace("project", project.to_str().unwrap());
-    assert_eq!(
-        check_manifest(task_fixture.path(), &absolute)
-            .unwrap()
-            .workspace
-            .directory
-            .unwrap(),
-        project
-    );
+    for manifest in [VALID, &absolute] {
+        let config = check_manifest(task.path(), manifest).unwrap();
+        assert_eq!(
+            config.workspace.directory.as_ref(),
+            Some(&project),
+            "{manifest}"
+        );
+    }
 }
 
 #[test]

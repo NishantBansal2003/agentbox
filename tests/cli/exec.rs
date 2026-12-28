@@ -11,6 +11,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 
 const ARGS: &[&str] = &["exec", "run", "--", "printf", "a b"];
+const PERSIST: &[&str] = &["exec", "--persist", "run", "--", "printf", "a b"];
 
 pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -216,26 +217,10 @@ fn exec_reports_a_signalled_bridge() {
 }
 
 #[test]
-fn exec_keeps_a_stable_disk_and_excludes_concurrent_use() {
-    let home = Sandbox::new();
+fn exec_keeps_a_stable_private_disk() {
+    let home = persistent_task();
     let root = home.path();
-    fs::write(root.join("sdk.mjs"), "").unwrap();
-    fs::create_dir(root.join("image")).unwrap();
-    fs::write(root.join("run/run.toml"), CODEX).unwrap();
-    let mut args = ARGS.to_vec();
-    args.insert(1, "--persist");
-    let run = || home.run(&args);
-    let disk = || {
-        let index = home.expect(&Step::new("node", Action::Output, 0));
-        let output = run();
-        assert!(output.status.success(), "{output:?}");
-        PathBuf::from(
-            home.call(index).bridge["sandbox"]["rootDiskPath"]
-                .as_str()
-                .unwrap(),
-        )
-    };
-    let path = disk();
+    let path = exec_disk(&home);
     let digest = Sha256::digest(format!("\0{}/image\0", root.display()));
     assert_eq!(
         path,
@@ -251,21 +236,35 @@ fn exec_keeps_a_stable_disk_and_excludes_concurrent_use() {
             & 0o777,
         0o700
     );
-    assert_eq!(disk(), path);
-    let lock = fs::File::open(path.with_extension("lock")).unwrap();
+    assert_eq!(exec_disk(&home), path);
+}
+
+#[test]
+fn exec_refuses_a_busy_disk() {
+    let home = persistent_task();
+    let path = exec_disk(&home).with_extension("lock");
+    let lock = fs::File::open(&path).unwrap();
     flock(&lock, FlockOperation::LockExclusive).unwrap();
-    let output = run();
-    assert!(
-        assert_command_failure(&output)
-            .contains("another command is using this task's Gondolin disk")
+    assert_eq!(
+        assert_command_failure(&home.run(PERSIST)),
+        format!(
+            "another command is using this task's Gondolin disk: {}\n",
+            path.display()
+        )
     );
-    drop(lock);
-    fs::rename(path.with_extension("lock"), root.join("other-lock")).unwrap();
-    symlink(root.join("other-lock"), path.with_extension("lock")).unwrap();
-    assert!(assert_command_failure(&run()).starts_with(&format!(
-        "cannot open lock {}: ",
-        path.with_extension("lock").display()
-    )));
+}
+
+#[test]
+fn exec_rejects_a_linked_disk_lock() {
+    let home = persistent_task();
+    let path = exec_disk(&home).with_extension("lock");
+    let target = home.path().join("other-lock");
+    fs::rename(&path, &target).unwrap();
+    symlink(target, &path).unwrap();
+    assert!(
+        assert_command_failure(&home.run(PERSIST))
+            .starts_with(&format!("cannot open lock {}: ", path.display()))
+    );
 }
 
 #[test]
@@ -280,11 +279,12 @@ fn exec_refuses_to_persist_inside_a_guest_share() {
         format!("{CODEX}\n[workspace.references]\nstate = '.agentbox-gondolin/input'\n"),
     )
     .unwrap();
-    let mut args = ARGS.to_vec();
-    args.insert(1, "--persist");
-    let output = home.run(&args);
-    assert!(
-        assert_command_failure(&output).contains("Gondolin state directory overlaps a guest mount")
+    assert_eq!(
+        assert_command_failure(&home.run(PERSIST)),
+        format!(
+            "Gondolin state directory overlaps a guest mount: {}\n",
+            root.join("run/.agentbox-gondolin").display()
+        )
     );
 }
 
@@ -324,18 +324,18 @@ fn exec_requires_private_state_directory_metadata() {
     fs::write(root.join("sdk.mjs"), "").unwrap();
     fs::create_dir(root.join("image")).unwrap();
     fs::write(root.join("run/run.toml"), CODEX).unwrap();
-    let mut args = ARGS.to_vec();
-    args.insert(1, "--persist");
-    let run = || home.run(&args);
-
+    let expected = format!(
+        "Gondolin state must be a private directory owned by the current user: {}\n",
+        state.display()
+    );
     fs::write(&state, "").unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(assert_command_failure(&run()).contains("Gondolin state must be a private directory"));
+    assert_eq!(assert_command_failure(&home.run(PERSIST)), expected);
 
     fs::remove_file(&state).unwrap();
     fs::create_dir(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(assert_command_failure(&run()).contains("Gondolin state must be a private directory"));
+    assert_eq!(assert_command_failure(&home.run(PERSIST)), expected);
 }
 
 #[test]
@@ -519,6 +519,37 @@ fn guest_setup_validates_before_side_effects() {
         assert_command_failure(&run(task, "missing")),
         "guest setup must run from /data/control/agentbox\n"
     );
+}
+
+#[test]
+fn guest_setup_requires_a_target() {
+    let output = Sandbox::new().run(&["__guest-setup", r#"{"mode":"login"}"#, "--"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.stdout, b"");
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("required arguments were not provided")
+    );
+}
+
+fn persistent_task() -> Sandbox {
+    let home = Sandbox::new();
+    fs::write(home.path().join("sdk.mjs"), "").unwrap();
+    fs::create_dir(home.path().join("image")).unwrap();
+    fs::write(home.path().join("run/run.toml"), CODEX).unwrap();
+    home
+}
+
+fn exec_disk(home: &Sandbox) -> PathBuf {
+    let index = home.expect(&Step::new("node", Action::Output, 0));
+    let output = home.run(PERSIST);
+    assert!(output.status.success(), "{output:?}");
+    PathBuf::from(
+        home.call(index).bridge["sandbox"]["rootDiskPath"]
+            .as_str()
+            .unwrap(),
+    )
 }
 
 pub fn sandbox_options(root: &std::path::Path) -> Value {

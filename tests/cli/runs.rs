@@ -167,6 +167,24 @@ fn start_registry_errors() {
 }
 
 #[test]
+fn start_reports_failed_registry_publication() {
+    let home = fixture();
+    let registry = home.path().join("state/agentbox/gondolin-runs");
+    let task = home.path().join("run");
+    let key = Sha256::digest(task.as_os_str().as_encoded_bytes());
+    let record = registry.join(format!("{key:x}.json"));
+    fs::create_dir_all(&record).unwrap();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = home.run(&["start", "run"]);
+    assert!(
+        assert_command_failure(&output)
+            .starts_with(&format!("cannot replace {}: ", record.display()))
+    );
+    assert!(record.is_dir());
+    assert_eq!(fs::read_dir(registry).unwrap().count(), 1);
+}
+
+#[test]
 fn start_reports_an_obstructed_worker_marker() {
     let home = fixture();
     let state = home.path().join(STATE);
@@ -208,7 +226,7 @@ fn start_retained_files() {
 }
 
 #[test]
-fn start_stop_and_resume_reuse_the_saved_plan() {
+fn start_rejects_active_and_retained_runs() {
     let home = fixture();
     assert_success(&home, &["start", "run"]);
     assert!(home.path().join(STATE).join("ready").is_file());
@@ -226,6 +244,13 @@ fn start_stop_and_resume_reuse_the_saved_plan() {
         assert_command_failure(&home.run(&["start", "run"])),
         "task already has a retained run; use resume\n"
     );
+}
+
+#[test]
+fn resume_reuses_the_plan_and_refreshes_the_worker_files() {
+    let home = fixture();
+    assert_success(&home, &["start", "run"]);
+    assert_success(&home, &["stop", "run"]);
     let state = home.path().join(STATE);
     let original = home.launch();
     fs::write(state.join("ready"), "stale").unwrap();
@@ -258,6 +283,7 @@ fn logs_follow_includes_output_written_while_running() {
     let logs = |args: &[&str]| home.command(args).stdout(Stdio::piped()).spawn().unwrap();
     let initial = wait(logs(&["logs", "run"]));
     assert!(initial.status.success(), "{initial:?}");
+    assert_eq!(initial.stdout, b"fixture started\n");
     let mut follow = logs(&["logs", "--follow", "run"]);
     let mut pipe = follow.stdout.take().unwrap();
     let (send, recv) = std::sync::mpsc::channel();
@@ -277,6 +303,7 @@ fn logs_follow_includes_output_written_while_running() {
     assert_success(&home, &["stop", "run"]);
     assert_eq!(early_exit, None);
     let mut output = wait(follow);
+    assert_eq!(output.status.code(), Some(0));
     output.stdout = [first.to_vec(), reader.join().unwrap()].concat();
     assert_eq!(output.stdout, b"fixture started\nfixture stopped\n");
 }

@@ -173,6 +173,8 @@ fn run_turns_reset_boundaries() {
         ("1000", 1800),
         (r#""later""#, 1800),
         ("1900000000000", 1800),
+        ("4294967295", u64::from(u32::MAX) - 1000 + 120),
+        ("4294967296", 1800),
         ("1001", 121),
         ("1001.5", 121),
     ] {
@@ -254,6 +256,24 @@ fn run_turns_progress_update_restarts_error_backoff() {
         RunFixture::new().run_claude(&body, 2),
         (1, vec![60, 60, 120])
     );
+}
+
+#[test]
+fn next_delay_resets_each_streak_on_the_opposite_outcome() {
+    let mut backoff = Backoff::default();
+    for (failed, delay) in [
+        (true, 60),
+        (false, 10),
+        (false, 10),
+        (true, 60),
+        (false, 10),
+    ] {
+        assert_eq!(
+            backoff.next_delay(failed, Duration::ZERO, true, 1000).1,
+            delay,
+            "failed={failed}"
+        );
+    }
 }
 
 #[test]

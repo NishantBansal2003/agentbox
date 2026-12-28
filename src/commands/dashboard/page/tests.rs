@@ -155,19 +155,30 @@ fn run_failed_subagents_only_in_this_session() {
 
 #[test]
 fn failure_includes_unknown_and_equal_times() {
-    for (when, expected) in [
-        ("2026-12-23T11:19:03Z", false),
-        ("2026-12-23T11:19:04Z", true),
-        ("", true),
+    for (when, start, expected) in [
+        ("2026-12-23T11:19:03Z", Some(WRITTEN), None),
+        (
+            "2026-12-23T11:19:04Z",
+            Some(WRITTEN),
+            Some("subagent · ended 0 s ago"),
+        ),
+        (
+            "2026-12-23T11:19:03Z",
+            None,
+            Some("subagent · ended 1 s ago"),
+        ),
+        ("", Some(WRITTEN), Some("subagent")),
     ] {
         let summary = summarize(&[
-            task_started("a", "local_agent", "A"),
+            r#"{"type":"system","subtype":"task_started","task_id":"a","task_type":"local_agent"}"#
+                .into(),
             failed_task("a", when),
         ]);
+        let failed = failure(&summary.tasks[0], start, &clock(WRITTEN));
         assert_eq!(
-            failure(&summary.tasks[0], Some(WRITTEN), &clock(WRITTEN)).is_some(),
+            failed.as_ref().map(|(name, _)| name.as_str()),
             expected,
-            "{when}"
+            "{when} {start:?}"
         );
     }
 }
@@ -314,6 +325,17 @@ fn run_counts_failures_without_details() {
 }
 
 #[test]
+fn work_omits_missing_description_and_start_time() {
+    let summary = summarize(&[
+        r#"{"type":"system","subtype":"task_started","task_id":"a","task_type":"local_agent"}"#
+            .into(),
+    ]);
+    let row = Work::new(&summary.tasks[0], Some("m"), true, &clock(WRITTEN));
+    assert!(row.name.is_none() && row.model.is_none() && row.command.is_none());
+    assert_eq!(row.time, "");
+}
+
+#[test]
 fn work_shows_elapsed_or_start_time_for_unfinished_tasks() {
     let summary = summarize(&[
         task_started("a", "local_agent", "hunt <1>"),
@@ -411,6 +433,16 @@ fn run_quotas_show_usage_until_reset() {
             "{now}"
         );
     }
+}
+
+#[test]
+fn run_quotas_show_usage_without_a_reset_time() {
+    let summary = summarize(&[
+        r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.8}}}}"#.into(),
+    ]);
+    let data = run(Phase::Running, Some(&summary), WRITTEN);
+    assert_eq!(data.quotas[0].value.as_deref(), Some("80%"));
+    assert_eq!(data.quotas[0].note, "");
 }
 
 #[test]

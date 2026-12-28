@@ -46,10 +46,15 @@ fn read_progress_returns_the_whole_file_and_its_time() {
     let root = tempfile::tempdir().unwrap();
     // Larger than a smaller byte limit would read, well within this one.
     let lines: Vec<_> = (0..20_000).map(|index| format!("line {index}")).collect();
-    fs::write(root.path().join("PROGRESS.md"), lines.join("\n") + "\n\n").unwrap();
+    let path = root.path().join("PROGRESS.md");
+    fs::write(&path, lines.join("\n") + "\n\n").unwrap();
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(123_456))
+        .unwrap();
     let Progress { text, modified } = read_progress(root.path()).unwrap().unwrap();
     assert_eq!(text, lines.join("\n"));
-    assert!(modified.is_some());
+    assert_eq!(modified, Some(123_456));
 }
 
 #[test]

@@ -129,6 +129,10 @@ fn cpu_ticks_counts_fields_after_the_process_name() {
         (format!("42 (a) (b c) {tail}"), Some(300)),
         ("42 (qemu) S 1 2 3 4 5 6 7 8 9 10 250".to_owned(), None),
         ("42 (qemu) S 1 2 3 4 5 6 7 8 9 10 x 50".to_owned(), None),
+        (
+            format!("42 (qemu) S 1 2 3 4 5 6 7 8 9 10 {} 1", u64::MAX),
+            None,
+        ),
         ("no name".to_owned(), None),
     ] {
         assert_eq!(cpu_ticks(&stat), expected, "{stat}");
@@ -139,6 +143,7 @@ fn cpu_ticks_counts_fields_after_the_process_name() {
 fn resident_bytes_reads_vmrss() {
     for (status, expected) in [
         ("Name:\tqemu\nVmRSS:\t  2048 kB\n", Some(2_097_152)),
+        (&format!("VmRSS: {} kB", u64::MAX / 1024 + 1), None),
         ("VmRSS:\t2048 MB\n", None),
         ("VmRSS:\tlots kB\n", None),
         ("Name:\tqemu\n", None),
@@ -150,18 +155,21 @@ fn resident_bytes_reads_vmrss() {
 #[test]
 fn cpu_fraction_divides_by_wall_time_and_cores() {
     let second = Duration::from_secs(1);
-    for (ticks, elapsed, cpus, expected) in [
-        (400, second, 4, Some(1.0)),
-        (100, second * 2, 4, Some(0.125)),
-        (0, second, 4, Some(0.0)),
-        (100, Duration::ZERO, 4, None),
-        (100, second, 0, None),
-        (u64::from(u32::MAX) + 1, second, 4, None),
+    let overflow = u64::from(u32::MAX) + 1;
+    for (ticks, elapsed, rate, cpus, expected) in [
+        (400, second, 100, 4, Some(1.0)),
+        (100, second * 2, 100, 4, Some(0.125)),
+        (0, second, 100, 4, Some(0.0)),
+        (100, Duration::ZERO, 100, 4, None),
+        (100, second, 100, 0, None),
+        (100, second, 0, 4, None),
+        (100, second, overflow, 4, None),
+        (overflow, second, 100, 4, None),
     ] {
         assert_eq!(
-            cpu_fraction(ticks, elapsed, 100, cpus),
+            cpu_fraction(ticks, elapsed, rate, cpus),
             expected,
-            "{ticks} {elapsed:?} {cpus}"
+            "{ticks} {elapsed:?} {rate} {cpus}"
         );
     }
 }

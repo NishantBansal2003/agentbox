@@ -220,10 +220,21 @@ mod tests {
         assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o700);
         let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         assert_eq!(env[std::ffi::OsStr::new("HOME")], Some(home.as_os_str()));
-        for key in REMOVE_ENV {
-            assert_eq!(env[std::ffi::OsStr::new(key)], None);
+        for key in [
+            "OPENAI_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert_eq!(env[std::ffi::OsStr::new(key)], None, "{key}");
         }
-        for (key, value) in SET_ENV {
+        for key in REMOVE_ENV {
+            assert_eq!(env[std::ffi::OsStr::new(key)], None, "{key}");
+        }
+        for (key, value) in [
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
+        ] {
             assert_eq!(env[std::ffi::OsStr::new(key)], Some(value.as_ref()));
         }
         assert_eq!(command.get_current_dir().unwrap(), dir.path().join("tmp"));
@@ -231,14 +242,28 @@ mod tests {
     }
 
     #[test]
-    fn prepare_workspace_paths() {
+    fn prepare_rejects_an_obstructed_home() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        let home = dir.path().join("var/lib/agentbox/auth");
+        fs::create_dir_all(home.parent().unwrap()).unwrap();
+        fs::write(&home, "").unwrap();
+        let error = prepare(dir.path(), Setup::Login, &mut Command::new("agent")).unwrap_err();
+        assert!(matches!(error, SetupError::Directory("home", path, source)
+            if path == home && source.kind() == io::ErrorKind::AlreadyExists));
+    }
+
+    #[test]
+    fn prepare_workspace_paths() {
         for (workspace, background, project) in [
             (Workspace::Temporary, false, "tmp/project"),
+            (Workspace::Host, false, "data/project"),
             (Workspace::Host, true, "data/project"),
+            (Workspace::Persistent, false, "var/lib/agentbox/project"),
             (Workspace::Persistent, true, "var/lib/agentbox/project"),
         ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::create_dir_all(root.join("data/project")).unwrap();
             let mut command = Command::new("agent");
             let setup = Setup::Task {
                 workspace,
@@ -267,16 +292,25 @@ mod tests {
             ] {
                 assert_eq!(fs::read_link(root.join(name)).unwrap(), root.join(source));
             }
-            if root.join("data/refs").exists() {
-                assert_eq!(
-                    fs::read_link(root.join("refs")).unwrap(),
-                    root.join("data/refs")
-                );
-            } else {
-                assert!(!root.join("refs").is_symlink());
-                fs::create_dir_all(root.join("data/refs")).unwrap();
-            }
         }
+    }
+
+    #[test]
+    fn background_links_only_links_mounted_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let project = root.join("data/project");
+        let refs = root.join("refs");
+        background_links(root, &project).unwrap();
+        assert_eq!(
+            refs.symlink_metadata().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let share = root.join("data/refs");
+        fs::create_dir_all(&share).unwrap();
+        background_links(root, &project).unwrap();
+        assert_eq!(fs::read_link(refs).unwrap(), share);
     }
 
     #[test]
@@ -380,15 +414,6 @@ mod tests {
             run(&mut Command::new("/usr/bin/false")),
             Err(SetupError::Status(1))
         ));
-    }
-
-    #[test]
-    fn run_preserves_signal_status() {
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(
-            crate::vm::exit_code(std::process::ExitStatus::from_raw(2)),
-            130
-        );
     }
 
     #[test]

@@ -207,34 +207,21 @@ fn record_event_updates_the_resumed_task() {
 
 #[test]
 fn record_event_tracks_the_turn_and_its_session_start() {
-    let summary = summarize(&[
-        r#"{"agentbox":"running","agent":"claude","turn":2,"turns":8}"#.into(),
-        r#"{"type":"system","subtype":"init","model":"m","written_at":"2026-12-23T11:19:04.789Z"}"#
-            .into(),
-    ]);
-    assert_eq!(
-        (summary.turn, summary.turn_started),
-        (
-            Some(Turn {
-                number: 2,
-                limit: 8
-            }),
-            Some(WRITTEN)
-        )
-    );
-}
-
-#[test]
-fn record_event_tracks_the_turn_limit() {
-    let summary =
-        summarize(&[r#"{"agentbox":"running","agent":"claude","turn":3,"turns":8}"#.into()]);
-    assert_eq!(
-        summary.turn,
-        Some(Turn {
-            number: 3,
-            limit: 8
-        })
-    );
+    let running = r#"{"agentbox":"running","agent":"claude","turn":2,"turns":8}"#;
+    let init =
+        r#"{"type":"system","subtype":"init","model":"m","written_at":"2026-12-23T11:19:04.789Z"}"#;
+    let next = r#"{"agentbox":"running","agent":"claude","turn":3,"turns":8}"#;
+    for (entries, number, started) in [
+        (vec![next.into()], 3, None),
+        (vec![running.into(), init.into()], 2, Some(WRITTEN)),
+    ] {
+        let summary = summarize(&entries);
+        assert_eq!(
+            (summary.turn, summary.turn_started),
+            (Some(Turn { number, limit: 8 }), started),
+            "{entries:?}"
+        );
+    }
 }
 
 #[test]
@@ -423,6 +410,7 @@ fn record_event_marks_the_failed_call() {
         tool_call("Bash", "toolu_1", r#"{"command":"make"}"#),
         tool_call("Bash", "toolu_2", r#"{"command":"ls"}"#),
         tool_result("toolu_1", r#"[{"type":"text","text":"exit 2"}]"#),
+        tool_result("unknown", r#""ignored""#),
     ]);
     let errors: Vec<_> = summary
         .recent_tools
@@ -606,7 +594,7 @@ fn record_event_falls_back_to_the_event_window() {
 }
 
 #[test]
-fn tool_rows_merges_repeated_calls_up_to_the_limit() {
+fn tool_rows_merges_repeated_calls_except_failures() {
     let mut lines = vec![tool_call("Read", "toolu_a", r#"{"file_path":"/a"}"#)];
     lines.extend(
         (0..3).map(|index| tool_call("Read", &format!("toolu_{index}"), r#"{"file_path":"/b"}"#)),
@@ -626,6 +614,10 @@ fn tool_rows_merges_repeated_calls_up_to_the_limit() {
             ("toolu_a".to_owned(), 1)
         ]
     );
+}
+
+#[test]
+fn tool_rows_limits_distinct_calls() {
     let lines: Vec<_> = (0..=RECENT_TOOLS)
         .map(|index| {
             tool_call(
@@ -635,18 +627,17 @@ fn tool_rows_merges_repeated_calls_up_to_the_limit() {
             )
         })
         .collect();
-    assert_eq!(summarize(&lines).tool_rows().len(), RECENT_TOOLS);
+    let summary = summarize(&lines);
+    let rows = summary.tool_rows();
+    assert_eq!(rows.len(), RECENT_TOOLS);
+    assert_eq!(rows.last().unwrap().0.id.as_deref(), Some("toolu_1"));
 }
 
 #[test]
 fn keep_error_keeps_the_first_line_and_the_end() {
     let short = "e".repeat(ERROR_CHARS);
     assert_eq!(keep_error(&format!(" {short}\n")), short);
-    let long = format!("Exit code 1\n{}\nlast", "x".repeat(ERROR_CHARS));
-    let kept = keep_error(&long);
-    let tail: String = long
-        .chars()
-        .skip(long.chars().count() - ERROR_CHARS)
-        .collect();
-    assert_eq!(kept, format!("Exit code 1\n…\n{tail}"));
+    let tail = format!("{}\nlast", "é".repeat(ERROR_CHARS - 5));
+    let long = format!("Exit code 1\nskipped\n{tail}");
+    assert_eq!(keep_error(&long), format!("Exit code 1\n…\n{tail}"));
 }

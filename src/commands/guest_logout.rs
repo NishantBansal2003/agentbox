@@ -91,29 +91,29 @@ mod tests {
     #[test]
     fn in_guest_requires_binary_and_home() {
         let binary = Some(Path::new("/data/control/agentbox"));
-        let home = Some(HOME.as_ref());
+        let home = Some("/var/lib/agentbox/auth".as_ref());
         assert!(in_guest(binary, home));
         assert!(!in_guest(binary, None));
         assert!(!in_guest(None, home));
+        assert!(!in_guest(Some(Path::new("/usr/bin/agentbox")), home));
+        assert!(!in_guest(binary, Some("/tmp".as_ref())));
     }
 
     #[test]
-    fn present_checks_each_store_without_following_links() {
-        for (agent, dir, file, args) in [
-            (
-                Agent::Claude,
-                ".claude",
-                ".credentials.json",
-                &["auth", "logout"][..],
-            ),
-            (
-                Agent::Codex,
-                ".codex",
-                "auth.json",
-                &["logout", "-c", "cli_auth_credentials_store=file"][..],
-            ),
+    fn logout_args_select_the_provider_store() {
+        assert_eq!(Agent::Claude.logout_args(), ["auth", "logout"]);
+        assert_eq!(
+            Agent::Codex.logout_args(),
+            ["logout", "-c", "cli_auth_credentials_store=file"]
+        );
+    }
+
+    #[test]
+    fn present_checks_each_credential_store() {
+        for (agent, dir, file) in [
+            (Agent::Claude, ".claude", ".credentials.json"),
+            (Agent::Codex, ".codex", "auth.json"),
         ] {
-            assert_eq!(agent.logout_args(), args, "{agent:?}");
             let temp = tempfile::tempdir().unwrap();
             let home = temp.path();
             let store = home.join(dir);
@@ -123,18 +123,61 @@ mod tests {
             assert!(!present(home, agent).unwrap(), "{agent:?}");
             fs::write(&path, "").unwrap();
             assert!(present(home, agent).unwrap(), "{agent:?}");
-            fs::remove_file(&path).unwrap();
-            symlink(home.join("missing"), &path).unwrap();
+        }
+    }
+
+    #[test]
+    fn present_rejects_links_at_every_level() {
+        for entry in ["home", "home/.codex", "home/.codex/auth.json"] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            fs::create_dir_all(home.join(".codex")).unwrap();
+            fs::write(home.join(".codex/auth.json"), "").unwrap();
+            let path = dir.path().join(entry);
+            let saved = dir.path().join("saved");
+            fs::rename(&path, &saved).unwrap();
+            symlink(saved, path).unwrap();
             assert_eq!(
-                present(home, agent).unwrap_err().kind(),
+                present(&home, Agent::Codex).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn present_rejects_a_broken_link_or_directory_as_credentials() {
+        for (agent, file) in [
+            (Agent::Claude, ".claude/.credentials.json"),
+            (Agent::Codex, ".codex/auth.json"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink("missing", &path).unwrap();
+            assert_eq!(
+                present(home.path(), agent).unwrap_err().kind(),
                 io::ErrorKind::InvalidData,
                 "{agent:?}"
             );
             fs::remove_file(&path).unwrap();
             fs::create_dir(&path).unwrap();
-            assert!(present(home, agent).is_err(), "{agent:?}");
-            assert!(
-                present(&path.join("x".repeat(256)), agent).is_err(),
+            assert_eq!(
+                present(home.path(), agent).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{agent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn present_propagates_metadata_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_path = dir.path().join("x".repeat(256));
+        for agent in [Agent::Claude, Agent::Codex] {
+            assert_eq!(
+                present(&long_path, agent).unwrap_err().raw_os_error(),
+                Some(rustix::io::Errno::NAMETOOLONG.raw_os_error()),
                 "{agent:?}"
             );
         }
