@@ -192,19 +192,14 @@ impl Launch {
 }
 
 impl Sandbox {
-    /// Match the image architecture and hide nested virtualization by default.
+    /// Use the x86-64 console and hide nested virtualization by default.
     fn new(request: &Request) -> Self {
         let bg = request.background.as_ref();
-        let hide_kvm = cfg!(target_arch = "x86_64") && !bg.is_some_and(|b| b.nested_kvm);
+        let hide_kvm = !bg.is_some_and(|b| b.nested_kvm);
         // SDK append replaces the defaults. Preserve its console and initramfs.
         let append = bg.filter(|b| !b.kernel_args.is_empty()).map(|b| {
-            let console = if cfg!(target_arch = "aarch64") {
-                "ttyAMA0"
-            } else {
-                "ttyS0"
-            };
             format!(
-                "console={console} initramfs_async=1 {}",
+                "console=ttyS0 initramfs_async=1 {}",
                 b.kernel_args.join(" ")
             )
         });

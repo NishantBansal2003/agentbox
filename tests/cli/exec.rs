@@ -553,11 +553,10 @@ fn exec_disk(home: &Sandbox) -> PathBuf {
 }
 
 pub fn sandbox_options(root: &std::path::Path) -> Value {
-    let mut options = json!({"imagePath":root.join("image"),"vmm":"qemu","accel":"kvm"});
-    if cfg!(target_arch = "x86_64") {
-        options["cpu"] = json!("host,vmx=off,svm=off");
-    }
-    options
+    json!({
+        "imagePath": root.join("image"), "vmm": "qemu", "accel": "kvm",
+        "cpu": "host,vmx=off,svm=off"
+    })
 }
 
 pub fn task_env() -> Value {

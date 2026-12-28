@@ -45,11 +45,6 @@ fn start_background_request() {
                 "model":"opus","effort":"high","nested_kvm":true,"kernel_args":["a","b"]}
         })
     );
-    let console = if cfg!(target_arch = "aarch64") {
-        "ttyAMA0"
-    } else {
-        "ttyS0"
-    };
     let mut env = task_env();
     env["AGENTBOX_OUT"] = json!("/workspace/out");
     env["AGENTBOX_MODEL"] = json!("opus");
@@ -72,7 +67,7 @@ fn start_background_request() {
                 "__supervise","3","60","/data/control/PROMPT.md","claude"],
             "sandbox":{"vmm":"qemu","accel":"kvm","imagePath":root.join("image"),
                 "rootDiskPath":disk,"rootDiskFormat":"raw","memory":"4G","cpus":3,
-                "append":format!("console={console} initramfs_async=1 a b")}
+                "append":"console=ttyS0 initramfs_async=1 a b"}
         })
     );
 }
