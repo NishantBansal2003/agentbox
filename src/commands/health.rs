@@ -2,6 +2,7 @@
 
 use super::CommandError;
 use crate::runs::Status;
+use crate::vm::GondolinError;
 use clap::Args;
 use std::io;
 use std::path::PathBuf;
@@ -19,7 +20,9 @@ pub struct HealthArgs {
 impl HealthArgs {
     /// Print the run's phase, activity, retry time and blockers.
     pub fn execute(&self) -> Result<(), CommandError> {
-        Status::read(&self.task_dir)?.write(self.json, io::stdout().lock())?;
+        Status::read(&self.task_dir)?
+            .write(self.json, io::stdout().lock())
+            .map_err(GondolinError::Stdout)?;
         Ok(())
     }
 }

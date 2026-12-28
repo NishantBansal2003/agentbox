@@ -25,6 +25,11 @@ const BRIDGE: &str = include_str!("../scripts/gondolin-exec.mjs");
 /// Directory in each task that holds Agentbox's private host state.
 pub const STATE_DIR: &str = ".agentbox-gondolin";
 
+// Keep interrupts pending between disks during cleanup.
+static SIGNALS: LazyLock<[(Signal, Arc<AtomicBool>); 2]> = LazyLock::new(|| {
+    [Signal::INT, Signal::TERM].map(|signal| (signal, Arc::new(AtomicBool::new(false))))
+});
+
 /// Failures at the host side of the Gondolin bridge.
 #[derive(Debug, thiserror::Error)]
 pub enum GondolinError {
@@ -489,21 +494,10 @@ pub fn run(request: &Request) -> Result<u8, GondolinError> {
 
 /// Wait for Node to close the VM before propagating signals or errors.
 fn run_bridge(request: &Request, report: Option<File>) -> Result<u8, GondolinError> {
-    // Bound the delay between a signal to the parent and Node's shutdown.
-    const SIGNAL_POLL: Duration = Duration::from_millis(20);
-    // Keep interrupts pending between disks during cleanup.
-    static SIGNALS: LazyLock<[(Signal, Arc<AtomicBool>); 2]> = LazyLock::new(|| {
-        [Signal::INT, Signal::TERM].map(|signal| (signal, Arc::new(AtomicBool::new(false))))
-    });
     for (signal, flag) in SIGNALS.iter() {
         signal_hook::flag::register(signal.as_raw(), Arc::clone(flag))
             .map_err(GondolinError::Launch)?;
     }
-    let pending = || {
-        SIGNALS
-            .iter()
-            .find_map(|(signal, flag)| flag.load(Ordering::Relaxed).then_some(*signal))
-    };
     let state = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
         .tempdir()
@@ -515,11 +509,10 @@ fn run_bridge(request: &Request, report: Option<File>) -> Result<u8, GondolinErr
         install_binary(&control)?;
         control
     };
-    let launch = Launch::new(request, control).map_err(GondolinError::Bridge)?;
-    fs::write(
-        state.path().join("bridge.json"),
-        serde_json::to_vec(&launch).map_err(GondolinError::Bridge)?,
-    )?;
+    let launch = Launch::new(request, control)
+        .and_then(|launch| serde_json::to_vec(&launch))
+        .map_err(GondolinError::Bridge)?;
+    fs::write(state.path().join("bridge.json"), launch)?;
     let mut node = Command::new("node");
     node.env_clear()
         .env("HOME", state.path())
@@ -534,26 +527,36 @@ fn run_bridge(request: &Request, report: Option<File>) -> Result<u8, GondolinErr
     if let Some(file) = report {
         node.stdin(Stdio::null()).stdout(file).stderr(Stdio::null());
     }
+    run_node(node, state).map_err(GondolinError::Launch)
+}
+
+/// Keep the temporary shares until Node exits, then propagate the signal.
+fn run_node(mut node: Command, state: tempfile::TempDir) -> io::Result<u8> {
+    // Bound the delay between a signal to the parent and Node's shutdown.
+    const SIGNAL_POLL: Duration = Duration::from_millis(20);
+    let pending = || {
+        SIGNALS
+            .iter()
+            .find_map(|(signal, flag)| flag.load(Ordering::Relaxed).then_some(*signal))
+    };
     let mut child = node
         .args(["--input-type=module", "--eval", BRIDGE])
-        .spawn()
-        .map_err(GondolinError::Launch)?;
+        .spawn()?;
     let mut forwarded = None;
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(GondolinError::Launch)? {
+        if let Some(status) = child.try_wait()? {
             break status;
         }
         if let Some(signal) = pending() {
             forwarded = Some(signal);
             let _ = kill_process(Pid::from_child(&child), signal);
-            break child.wait().map_err(GondolinError::Launch)?;
+            break child.wait()?;
         }
         std::thread::sleep(SIGNAL_POLL);
     };
     drop(state);
     if let Some(signal) = forwarded.or_else(pending) {
-        signal_hook::low_level::emulate_default_handler(signal.as_raw())
-            .map_err(GondolinError::Launch)?;
+        signal_hook::low_level::emulate_default_handler(signal.as_raw())?;
     }
     Ok(exit_code(status))
 }
@@ -594,10 +597,9 @@ pub fn sign_out(
         return Err(GondolinError::LogoutStart(code));
     }
 
-    if file.metadata().map_err(GondolinError::ReportIo)?.len() > REPORT_LIMIT {
+    if rewind_report(&mut file).map_err(GondolinError::ReportIo)? > REPORT_LIMIT {
         return Err(GondolinError::OversizedReport);
     }
-    file.rewind().map_err(GondolinError::ReportIo)?;
     let reports: Vec<Report> = serde_json::from_reader(file.take(REPORT_LIMIT))
         .map_err(|_| GondolinError::InvalidReport)?;
     let mut confirmed = Vec::new();
@@ -612,4 +614,11 @@ pub fn sign_out(
         return Err(GondolinError::IncompleteReport);
     }
     Ok(confirmed)
+}
+
+/// Return the report size and reset the offset shared with the bridge.
+fn rewind_report(file: &mut File) -> io::Result<u64> {
+    let size = file.metadata()?.len();
+    file.rewind()?;
+    Ok(size)
 }

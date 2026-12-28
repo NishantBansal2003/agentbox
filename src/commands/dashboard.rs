@@ -40,9 +40,8 @@ enum Source {
 /// The dashboard could not be opened.
 #[derive(Debug, thiserror::Error)]
 pub enum DashboardError {
-    /// Underlying listener startup error, rendered as text by the HTTP server.
     #[error("cannot serve dashboard at {ADDRESS}: {0}")]
-    Listen(String),
+    Listen(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("cannot render dashboard: {0}")]
     Render(#[source] askama::Error),
 }
@@ -60,8 +59,7 @@ impl DashboardArgs {
     /// Serve retained VM status on host loopback.
     pub fn execute(self) -> Result<(), CommandError> {
         let source = self.source()?;
-        let server =
-            Server::http(ADDRESS).map_err(|err| DashboardError::Listen(err.to_string()))?;
+        let server = Server::http(ADDRESS).map_err(DashboardError::Listen)?;
         let zone = TimeZone::try_system().unwrap_or(TimeZone::UTC);
         serve(&server, &source, &zone);
         Ok(())

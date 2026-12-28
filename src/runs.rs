@@ -193,8 +193,10 @@ impl RunState {
                 return Err(GondolinError::WorkerExited);
             }
             if started.elapsed() >= START_TIMEOUT {
-                child.kill().map_err(GondolinError::Worker)?;
-                child.wait().map_err(GondolinError::Worker)?;
+                child
+                    .kill()
+                    .and_then(|()| child.wait())
+                    .map_err(GondolinError::Worker)?;
                 return Err(GondolinError::WorkerTimeout);
             }
             thread::sleep(POLL);
@@ -276,11 +278,11 @@ impl Status {
     }
 
     /// Write the status as one JSON line or as `key: value` lines.
-    pub fn write(&self, json: bool, mut output: impl Write) -> Result<(), GondolinError> {
+    pub fn write(&self, json: bool, mut output: impl Write) -> io::Result<()> {
         if json {
             let text =
                 serde_json::to_string(self).expect("health contains only strings and integers");
-            return writeln!(output, "{text}").map_err(GondolinError::Stdout);
+            return writeln!(output, "{text}");
         }
         let mut lines = vec![format!("phase: {}", self.phase)];
         lines.extend(self.exit_code.map(|code| format!("exit code: {code}")));
@@ -295,7 +297,7 @@ impl Status {
                 .as_ref()
                 .map(|blocker| format!("blocker: {blocker}")),
         );
-        writeln!(output, "{}", lines.join("\n")).map_err(GondolinError::Stdout)
+        writeln!(output, "{}", lines.join("\n"))
     }
 }
 

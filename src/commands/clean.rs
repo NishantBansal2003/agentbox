@@ -49,11 +49,12 @@ pub enum CleanError {
     Terminal,
     /// Keep the original disk available for retry.
     #[error(
-        "cannot sign out {disk}: {reason}.\nYou can retry agentbox clean.\nManual deletion: rm -rf {quoted}\nWarning: manual deletion may leave the token valid."
+        "cannot sign out {disk}: {reason}.\nYou can retry agentbox clean.\nManual deletion: rm -rf {quoted}\nWarning: manual deletion may leave the token valid.",
+        reason = .source.to_string().trim_end()
     )]
     Logout {
         disk: String,
-        reason: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
         quoted: String,
     },
 }
@@ -75,7 +76,7 @@ struct Size {
 impl CleanArgs {
     /// Delete only signed-out state while retaining results.
     pub fn execute(&self) -> Result<ExitCode, CommandError> {
-        self.clean().map_err(Into::into)
+        Ok(self.clean()?)
     }
 
     /// Hold the original locks through the last removal, even across rename.
@@ -144,7 +145,7 @@ impl CleanArgs {
             if previous {
                 fs::remove_dir_all(&pending)?;
             }
-            if let Some(settings) = &settings {
+            if let Some(settings) = settings {
                 confirmed = sign_out(&state, &disks, settings)?;
             }
             locks.recheck(&state, &disks)?;
@@ -180,24 +181,24 @@ impl CleanArgs {
 fn sign_out(
     state: &Path,
     disks: &Disks,
-    settings: &Result<CleanupSettings, ConfigError>,
+    settings: Result<CleanupSettings, ConfigError>,
 ) -> Result<BTreeSet<String>, CleanError> {
     let mut confirmed = BTreeSet::new();
+    let failure = |disk: &Path, source| CleanError::Logout {
+        disk: display(disk),
+        source,
+        quoted: quote(state),
+    };
+    let first = disks.keys().next().expect("settings require a disk");
+    let config = settings.map_err(|error| failure(first, error.into()))?;
+    let assets = config
+        .gondolin
+        .ok_or_else(|| failure(first, ConfigError::MissingGondolin.into()))?;
     for disk in disks.keys() {
-        let result = match settings {
-            Ok(config) => match &config.gondolin {
-                Some(assets) => {
-                    vm::sign_out(assets, &config.limits, disk).map_err(|e| e.to_string())
-                }
-                None => Err(ConfigError::MissingGondolin.to_string()),
-            },
-            Err(error) => Err(error.to_string()),
-        };
-        confirmed.extend(result.map_err(|reason| CleanError::Logout {
-            disk: display(disk),
-            reason: reason.trim_end().into(),
-            quoted: quote(state),
-        })?);
+        confirmed.extend(
+            vm::sign_out(&assets, &config.limits, disk)
+                .map_err(|error| failure(disk, error.into()))?,
+        );
     }
     Ok(confirmed)
 }
