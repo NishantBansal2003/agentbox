@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [master]
   pull_request:
@@ -21,13 +22,59 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install Taplo
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/bin"
-          curl -fsSL https://github.com/tamasfe/taplo/releases/latest/download/taplo-linux-x86_64.gz |
-            gzip -dc > "$RUNNER_TEMP/bin/taplo"
-          chmod +x "$RUNNER_TEMP/bin/taplo"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: taplo@0.10.0
 
       - run: ./scripts/check.sh
+
+  vm:
+    runs-on: ubuntu-26.04
+    # Allow for slower downloads and boots on two-core runners.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Prepare the VM host
+        run: |
+          # Building the image peaked at about 22 GiB locally.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils e2fsprogs
+          mkdir -p ~/agentbox-tools
+          npm install --prefix ~/agentbox-tools @earendil-works/gondolin@0.14.0
+          # QEMU uses Unix sockets with a 108-byte path limit.
+          mkdir -p "$HOME/t"
+          echo "TMPDIR=$HOME/t" >> "$GITHUB_ENV"
+
+      - name: Build a fresh guest image
+        run: |
+          df -h /
+          docker build -t agentbox-guest docs/image
+          npx --prefix ~/agentbox-tools gondolin build --config docs/image/build.json --output ~/agentbox-guest
+
+      - name: Free space for task disks
+        run: |
+          docker image rm agentbox-guest
+          docker builder prune -af
+          # Gondolin also stores a copy of the explicit output image.
+          rm -rf "$HOME/.cache/gondolin/images"
+
+      - name: Run signed-out VM tests
+        run: |
+          df -h /
+          export AGENTBOX_SDK="$HOME/agentbox-tools/node_modules/@earendil-works/gondolin/dist/src/index.js"
+          export AGENTBOX_IMAGE="$HOME/agentbox-guest"
+          cargo test --locked --target x86_64-unknown-linux-musl --test real signed_out -- --ignored --nocapture

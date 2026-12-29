@@ -1,59 +1,46 @@
 //! Internal entry point for recovery in the task VM.
 
 use super::CommandError;
-use crate::runner;
+use crate::agent::Agent;
+use crate::runner::{Runner, RunnerError};
 use clap::Args;
-use std::ffi::OsString;
+use std::env;
+use std::num::{NonZeroU16, NonZeroU32};
+use std::path::PathBuf;
+use std::time::{Duration, UNIX_EPOCH};
 
-/// Forward provider flags verbatim to the recovery supervisor.
+/// Recovery settings supplied by the guest entry point.
 #[derive(Debug, Args)]
 pub struct SuperviseArgs {
-    // The fixed prefix carries supervisor settings. The tail contains provider
-    // flags that Clap must leave intact.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    args: Vec<OsString>,
+    /// Consecutive turns allowed without progress.
+    attempts: NonZeroU16,
+    /// Wall-clock limit for each turn.
+    timeout_seconds: NonZeroU32,
+    /// Task prompt on the control share.
+    prompt: PathBuf,
+    /// Provider to run.
+    agent: Agent,
+    /// Continue the recorded conversation when available.
+    #[arg(long)]
+    resume_session: bool,
 }
 
 impl SuperviseArgs {
     /// Return the task status code to the host bridge.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid arguments or supervisor failures.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a provider worker panics or a piped stream is missing.
-    pub fn execute(&self) -> Result<u8, CommandError> {
-        Ok(runner::supervise(&self.args)?)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Cli, Commands};
-    use clap::Parser;
-
-    #[test]
-    fn parse_provider_flags() {
-        let args = [
-            "1",
-            "5",
-            "fresh",
-            "/PROMPT.md",
-            "codex",
-            "exec",
-            "--json",
-            "--help",
-            "-",
-        ];
-        let input = ["agentbox", "__supervise"].into_iter().chain(args);
-        let Commands::Supervise(SuperviseArgs { args: actual }) =
-            Cli::try_parse_from(input).unwrap().command
-        else {
-            panic!("__supervise must select the supervisor");
+    pub fn execute(self) -> Result<u8, CommandError> {
+        let runner = Runner {
+            agent: self.agent,
+            prompt: self.prompt,
+            attempts: self.attempts,
+            timeout: Duration::from_secs(self.timeout_seconds.get().into()),
+            resume_session: self.resume_session,
+            model: env::var("AGENTBOX_MODEL").ok(),
+            effort: env::var("AGENTBOX_EFFORT").ok(),
+            output_dir: env::var_os("AGENTBOX_OUT")
+                .ok_or(RunnerError::MissingOutput)?
+                .into(),
+            now: || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
         };
-        assert_eq!(actual, args.map(OsString::from));
+        Ok(runner.supervise()?)
     }
 }

@@ -4,28 +4,28 @@ use super::*;
 use std::os::unix::fs::symlink;
 use tempfile::TempDir;
 
-const VALID: &str = "agent = 'claude'\n[workspace]\npath = 'project'";
+const VALID: &str =
+    "agent = 'claude'\n[gondolin]\nsdk='sdk.mjs'\nimage='image'\n[workspace]\npath = 'project'";
 
 #[test]
-fn check_requires_run_manifest() {
+fn load_requires_run_manifest() {
     let task_fixture = create_task_fixture();
     let task_dir = task_fixture.path();
-    fs::write(task_dir.join("job.toml"), VALID).unwrap();
     assert!(matches!(
         Config::load(task_dir),
-        Err(ConfigError::Read { path, source })
-            if path == task_dir.join("run.toml") && source.kind() == io::ErrorKind::NotFound
+        Err(ConfigError::Io(source))
+            if source.to_string() == fs::read_to_string(task_dir.join("run.toml")).unwrap_err().to_string() && source.kind() == io::ErrorKind::NotFound
     ));
 }
 
 #[test]
-fn check_truncated_manifest() {
+fn load_truncated_manifest() {
     let task_fixture = create_task_fixture();
     assert_parse_error(task_fixture.path(), "agent = ", "expected literal string");
 }
 
 #[test]
-fn check_missing_manifest_fields() {
+fn load_missing_manifest_fields() {
     let task_fixture = create_task_fixture();
     assert_parse_error(
         task_fixture.path(),
@@ -35,10 +35,11 @@ fn check_missing_manifest_fields() {
 }
 
 #[test]
-fn check_unknown_manifest_fields() {
+fn load_unknown_manifest_fields() {
     let task_fixture = create_task_fixture();
     for manifest in [
         format!("extra = true\n{VALID}"),
+        VALID.replace("[gondolin]", "[gondolin]\nextra = true"),
         format!("{VALID}\nextra = true"),
         format!("{VALID}\n[limits]\nextra = 1"),
         format!("{VALID}\n[devices]\nextra = true"),
@@ -65,15 +66,13 @@ fn check_memory_that_cannot_boot() {
 }
 
 #[test]
-fn check_invalid_limits() {
+fn load_invalid_limits() {
     let task_fixture = create_task_fixture();
     let task_dir = task_fixture.path();
     for limits in [
         "cpus = 0",
         "cpus = 1.5",
-        "pids = 0",
         "memory_gib = 0",
-        "memory_gib = 1\nswap_gib = -1",
         "disk_gib = 0",
         "disk_gib = 65536",
     ] {
@@ -86,9 +85,14 @@ fn check_invalid_limits() {
 }
 
 #[test]
-fn check_invalid_recovery_bounds() {
+fn load_invalid_recovery_bounds() {
     let task_fixture = create_task_fixture();
-    for (attempts, timeout) in [(0, 5), (1, 0)] {
+    for (attempts, timeout) in [
+        (0, 5),
+        (1, 0),
+        (u32::from(u16::MAX) + 1, 5),
+        (1, u64::from(u32::MAX) + 1),
+    ] {
         let manifest =
             format!("{VALID}\n[recovery]\nattempts = {attempts}\ntimeout_seconds = {timeout}");
         let error = manifest_error(task_fixture.path(), &manifest);
@@ -100,25 +104,14 @@ fn check_invalid_recovery_bounds() {
 }
 
 #[test]
-fn check_partial_recovery_keeps_defaults() {
+fn load_partial_recovery_keeps_defaults() {
     let task_fixture = create_task_fixture();
-    let defaults = Recovery::default();
     for (recovery, attempts, timeout, resume_session) in [
-        (
-            "",
-            defaults.attempts.get(),
-            defaults.timeout_seconds.get(),
-            true,
-        ),
-        ("attempts = 3", 3, defaults.timeout_seconds.get(), true),
-        ("timeout_seconds = 9", defaults.attempts.get(), 9, true),
+        ("", 8, 3600, true),
+        ("attempts = 3", 3, 3600, true),
+        ("timeout_seconds = 9", 8, 9, true),
         ("attempts = 3\ntimeout_seconds = 9", 3, 9, true),
-        (
-            "resume_session = false",
-            defaults.attempts.get(),
-            defaults.timeout_seconds.get(),
-            false,
-        ),
+        ("resume_session = false", 8, 3600, false),
     ] {
         let manifest = format!("{VALID}\n[recovery]\n{recovery}");
         let config = check_manifest(task_fixture.path(), &manifest).unwrap();
@@ -135,27 +128,17 @@ fn check_partial_recovery_keeps_defaults() {
 }
 
 #[test]
-fn check_unknown_agent() {
+fn load_unknown_agent() {
     let task_fixture = create_task_fixture();
-    let error = manifest_error(task_fixture.path(), "agent = 'other'\nworkspace.path = '.'");
-    assert_eq!(
-        error.to_string(),
-        "expected agent to be 'claude' or 'codex', got \"other\""
-    );
-}
-
-#[test]
-fn check_swap_without_memory() {
-    let task_fixture = create_task_fixture();
-    let error = manifest_error(
+    assert_parse_error(
         task_fixture.path(),
-        &format!("{VALID}\n[limits]\nswap_gib = 0"),
+        "agent = 'other'\nworkspace.path = '.'",
+        "unknown variant `other`, expected `claude` or `codex`",
     );
-    assert!(matches!(error, ConfigError::SwapWithoutMemory));
 }
 
 #[test]
-fn check_invalid_model_names() {
+fn load_invalid_model_names() {
     let task_fixture = create_task_fixture();
     for model in ["", "--help", "a b", r"a\u007f"] {
         let error = manifest_error(
@@ -167,7 +150,7 @@ fn check_invalid_model_names() {
 }
 
 #[test]
-fn check_invalid_effort_names() {
+fn load_invalid_effort_names() {
     let task_fixture = create_task_fixture();
     for effort in ["", "High", "a b", "--help"] {
         let error = manifest_error(
@@ -179,7 +162,7 @@ fn check_invalid_effort_names() {
 }
 
 #[test]
-fn check_invalid_reference_names() {
+fn load_invalid_reference_names() {
     let task_fixture = create_task_fixture();
     for name in ["", "../project", "a,b", "docs/x"] {
         let error = manifest_error(
@@ -194,7 +177,7 @@ fn check_invalid_reference_names() {
 }
 
 #[test]
-fn check_invalid_reference_paths() {
+fn load_invalid_reference_paths() {
     let task_fixture = create_task_fixture();
     let task_dir = task_fixture.path();
     for (path, expected) in [
@@ -211,9 +194,9 @@ fn check_invalid_reference_paths() {
 }
 
 #[test]
-fn check_reference_on_guest_system_path() {
+fn load_reference_on_guest_system_path() {
     let task_fixture = create_task_fixture();
-    for path in ["/etc", "/usr/share", "/var/tmp"] {
+    for path in ["/", "/etc", "/usr/share", "/var/tmp"] {
         let error = manifest_error(
             task_fixture.path(),
             &format!("{VALID}\nreferences.tools = {{ path = '{path}', host_path = true }}"),
@@ -227,7 +210,25 @@ fn check_reference_on_guest_system_path() {
 }
 
 #[test]
-fn check_malformed_reference() {
+fn validate_guest_path_reserves_mounts_and_their_children() {
+    for path in ["/workspace", "/workspace/out", "/data", "/data/control"] {
+        let error = validate_guest_path("tools", Path::new(path)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("reference \"tools\" at {path} would hide a guest system directory"),
+            "{path}"
+        );
+    }
+    for path in ["/workspaces", "/dataset"] {
+        assert!(
+            validate_guest_path("tools", Path::new(path)).is_ok(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn load_malformed_reference() {
     let task_fixture = create_task_fixture();
     for reference in [
         "{ path = 'project', hostpath = true }",
@@ -237,14 +238,14 @@ fn check_malformed_reference() {
     ] {
         assert_parse_error(
             task_fixture.path(),
-            &format!("agent = 'claude'\nworkspace.references.docs = {reference}"),
+            &format!("{VALID}\nreferences.docs = {reference}"),
             "a path or a table with path and host_path",
         );
     }
 }
 
 #[test]
-fn check_reference_host_path_option() {
+fn load_reference_host_path_option() {
     let task_fixture = create_task_fixture();
     for (reference, host_path) in [
         ("'/etc'", false),
@@ -252,7 +253,7 @@ fn check_reference_host_path_option() {
         ("{ path = 'project', host_path = false }", false),
         ("{ path = 'project', host_path = true }", true),
     ] {
-        let manifest = format!("agent = 'claude'\nworkspace.references.docs = {reference}");
+        let manifest = format!("{VALID}\nreferences.docs = {reference}");
         let config = check_manifest(task_fixture.path(), &manifest).unwrap();
         assert_eq!(
             config.workspace.references[0].host_path, host_path,
@@ -262,43 +263,29 @@ fn check_reference_host_path_option() {
 }
 
 #[test]
-fn check_relative_workspace_path() {
-    let task_fixture = create_task_fixture();
-    let task_dir = task_fixture.path();
-    assert_eq!(
-        check_manifest(task_dir, VALID)
-            .unwrap()
-            .workspace
-            .directory
-            .unwrap(),
-        task_dir.join("project")
-    );
+fn load_resolves_relative_and_absolute_workspace_paths() {
+    let task = create_task_fixture();
+    let project = task.path().join("project");
+    let absolute = VALID.replace("project", project.to_str().unwrap());
+    for manifest in [VALID, &absolute] {
+        let config = check_manifest(task.path(), manifest).unwrap();
+        assert_eq!(
+            config.workspace.directory.as_ref(),
+            Some(&project),
+            "{manifest}"
+        );
+    }
 }
 
 #[test]
-fn check_absolute_workspace_path() {
-    let task_fixture = create_task_fixture();
-    let project = task_fixture.path().join("project");
-    let absolute = format!("agent = 'claude'\nworkspace.path = '{}'", project.display());
-    assert_eq!(
-        check_manifest(task_fixture.path(), &absolute)
-            .unwrap()
-            .workspace
-            .directory
-            .unwrap(),
-        project
-    );
-}
-
-#[test]
-fn check_empty_workspace_path() {
+fn load_empty_workspace_path() {
     let task_fixture = create_task_fixture();
     let error = manifest_error(task_fixture.path(), "agent = 'codex'\nworkspace.path = ''");
     assert!(matches!(error, ConfigError::EmptyPath));
 }
 
 #[test]
-fn check_workspace_is_not_a_directory() {
+fn load_workspace_is_not_a_directory() {
     let task_fixture = create_task_fixture();
     let task_dir = task_fixture.path();
     for path in ["absent", "PROMPT.md"] {
@@ -311,7 +298,7 @@ fn check_workspace_is_not_a_directory() {
 }
 
 #[test]
-fn check_missing_prompt() {
+fn load_missing_prompt() {
     let task_fixture = create_task_fixture();
     let prompt = task_fixture.path().join("PROMPT.md");
     fs::remove_file(&prompt).unwrap();
@@ -321,7 +308,7 @@ fn check_missing_prompt() {
 }
 
 #[test]
-fn check_prompt_is_a_directory() {
+fn load_prompt_is_a_directory() {
     let task_fixture = create_task_fixture();
     let prompt = task_fixture.path().join("PROMPT.md");
     fs::remove_file(&prompt).unwrap();
@@ -332,14 +319,14 @@ fn check_prompt_is_a_directory() {
 }
 
 #[test]
-fn check_output_inside_workspace() {
+fn load_output_inside_workspace() {
     let task_fixture = create_task_fixture();
     let error = manifest_error(task_fixture.path(), &VALID.replace("project", "."));
     assert!(matches!(error, ConfigError::Output));
 }
 
 #[test]
-fn check_output_is_symlink() {
+fn load_output_is_symlink() {
     let task_fixture = create_task_fixture();
     symlink("project", task_fixture.path().join("out")).unwrap();
     assert!(matches!(
@@ -349,7 +336,7 @@ fn check_output_is_symlink() {
 }
 
 #[test]
-fn check_output_is_file() {
+fn load_output_is_file() {
     let task_fixture = create_task_fixture();
     fs::write(task_fixture.path().join("out"), "").unwrap();
     assert!(matches!(
@@ -359,7 +346,7 @@ fn check_output_is_file() {
 }
 
 #[test]
-fn check_reference_inside_output() {
+fn load_reference_inside_output() {
     let task_fixture = create_task_fixture();
     fs::create_dir_all(task_fixture.path().join("out/docs")).unwrap();
     let error = manifest_error(
@@ -370,7 +357,7 @@ fn check_reference_inside_output() {
 }
 
 #[test]
-fn check_prompt_symlink_into_output() {
+fn load_prompt_symlink_into_output() {
     let task_fixture = create_task_fixture();
     let prompt = task_fixture.path().join("PROMPT.md");
     fs::create_dir(task_fixture.path().join("out")).unwrap();

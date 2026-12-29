@@ -1,0 +1,11 @@
+{
+  "loggedIn": false,
+  "authMethod": "none",
+  "apiProvider": "firstParty",
+  "analyticsDisabled": false,
+  "projectsDirectory": "/var/lib/agentbox/auth/.claude/projects",
+  "configDirectory": "/var/lib/agentbox/auth/.claude",
+  "loginExpiresAt": null,
+  "consoleProfileSignInOffered": true,
+  "consoleProfileSignInFirst": true
+}

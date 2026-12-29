@@ -1,22 +1,25 @@
 //! Supervise agent turns and recovery inside the task VM.
 
 use self::checkpoint::Checkpoint;
+use self::events::{Outcome, SupervisorEvent};
 use crate::agent::Agent;
-use std::env;
-use std::ffi::OsString;
-use std::fs::{self, File};
+use fs_err::{self as fs, File};
+use serde::Deserialize;
 use std::io::{self, Write};
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::NonZeroU16;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 mod checkpoint;
-mod events;
+pub mod events;
 mod process;
-pub use events::{LogEvent, Outcome, SupervisorEvent};
 
+/// The supervisor exhausted the turn budget without finishing.
+pub const INCOMPLETE: u8 = 75;
+/// The agent needs a new subscription sign-in.
+pub const LOGIN_REQUIRED: u8 = 77;
 /// Hidden CLI entry point the sandbox uses to start the supervisor.
 pub const SUPERVISE_COMMAND: &str = "__supervise";
 /// File the agent writes in its output directory when the task is finished.
@@ -25,45 +28,40 @@ pub const DONE: &str = "DONE";
 /// Failures that prevent the supervisor from returning a task exit status.
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerError {
-    /// The guest invocation supplied invalid or incomplete supervisor settings.
-    #[error("invalid recovery arguments")]
-    Arguments,
+    #[error("missing AGENTBOX_OUT")]
+    MissingOutput,
     /// A run file, provider process or output stream failed.
     #[error("recovery failed: {0}")]
     Io(#[from] io::Error),
 }
 
-/// Settings and clock for one invocation of the guest supervisor.
-struct Runner {
-    /// Provider CLI that runs each turn.
-    agent: Agent,
-    /// Provider flags used when starting a fresh conversation.
-    args: Vec<String>,
-    /// Optional provider model override.
-    model: Option<String>,
-    /// Optional provider reasoning effort override.
-    effort: Option<String>,
-    /// Guest prompt file opened as stdin for each turn.
-    prompt: PathBuf,
-    /// Guest path for task artifacts and progress markers.
-    output_dir: PathBuf,
-    /// Turns in a row without a progress update before the supervisor stops.
-    attempts: NonZeroU16,
-    /// Wall-clock limit applied to each provider process group.
-    timeout: Duration,
-    /// Whether the next turn may reuse a saved conversation.
-    mode: SessionMode,
-    /// Clock returning Unix seconds for retry and quota deadlines.
-    now: fn() -> u64,
+/// The auth method reported by Claude's status command.
+#[derive(Deserialize)]
+struct AuthStatus {
+    #[serde(rename = "authMethod")]
+    method: String,
 }
 
-/// How recovery turns handle a recorded session.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SessionMode {
-    /// Start a new conversation on each turn.
-    Fresh,
-    /// Continue the recorded conversation when available.
-    Resume,
+/// Settings and clock for one invocation of the guest supervisor.
+pub struct Runner {
+    /// Provider CLI that runs each turn.
+    pub agent: Agent,
+    /// Optional provider model override.
+    pub model: Option<String>,
+    /// Optional provider reasoning effort override.
+    pub effort: Option<String>,
+    /// Guest prompt file opened as stdin for each turn.
+    pub prompt: PathBuf,
+    /// Guest path for task artifacts and progress markers.
+    pub output_dir: PathBuf,
+    /// Turns in a row without a progress update before the supervisor stops.
+    pub attempts: NonZeroU16,
+    /// Wall-clock limit applied to each provider process group.
+    pub timeout: Duration,
+    /// Whether the next turn may reuse a saved conversation.
+    pub resume_session: bool,
+    /// Clock returning Unix seconds for retry and quota deadlines.
+    pub now: fn() -> u64,
 }
 
 /// Retry state for consecutive failures or short turns without progress.
@@ -75,87 +73,25 @@ struct Backoff {
     fast_turns: u16,
 }
 
-/// Run the guest supervisor after workspace initialization.
-///
-/// # Errors
-///
-/// Returns an error for invalid settings or a run setup or I/O failure.
-///
-/// # Panics
-///
-/// Panics if a provider worker panics or a piped stream is missing.
-pub fn supervise(args: &[OsString]) -> Result<u8, RunnerError> {
-    let runner = Runner::from_environment(args)?;
-    Ok(runner.run_turns(
-        || Command::new(runner.agent.name()),
-        |delay| thread::sleep(Duration::from_secs(delay)),
-        io::stdout(),
-        io::stderr(),
-    )?)
-}
-
 impl Runner {
-    /// Read the supervisor settings from the internal command and guest
-    /// environment.
-    ///
-    /// # Errors
-    ///
-    /// Rejects invalid arguments, missing required environment variables
-    /// or an agent home that cannot be created.
-    fn from_environment(args: &[OsString]) -> Result<Self, RunnerError> {
-        let decoded_args = args
-            .iter()
-            .map(|arg| arg.to_str().ok_or(RunnerError::Arguments))
-            .collect::<Result<Vec<_>, _>>()?;
-        // The fixed prefix belongs to Agentbox. Forward the remaining flags to
-        // the provider when starting a fresh turn.
-        let [
-            attempt_limit,
-            turn_timeout,
-            session_mode,
-            prompt_path,
-            provider,
-            provider_flags @ ..,
-        ] = decoded_args.as_slice()
-        else {
-            return Err(RunnerError::Arguments);
-        };
-        let agent = Agent::parse(provider).ok_or(RunnerError::Arguments)?;
-        let mode = SessionMode::parse(session_mode).ok_or(RunnerError::Arguments)?;
-        let attempts = attempt_limit.parse().map_err(|_| RunnerError::Arguments)?;
-        let seconds: NonZeroU32 = turn_timeout.parse().map_err(|_| RunnerError::Arguments)?;
-        let output_dir = env::var_os("AGENTBOX_OUT").ok_or(RunnerError::Arguments)?;
-        fs::create_dir_all(env::var_os("HOME").ok_or(RunnerError::Arguments)?)?;
-        Ok(Self {
-            agent,
-            args: provider_flags
-                .iter()
-                .map(|flag| String::from(*flag))
-                .collect(),
-            model: env::var("AGENTBOX_MODEL")
-                .ok()
-                .filter(|model| !model.is_empty()),
-            effort: env::var("AGENTBOX_EFFORT")
-                .ok()
-                .filter(|effort| !effort.is_empty()),
-            prompt: prompt_path.into(),
-            output_dir: output_dir.into(),
-            attempts,
-            timeout: Duration::from_secs(seconds.get().into()),
-            mode,
-            now: || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
-        })
+    /// Run the guest supervisor after workspace initialization.
+    pub fn supervise(&self) -> Result<u8, RunnerError> {
+        if self.done() {
+            return Ok(0);
+        }
+        if matches!(self.agent, Agent::Claude) && !claude_signed_in() {
+            return Ok(login_required(io::stdout().lock())?);
+        }
+        Ok(self.run_turns(
+            || self.agent.command(),
+            |delay| thread::sleep(Duration::from_secs(delay)),
+            io::stdout(),
+            io::stderr(),
+        )?)
     }
 
     /// Run turns until DONE, a login failure or `attempts` turns in a row
     /// without a PROGRESS.md update.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for inaccessible run files, output or agent processes.
-    ///
-    /// # Panics
-    ///
     /// Panics if a provider worker panics or a piped stream is missing.
     fn run_turns(
         &self,
@@ -165,7 +101,6 @@ impl Runner {
         mut errors: impl Write + Send,
     ) -> io::Result<u8> {
         let provider_name = self.agent.name();
-        let done = self.output_dir.join(DONE);
         let progress = self.output_dir.join("PROGRESS.md");
         let progress_modified_at = || {
             progress
@@ -174,7 +109,7 @@ impl Runner {
                 .ok()
         };
         fs::create_dir_all(&self.output_dir)?;
-        // Store the checkpoint beside out in the workspace volume. Fresh
+        // Store the checkpoint beside out on the task disk. Fresh
         // sessions still honor a saved quota reset.
         let mut checkpoint = Checkpoint::load(
             self.output_dir
@@ -183,18 +118,19 @@ impl Runner {
         let mut backoff = Backoff::default();
         let mut turn = 1;
         loop {
-            if done.is_file() {
+            if self.done() {
                 return Ok(0);
             }
             checkpoint.wait_for_reset((self.now)(), &mut sleep, &mut output)?;
+            if self.done() {
+                return Ok(0);
+            }
             let progress_before_turn = progress_modified_at();
             let turn_started_at = Instant::now();
-            SupervisorEvent {
-                agentbox: "running",
-                agent: Some(provider_name),
-                turn: Some(turn),
-                turns: Some(self.attempts.get()),
-                ..SupervisorEvent::default()
+            SupervisorEvent::Running {
+                agent: self.agent,
+                turn,
+                turns: self.attempts.get(),
             }
             .write(&mut output)?;
             let mut provider_command = self.configure_turn_command(launch(), &checkpoint)?;
@@ -212,62 +148,46 @@ impl Runner {
             let last = !progressed && turn == self.attempts.get();
             let failed = matches!(outcome, Outcome::Failed | Outcome::TimedOut);
             if failed {
-                let reason = if outcome == Outcome::TimedOut {
-                    "turn_timeout"
+                if outcome == Outcome::TimedOut {
+                    SupervisorEvent::TurnTimeout { turn }
                 } else {
-                    "turn_failed"
-                };
-                SupervisorEvent {
-                    agentbox: reason,
-                    turn: Some(turn),
-                    ..SupervisorEvent::default()
+                    SupervisorEvent::TurnFailed { turn }
                 }
                 .write(&mut output)?;
             }
             match outcome {
-                Outcome::Login => {
-                    SupervisorEvent {
-                        agentbox: "login_required",
-                        ..SupervisorEvent::default()
-                    }
-                    .write(&mut output)?;
-                    return Ok(77);
-                }
+                Outcome::Login => return login_required(&mut output),
                 Outcome::Limited(until) => {
                     // A quota rejection delays the current turn without
                     // spending a retry.
                     checkpoint.set_reset(Some(until))?;
                     continue;
                 }
-                Outcome::Success if done.is_file() => {
-                    SupervisorEvent {
-                        agentbox: "done",
-                        ..SupervisorEvent::default()
-                    }
-                    .write(&mut output)?;
+                Outcome::Success if self.done() => {
+                    SupervisorEvent::Done.write(&mut output)?;
                     return Ok(0);
                 }
-                Outcome::Success if last => return Ok(75),
+                Outcome::Success if last => return Ok(INCOMPLETE),
                 Outcome::Failed | Outcome::TimedOut if last => return Ok(1),
                 Outcome::Success | Outcome::Failed | Outcome::TimedOut => {}
             }
-            let (phase, delay) = backoff.next_delay(failed, turn_started_at.elapsed(), !progressed);
-            SupervisorEvent {
-                agentbox: phase,
-                until: Some((self.now)() + delay),
-                ..SupervisorEvent::default()
-            }
-            .write(&mut output)?;
+            let (event, delay) =
+                backoff.next_delay(failed, turn_started_at.elapsed(), !progressed, (self.now)());
+            event.write(&mut output)?;
             sleep(delay);
             turn = if progressed { 1 } else { turn + 1 };
         }
     }
 
+    /// Only a regular DONE file counts, just as on the host.
+    fn done(&self) -> bool {
+        self.output_dir
+            .join(DONE)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    }
+
     /// Apply session, provider and prompt settings to the next turn.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the prompt cannot be opened.
     fn configure_turn_command(
         &self,
         mut provider_command: Command,
@@ -275,13 +195,12 @@ impl Runner {
     ) -> io::Result<Command> {
         provider_command.env("AGENTBOX_OUT", &self.output_dir);
         self.agent.apply_environment_note(&mut provider_command);
-        match (self.mode, checkpoint.session_id()) {
-            (SessionMode::Resume, Some(session_id)) => {
-                self.agent.resume(&mut provider_command, session_id);
-            }
-            _ => {
-                provider_command.args(&self.args);
-            }
+        if self.resume_session
+            && let Some(session_id) = checkpoint.session_id()
+        {
+            self.agent.resume(&mut provider_command, session_id);
+        } else {
+            provider_command.args(self.agent.start_args());
         }
         if let Some(model) = &self.model {
             provider_command.arg(format!("--model={model}"));
@@ -289,26 +208,35 @@ impl Runner {
         if let Some(effort) = &self.effort {
             self.agent.apply_effort(&mut provider_command, effort);
         }
-        provider_command.stdin(File::open(&self.prompt)?);
+        provider_command.stdin(File::open(&self.prompt)?.into_file());
         Ok(provider_command)
     }
 }
 
-impl SessionMode {
-    /// Read the session mode passed by the guest entry point.
-    fn parse(value: &str) -> Option<Self> {
-        [Self::Fresh, Self::Resume]
-            .into_iter()
-            .find(|mode| mode.as_str() == value)
-    }
-
-    /// Encode the session mode for the internal guest command.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Fresh => "fresh",
-            Self::Resume => "resume",
+/// The subscription report decides login even if Claude exits nonzero.
+/// Run outside the project so local configuration cannot affect sign-in.
+fn claude_signed_in() -> bool {
+    let result = Agent::Claude
+        .command()
+        .args(["auth", "status", "--json"])
+        .current_dir("/tmp")
+        .env("PWD", "/tmp")
+        .stderr(Stdio::inherit())
+        .output();
+    let report = match result {
+        Ok(output) => output.stdout,
+        Err(error) => {
+            log::warn!("cannot run claude auth status: {error}");
+            return false;
         }
-    }
+    };
+    serde_json::from_slice::<AuthStatus>(&report).is_ok_and(|status| status.method == "claude.ai")
+}
+
+/// Report an expired subscription. Fails if the event cannot be written.
+fn login_required(output: impl Write) -> io::Result<u8> {
+    SupervisorEvent::LoginRequired.write(output)?;
+    Ok(LOGIN_REQUIRED)
 }
 
 impl Backoff {
@@ -321,7 +249,8 @@ impl Backoff {
         failed: bool,
         elapsed: Duration,
         unchanged: bool,
-    ) -> (&'static str, u64) {
+        now: u64,
+    ) -> (SupervisorEvent, u64) {
         // Double the delay on consecutive failures, within these bounds.
         const FIRST: u64 = 60;
         const MAX: u64 = 1800;
@@ -335,7 +264,12 @@ impl Backoff {
             // failures.
             let previous = if unchanged { self.error_delay } else { 0 };
             self.error_delay = (previous * 2).clamp(FIRST, MAX);
-            return ("retry", self.error_delay);
+            return (
+                SupervisorEvent::Retry {
+                    until: now + self.error_delay,
+                },
+                self.error_delay,
+            );
         }
         self.error_delay = 0;
         self.fast_turns = if elapsed < Self::FAST && unchanged {
@@ -344,9 +278,9 @@ impl Backoff {
             0
         };
         if self.fast_turns >= FAST_LIMIT {
-            ("stalled", MAX)
+            (SupervisorEvent::Stalled { until: now + MAX }, MAX)
         } else {
-            ("continuing", PAUSE)
+            (SupervisorEvent::Continuing { until: now + PAUSE }, PAUSE)
         }
     }
 }

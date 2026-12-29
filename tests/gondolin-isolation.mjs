@@ -1,4 +1,4 @@
-// Manual boundary check for Gondolin 0.14.0 with QEMU/KVM installed.
+// The signed_out test runs this Gondolin 0.14.0 check in CI and locally.
 // Pass the Agentbox binary, Gondolin's dist/src/index.js and a local image.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -9,6 +9,8 @@ import { join, resolve } from 'node:path';
 
 const [binary, sdk, image] = process.argv.slice(2);
 assert.ok(binary && sdk && image, 'Pass the Agentbox binary, SDK and local image paths');
+// Allow time for VM boot and shutdown without waiting indefinitely for EOF.
+const OPEN_STDIN_TIMEOUT_MS = 120_000;
 
 const fixture = await mkdtemp(join(tmpdir(), 'agentbox-gondolin-'));
 let hostRequests = 0;
@@ -29,8 +31,11 @@ try {
   await writeFile(join(fixture, 'plain/reference'), 'plain input');
   await writeFile(join(fixture, 'private/credential'), 'unshared credential');
   await writeFile(join(fixture, 'PROMPT.md'), 'Fixture task');
-  await writeFile(join(fixture, 'run.toml'), `
-agent = "codex"
+  const manifest = `agent = "codex"
+[gondolin]
+sdk = ${JSON.stringify(resolve(sdk))}
+image = ${JSON.stringify(resolve(image))}`;
+  await writeFile(join(fixture, 'run.toml'), `${manifest}
 [workspace]
 path = "project"
 mode = "host"
@@ -39,7 +44,7 @@ input = { path = "input", host_path = true }
 plain = "plain"
 `);
   await writeFile(join(fixture, 'copy/PROMPT.md'), 'Fixture task');
-  await writeFile(join(fixture, 'copy/run.toml'), 'agent = "codex"\nworkspace.path = "../input"\n');
+  await writeFile(join(fixture, 'copy/run.toml'), `${manifest}\n[workspace]\npath = "../input"\n`);
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -48,6 +53,9 @@ plain = "plain"
   const { port } = server.address();
   const response = await fetch(`http://127.0.0.1:${port}`);
   assert.equal(await response.text(), 'synthetic host credential service');
+
+  // Keep the write end open until exec exits on its own.
+  assert.equal(await run(fixture, 'exit 0', [], 'pipe'), 0);
 
   assert.equal(await run(fixture, `
       set -eu
@@ -66,6 +74,7 @@ plain = "plain"
       test ! -e .git/config
       test ! -e .git/hooks/pre-commit
       if (echo changed > .git/config) 2>/dev/null; then exit 11; fi
+      perl -e 'exit(rename(".git", "moved") ? 18 : 0)'
       echo guest-output > "$AGENTBOX_OUT/result"
       echo guest-ref > .git/refs/fixture
       if wget -q -T 5 -O /dev/null http://192.168.127.1:${port}/; then exit 12; fi
@@ -81,6 +90,7 @@ plain = "plain"
     `, ['--persist']), 23);
   assert.equal(await run(join(fixture, 'copy'), `
       set -eu
+      test -d /proc/fs/jbd2/vda-8
       test "$(cat reference)" = changed
       echo persistent-copy > "$AGENTBOX_OUT/result"
     `, ['--persist']), 0);
@@ -98,9 +108,9 @@ plain = "plain"
   await rm(fixture, { recursive: true, force: true });
 }
 
-async function run(task, command, options = []) {
+async function run(task, command, options = [], stdin = 'ignore') {
   const child = spawn(resolve(binary), [
-    'exec', '--sdk', resolve(sdk), '--image', resolve(image), ...options, task, '--', '/bin/sh', '-c', command,
+    'exec', ...options, task, '--', '/bin/sh', '-c', command,
   ], {
     env: {
       ...process.env,
@@ -108,10 +118,20 @@ async function run(task, command, options = []) {
       AWS_ACCESS_KEY_ID: 'fixture key',
       SSH_AUTH_SOCK: join(fixture, 'private/credential'),
     },
-    stdio: ['ignore', 'inherit', 'inherit'],
+    stdio: [stdin, 'inherit', 'inherit'],
   });
+  let timeout;
   return new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('exit', resolve);
+    if (child.stdin) {
+      timeout = setTimeout(() => {
+        child.kill('SIGTERM');
+        reject(new Error('agentbox exec timed out with stdin open'));
+      }, OPEN_STDIN_TIMEOUT_MS);
+    }
+  }).finally(() => {
+    clearTimeout(timeout);
+    child.stdin?.destroy();
   });
 }

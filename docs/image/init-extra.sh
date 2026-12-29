@@ -4,8 +4,11 @@
 # The image's kmod cannot read the gzip-compressed modules of Gondolin's Alpine
 # kernel. Decompress them once; the change persists on the task disk.
 if [ -n "$(find /lib/modules -name '*.ko.gz' -print -quit 2>/dev/null)" ]; then
-  find /lib/modules -name '*.ko.gz' -exec gunzip -f {} +
+  # Keep the originals until a stop can no longer leave partial modules.
+  find /lib/modules -name '*.ko.gz' -exec gunzip -kf {} +
   depmod -a
+  sync
+  find /lib/modules -name '*.ko.gz' -delete
 fi
 
 # dockerd needs the cgroup filesystem.

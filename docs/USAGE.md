@@ -1,373 +1,505 @@
 # Using Agentbox
 
-A task is a folder with two files: `PROMPT.md` says what the agent should do,
-and `run.toml` sets up its VM. You start the task, the agent works in the
-background, and its results appear in the task's `out/` folder. The task ends
-when the agent writes `out/DONE`.
+## Set up
 
-## Set up once
+To run Agentbox, you need an x86-64 Linux machine with read and write
+access to `/dev/kvm` and a Claude or ChatGPT subscription. Agentbox does not
+support API keys.
 
-You need Linux with access to `/dev/kvm`, since every task runs in a VM, plus
-Rust, Node.js, Docker and QEMU with `qemu-img`.
-
-1. Install Agentbox from its checkout:
-
-   ```sh
-   cargo install --locked --path .
-   ```
-
-2. In a tools folder, such as `~/agentbox-tools`, install the VM runtime:
-
-   ```sh
-   npm install @earendil-works/gondolin@0.14.0
-   ```
-
-3. Build the guest image, the VM's operating system. From the Agentbox
-   checkout, with `npx` from the tools folder:
-
-   ```sh
-   docker build -t agentbox-guest docs/image
-   npx gondolin build --config docs/image/build.json --output ~/agentbox-guest
-   ```
-
-The image is Ubuntu 26.04 with Claude Code, Codex and common development tools.
-Building it also needs `lz4` and `mkfs.ext4`. See
-[The guest image](#the-guest-image) for what's inside.
-
-## Run your first task
-
-1. Copy the [example task](example/) to a new folder named for the task, such
-   as `security-scan`.
-
-2. In `security-scan/run.toml`, set at least:
-
-   ```toml
-   agent = "claude"                # or "codex"
-
-   [gondolin]
-   sdk = "~/agentbox-tools/node_modules/@earendil-works/gondolin/dist/src/index.js"
-   image = "~/agentbox-guest"
-
-   [workspace]
-   path = "~/src/payment-service"  # omit to start with an empty folder
-   ```
-
-3. In `security-scan/PROMPT.md`, describe the task and say when it's done:
-
-   ```markdown
-   Audit this service for security bugs, starting with authentication and
-   payment handling. Confirm each finding with a test, and write the findings
-   to `$AGENTBOX_OUT/REPORT.md`. When you're done, create `$AGENTBOX_OUT/DONE`.
-   ```
-
-4. Check the task, sign in to your subscription, and start:
-
-   ```sh
-   agentbox check ./security-scan
-   agentbox login ./security-scan
-   agentbox start ./security-scan
-   ```
-
-`start` returns right away, and the agent works in the background. By default
-it works on a private copy of your project, so your files stay unchanged.
-
-## While it runs
-
-Follow the task with any of these:
+Install Node.js 22.19 or newer with npm, Docker, QEMU with `qemu-img`,
+e2fsprogs and lz4. Then install the Gondolin runtime that starts the VM.
 
 ```sh
-agentbox logs --follow ./security-scan   # the agent's output as it happens
-agentbox health ./security-scan          # status and blockers, --json too
-agentbox dashboard                       # every task at http://127.0.0.1:8765
+mkdir -p ~/agentbox-tools
+npm install --prefix ~/agentbox-tools @earendil-works/gondolin@0.14.0
 ```
 
-`health` shows the task's phase: `running`, `done`, `stopped`,
-`login-required` or `exited`. It also shows the latest activity, when the next
-turn starts, and anything the agent wrote to `out/BLOCKERS.md`.
+### Download a release
 
-The dashboard shows each task as a header card, then alerts, then the
-agent's work beside a sidebar of meters. The header card holds:
-
-- its name, phase and when the agent last wrote output
-- what the agent is doing in words. While it waits, the dashboard shows when
-  the next turn starts and, for a usage limit, how much of the limit is used.
-  Before a retry, and once the task has exited, it shows why the last turn
-  failed. An exited task also shows the sandbox's last message, such as a VM
-  failure. A task that is not running shows the command that continues it.
-- tiles for when the run started, the turn out of the turns allowed, how long
-  the current session has run, and when `out/PROGRESS.md` last changed
-- its folder, project, effort, and the models its lead agent and subagents
-  use, as the log names them
-
-Alerts follow for a blocker, the last allowed turn, and subagents that failed
-in the current session.
-
-The work column holds:
-
-- the last 3 lines of `out/PROGRESS.md` as a timeline, with every earlier line
-  expandable. A line that starts with an RFC 3339 time, such as
-  `2026-12-24T08:42:12Z unit 14 started`, shows that time in its own column.
-  A file over 1 MiB shows only its last 1 MiB.
-- running subagents and background commands, with each subagent's model, what
-  it is doing and how long it has run. Once the task stops, ones it never
-  finished are listed as left unfinished.
-- collapsed, the last 5 subagents and commands that finished, with how long
-  they ran and why any failed
-- collapsed, the last 10 tool calls, with who made them and when, and the
-  output of any that failed. Repeated calls are merged into one row. Calls
-  older than 10 minutes are greyed out.
-
-Long commands show their first line and expand to the whole command.
-
-The sidebar holds:
-
-- how much of each usage limit is used and when it resets, in amber from 75%
-  and red from 90%. A limit past its reset shows as reset until the provider
-  reports it again.
-- while the task runs, the VM's host CPU and memory use, and how much its disk
-  image holds and grew over the last hour, measured while the dashboard is
-  open
-
-The page refreshes every 3 seconds and keeps expanded parts open. It shows
-times in the time zone of the machine that runs `agentbox dashboard`, from
-`TZ` or `/etc/localtime`, and names that zone at the bottom. It says when it
-cannot reach the dashboard.
-
-Stop and continue a task at any time:
+Choose a tag from the
+[release page](https://github.com/NishantBansal2003/agentbox/releases).
+Use a recent GitHub CLI (`gh`) with `gh attestation verify` and sign in
+with `gh auth login` if needed. From an empty folder, download the archive
+and checksum for that tag.
 
 ```sh
-agentbox stop ./security-scan
-agentbox resume ./security-scan
+tag=v0.1.0-rc.1
+folder="agentbox-$tag-x86_64-linux"
+archive="$folder.tar.gz"
+gh release download "$tag" --repo NishantBansal2003/agentbox \
+  --pattern "$archive" --pattern SHA256SUMS
+sha256sum -c SHA256SUMS
+gh attestation verify "$archive" --repo NishantBansal2003/agentbox
 ```
 
-`stop` keeps everything. `resume` picks up where the agent left off, with the
-memory, CPU and disk sizes now under `[limits]` in `run.toml`. Other settings
-keep the values the task started with. A finished task can't be resumed.
+The checksum detects a corrupted download. The attestation verifies
+that the archive came from a workflow in the Agentbox repository. Only
+continue if both checks pass. In the same shell, unpack the release and
+install the binary. Keep the folder for the guest image build.
 
-When the task ends, read its results in `security-scan/out/`.
+```sh
+tar -xzf "$archive"
+cd "$folder"
+install -Dm755 agentbox "$HOME/.local/bin/agentbox"
+export PATH="$HOME/.local/bin:$PATH"
+```
 
-## Choose what the agent can access
+Add the `export` line to your shell profile if `~/.local/bin` isn't already
+on your `PATH` in new shells.
 
-The agent can install and run anything inside its VM without asking. Outside
-the VM, it reaches only what you share.
+### Build from source instead
 
-### Your project
+If you prefer to build from a checkout, install stable Rust and make sure
+`~/.cargo/bin` is on your `PATH`. Run this from the root of the checkout.
 
-`workspace.mode` decides what happens to the agent's edits:
+```sh
+cargo install --locked --path .
+```
 
-- `"copy"` (default): the agent works on a private copy. Its edits stay in the
-  VM, and you get its results through `out/`.
-- `"host"`: the agent works in your checkout. Its edits and commits appear in
-  your folder as it works. Use this to have the agent build from a plan, for
-  example, and review its commits.
+## Build or update the guest image
 
-For host mode, use a dedicated, standalone Git checkout, not a worktree.
-Agentbox hides the checkout's `.git/config` and `.git/hooks`. The agent's
-commits are unsigned, by `Agentbox <agentbox@localhost>`.
+Build the image once before your first task. You can reuse it for other
+tasks, each of which gets its own disk and subscription sign-in.
 
-### Extra folders
+**Before you replace an existing image, finish and [clean up](#clean-up)
+every task that uses it**, including any you signed in to but never started.
+If you boot an old disk with a new kernel, Docker can break because the
+kernel modules no longer match.
 
-To give the agent more to read, such as a plan, docs or other code, list
-folders as references. They're read-only:
+From the unpacked release folder or the root of the checkout, build an
+Ubuntu 26.04 image with both agents, Docker and development tools.
+The second command turns it into the guest image you'll name in `run.toml`.
+It uses your home folder for several GB of
+temporary files because `/tmp` may be too small.
+
+```sh
+docker build -t agentbox-guest docs/image
+TMPDIR=$HOME npx --prefix ~/agentbox-tools gondolin build --config docs/image/build.json --output ~/agentbox-guest
+```
+
+Even with `--output`, each build leaves about 5 GB in
+`~/.cache/gondolin/images`. Agentbox uses `~/agentbox-guest`, so you can
+reclaim that space. Check what else you keep in the cache first. The
+following command asks for confirmation, then removes **every untagged
+Gondolin image**, including images for other projects. It leaves
+`~/agentbox-guest` in place.
+
+```sh
+npx --prefix ~/agentbox-tools gondolin image rm --untagged
+```
+
+If you build a [custom image][image], include your agent's CLI, a shell,
+Git, trusted CA certificates and `resize2fs`. Every VM runs a copy of the
+Agentbox binary from your host, so the guest must allow execution from
+shared folders and have a compatible CPU architecture. The release binary
+is statically linked. If you build a dynamically linked binary, the guest
+also needs a compatible program loader and libraries, including glibc for
+a glibc build.
+
+## Build a feature from a spec
+
+Suppose you want to add SHRINCS, a post-quantum signature scheme for Bitcoin,
+to a Rust library. Its draft spec, [BIP 363][bip363], comes with slow but
+readable Python code, which gives an agent something to test its own version
+against. You want to let it work through the spec overnight and review the
+changes in the morning.
+
+Start with your own copy of the BIP. While it's a draft, you can fetch it
+from its pull request.
+
+```sh
+git clone --depth 1 https://github.com/bitcoin/bips ~/src/bips
+git -C ~/src/bips fetch --depth 1 origin pull/2407/head
+git -C ~/src/bips switch --detach FETCH_HEAD
+```
+
+If you don't have a library to extend, create one with
+`cargo new --lib ~/src/shrincs-rs`. Either way, commit your files before you
+start, so the patch contains only the agent's changes.
+
+By default, Agentbox copies the project to the task's disk. The agent can
+edit that copy without changing your checkout. The BIPs are shared as a
+read-only reference, so the agent can't change the spec or the code that
+checks its work.
+
+**Only run code you trust.** Agentbox keeps host credentials and sockets
+out of the VM, but it doesn't check shared files for secrets. Never share
+your home folder, keys or other secrets. Keep `~/.ssh`, `~/.aws`, `~/.gnupg`,
+`~/.config/gh`, `~/.claude`, `~/.codex` and any folder that contains them out
+of the project and references.
+
+Choose a place outside the project and all reference folders for your task.
+Create `build-shrincs/run.toml` there to tell Agentbox which agent, runtime,
+image, project and references to use. This example uses Claude Code. For
+Codex, change the first line of the file to `agent = "codex"`.
+
+```sh
+mkdir build-shrincs
+cat > build-shrincs/run.toml <<'EOF'
+agent = "claude"
+
+[gondolin]
+sdk = "~/agentbox-tools/node_modules/@earendil-works/gondolin/dist/src/index.js"
+image = "~/agentbox-guest"
+
+[workspace]
+path = "~/src/shrincs-rs"
+
+[workspace.references]
+bips = "~/src/bips"
+EOF
+```
+
+Since the edits stay on the private disk, ask for a patch you can apply
+later. In `PROMPT.md`, tell the agent to save it alongside the test results
+in `$AGENTBOX_OUT`. You'll find those files in `build-shrincs/out/` on your
+machine. Inside the VM, the BIPs are in `/refs/bips`.
+
+```sh
+cat > build-shrincs/PROMPT.md <<'EOF'
+Read /refs/bips/bip-0363.md and add SHRINCS signature verification to this
+Rust library, one section of the spec at a time. Record each finished
+section in $AGENTBOX_OUT/PROGRESS.md.
+
+Make test signatures with /refs/bips/bip-0363/impl/shrincs.py, the BIP's own
+Python code. Accept every valid signature and reject it after changing any
+single bit. Then fuzz the library for ten minutes to check that bad input
+never crashes it.
+
+If you need a decision from me, such as what the public API should look like,
+explain the options in $AGENTBOX_OUT/BLOCKERS.md and carry on with work that
+doesn't depend on it. Check that file for my answer at the start of each turn.
+
+Run the full test suite. Save the output in $AGENTBOX_OUT/tests.txt and
+explain how you tested each part of the spec in $AGENTBOX_OUT/report.md.
+Save all changes, including new files, as a unified diff with a/ and b/
+prefixes in $AGENTBOX_OUT/shrincs.patch. Create $AGENTBOX_OUT/DONE only
+when the tests pass and you've checked the saved files.
+EOF
+```
+
+## Check the task and boot the VM
+
+From the folder that contains `build-shrincs`, check the settings and paths.
+If you see `run configuration is valid`, try a real boot before signing in.
+The second command runs Python in a fresh VM and should print its version.
+
+```sh
+agentbox check build-shrincs
+agentbox exec build-shrincs -- python3 --version
+```
+
+## Sign in and start
+
+Follow the prompts to sign in. During login the VM has no access to your
+project, references, output or prompt. Once you start the task, **the
+agent can read the sign-in on its disk and everything you share**. The VM
+blocks access to host services but can reach public HTTP and HTTPS sites.
+Code running there could send your sign-in or files to any of them.
+
+```sh
+agentbox login build-shrincs
+agentbox start build-shrincs
+```
+
+## Watch the run
+
+`start` returns as soon as the background worker takes over. To see what
+the agent is doing, follow the log. Press Ctrl-C to stop following it
+without interrupting the task, then check the current phase.
+
+```sh
+agentbox logs --follow build-shrincs
+agentbox health build-shrincs
+```
+
+For scripts, use `agentbox health --json build-shrincs`. If the phase is
+anything other than `running` or `done`, see
+[When something goes wrong](#when-something-goes-wrong).
+
+To watch several tasks at once, run `agentbox dashboard` and open
+<http://127.0.0.1:8765>. You'll see progress, blockers, usage limits and VM
+activity. Use `agentbox dashboard build-shrincs` to focus on this task.
+Ctrl-C closes the dashboard and leaves the tasks running.
+
+## Review and apply the patch
+
+The `done` phase means the agent thinks it finished. Before you run any
+code it wrote, read the report and test output, then review the entire
+patch. Check which files it touches and compare the changes with the BIP.
+For example, look for the test that changes single bits and expects every
+signature to fail. Without it, a verifier that accepts everything would pass.
+
+```sh
+cat build-shrincs/out/report.md build-shrincs/out/tests.txt
+cat build-shrincs/out/shrincs.patch
+```
+
+If you approve the changes, use the `patch` utility on a clean checkout.
+The dry run checks that the patch still applies to your files. The `-p1`
+option strips the `a/` and `b/` prefixes you asked for in the prompt.
+
+```sh
+patch -d ~/src/shrincs-rs -p1 --dry-run < build-shrincs/out/shrincs.patch
+```
+
+Only if the dry run succeeds, apply the patch and rerun the test suite.
+
+```sh
+patch -d ~/src/shrincs-rs -p1 < build-shrincs/out/shrincs.patch
+cargo test --manifest-path ~/src/shrincs-rs/Cargo.toml
+```
+
+Passing tests don't prove that new cryptographic code is safe. Have someone
+who knows the scheme review it before real money depends on it.
+
+## Clean up
+
+**Cleanup is permanent.** Check `out/` yourself because the preview may
+omit files. Make sure it contains everything you need from the VM.
+You'll lose scratch files and any edits left in the private copy, and you
+won't be able to resume. Deleting a disk doesn't securely erase its data.
+
+Keep `.agentbox-gondolin/` private and intact until cleanup. Close any
+login or exec sessions, stop the task if it's still running and save the
+log if you want to keep it.
+
+```sh
+agentbox stop build-shrincs
+agentbox logs build-shrincs > build-shrincs.log
+```
+
+Don't run another command for this task while cleanup is in progress.
+
+```sh
+agentbox clean build-shrincs
+```
+
+When you answer `yes`, Agentbox signs out on each disk before deleting the
+disks, log and dashboard entry. Without a terminal, use `-y` or `--yes` to
+skip the question. Agentbox still [checks each sign-out](#sign-out-fails).
+
+Your prompt, settings, project and references stay in place. For a finished
+task, Agentbox removes `out/DONE` and `out/PROGRESS.md` and keeps all other
+results. For unfinished work, it keeps everything in `out/`. You'll still
+see those files if you sign in and start again in the same folder.
+
+## Work directly in a checkout
+
+If you need to see edits as they happen or the project is too large to
+copy, set `mode = "host"` under `[workspace]` before you sign in.
+**The agent can overwrite or delete files in `workspace.path`.** Give it a
+dedicated standalone Git checkout. Linked worktrees won't work. Keep the
+checkout and reference folders separate so neither contains the other.
+
+Agentbox hides the checkout's Git config and hooks. By default the agent
+makes unsigned commits as `Agentbox <agentbox@localhost>`. Review them
+before you use them.
+
+## Write a useful prompt
+
+A spec tells the agent what to build. Use the prompt to spell out how to
+judge the result. For example, changing one bit of a valid signature gives
+the agent a concrete way to check that the library rejects bad ones. Name
+the files to read, any constraints, the tests to run and the results you
+want to keep. For a job that ends in a report instead of a patch, see the
+[sample audit of a Lightning node](example/PROMPT.md).
+
+Use these paths in your instructions for background work.
+
+| Path in the VM | Purpose |
+| --- | --- |
+| `/PROMPT.md` | The agent can reread your instructions. |
+| `/workspace/project` | The agent starts here, in the project or an empty folder. |
+| `/refs/<name>` | Each reference is a read-only folder you chose. |
+| `/workspace/scratch` | Plans and builds survive stops and restarts. |
+| `/tmp` | Temporary files use up to half the VM's RAM and disappear on stop. |
+| `$AGENTBOX_OUT` | Files here appear in the task's `out/` on your machine. |
+
+For long jobs, ask the agent to record milestones in
+`$AGENTBOX_OUT/PROGRESS.md`. Each update resets the attempt count even if
+the turn fails. Ask the agent to create a regular file called `DONE` in
+the same folder only after checking and saving the results.
+
+If the agent needs a decision from you, have it write the question in
+`BLOCKERS.md` in the same folder. This doesn't pause the task. Agentbox
+keeps starting turns until it sees `DONE`, sign-in fails or the agent runs
+out of attempts, so tell the agent what it can work on while it waits for
+[your answer](#the-task-needs-your-help).
+
+## Pause and resume
+
+If you need the machine for something else, stop the task while it's
+running. Its disk and files will still be there when you resume.
+
+```sh
+agentbox stop build-shrincs
+```
+
+Before you resume, you can change the CPU, memory and disk limits in
+`run.toml`. A disk can grow but can't shrink. Agentbox reuses the original
+prompt and all other settings, and resets the attempt count.
+
+```sh
+agentbox resume build-shrincs
+```
+
+You can't resume a finished task or one you've cleaned up.
+
+## Open a shell
+
+To try a command in the guest environment, start Bash with `exec`. Each
+invocation boots a separate VM and returns the command's exit status.
+You can't attach to the background VM this way.
+
+```sh
+agentbox exec build-shrincs -- bash
+```
+
+Bash accepts commands even if you don't see a prompt. Type `exit` to leave.
+The disk disappears when you exit unless you use `--persist`, which reuses
+a separate disk across `exec --persist` commands.
+
+```sh
+agentbox exec --persist build-shrincs -- bash
+```
+
+Both shells can write to `out/` and, in host mode, to the checkout.
+During `exec`, look for references under `/data/refs/<name>`.
+
+## Settings
+
+Edit `run.toml` before you sign in. Relative paths start at the task
+folder, and `~` expands to your home folder. If the project sits beside
+`build-shrincs`, put `path = "../shrincs-rs"` under `[workspace]`. Omit the
+path to start with an empty folder in copy mode.
+
+### Fuzz for longer
+
+The example prompt asks for ten minutes of fuzzing. For a four-hour run, give
+the VM more resources and raise the time limit for each turn, which is one
+hour by default. If you've saved inputs from earlier fuzzing, for example in
+`~/shrincs-corpus`, share them as a second reference. Before you sign in,
+replace the last section of the
+[task configuration](#build-a-feature-from-a-spec) with these three.
 
 ```toml
 [workspace.references]
-plan = "~/plans/payment-retries"
-```
+bips = "~/src/bips"
+corpus = "~/shrincs-corpus"
 
-The agent finds this one at `/refs/plan`. For more on sharing tools, see
-[Share host tools and data](#share-host-tools-and-data).
-
-> **Note:** You decide what the agent can read. Agentbox shares only your
-> project and the references you list, and it doesn't check their contents.
-> Never share a folder that holds credentials, such as `~/.ssh`, `~/.aws`,
-> `~/.gnupg`, `~/.config/gh` or `~/.claude`, or one that contains them, such as
-> `~` or `/home`.
-
-### What stays protected
-
-- Your credentials, tokens and sockets never enter the VM, so the agent can't
-  use your accounts.
-- On your host, the agent writes only to `out/`, plus your checkout in host
-  mode. Review those changes before trusting them.
-- The agent reaches the network over HTTP and HTTPS only, and services on your
-  host are blocked. Anything you share can still leave over the network, so
-  share only what the task needs.
-
-## Write better prompts
-
-The agent sees these paths:
-
-| Path | What it is |
-| --- | --- |
-| `/workspace/project` | Your project. The agent starts here. |
-| `$AGENTBOX_OUT` | The task's `out/` folder. |
-| `/refs/<name>` | Each reference. |
-| `/PROMPT.md` | Your prompt. |
-
-Ask the agent to use these files in `$AGENTBOX_OUT`:
-
-- `DONE`: created when the task is finished.
-- `BLOCKERS.md`: anything that needs you. `agentbox health` shows it.
-- `PROGRESS.md`: updated as work advances. After three turns in a row that end
-  within two minutes without an update, Agentbox pauses the task for 30
-  minutes, so a stuck agent doesn't use up your quota.
-
-You don't need to explain the VM. Agentbox tells the agent what it needs to
-know, such as how HTTPS works for containers and that `/tmp` is cleared when
-the VM stops.
-
-## Run long tasks
-
-Agentbox sends `PROMPT.md` in turns until the agent creates `DONE`. Each turn
-continues the same conversation. Along the way, it handles problems by itself:
-
-- **Usage limits:** it waits for your limit to reset. This doesn't count as an
-  attempt.
-- **Failed turns:** it retries after 1 minute, then waits twice as long each
-  time, up to 30 minutes. A turn that updates `PROGRESS.md` starts this again
-  at 1 minute.
-- **Hung turns:** it ends a turn that runs longer than its time limit.
-- **Expired sign-in:** the task stops as `login-required`. Run
-  `agentbox login ./security-scan`, then `agentbox resume ./security-scan`.
-
-Adjust this under `[recovery]`:
-
-```toml
-[recovery]
-attempts = 8              # turns in a row without a PROGRESS.md update
-timeout_seconds = 3600    # time limit for each turn
-resume_session = true     # false starts a new conversation each turn
-```
-
-The task stops after `attempts` turns in a row that don't update
-`PROGRESS.md`. A turn that updates it, even one that fails, resets the count,
-and so does each `resume`. For a task that runs for days, raise
-`timeout_seconds`, and raise `attempts` if a network outage might last hours.
-
-## Size the VM
-
-```toml
 [limits]
-memory_gib = 8    # default 1
-cpus = 4          # default 2
-disk_gib = 40     # default: the image's size
+memory_gib = 8
+cpus = 4
+disk_gib = 40
+
+[recovery]
+timeout_seconds = 18000
 ```
 
-- **Memory:** exactly 2 GiB can't boot because of a QEMU bug, so Agentbox
-  rejects it. Use 1, or 3 or more.
-- **Disk:** each task has its own disk, a copy of the image. Raise `disk_gib`
-  for downloads, builds and caches. A disk only grows. To grow a stopped task's
-  disk, raise `disk_gib` and run `agentbox resume`.
-- **`/tmp`:** kept in memory, up to half of the VM's memory, and cleared when
-  the VM stops. Everything else is kept on disk.
-- **VMs inside the VM:** for tasks that start their own VMs, such as AFL++ Nyx
-  mode, set `kvm = true` under `[devices]`. Your host must support nested
-  virtualization.
+The VM now gets four CPUs, 8 GiB of RAM and at least 40 GiB of disk space,
+and each turn can take up to five hours. In `PROMPT.md`, ask for four hours
+of fuzzing that starts from the saved inputs. Fuzzers add files to that
+folder, so tell the agent to copy `/refs/corpus` to `/workspace/scratch`
+first. Run `agentbox check build-shrincs` again after editing the settings.
 
-## Share host tools and data
+Reference names can contain ASCII letters, digits, underscores and hyphens.
+The name determines the path in the VM. You can't clone a Git repository
+from a reference. If a tool writes to its own folder, copy it into the
+workspace before running it.
 
-Share what the agent would otherwise download or rebuild: toolchains, source
-code, specifications, skills and earlier results. This saves time and quota,
-and your copies stay unchanged. Name each one in `PROMPT.md`.
+If a tool needs a reference at the same absolute path it uses on your
+machine, set `host_path = true` as shown in the table. This also reveals
+that path to the agent. System paths such as `/usr` are reserved.
 
-Some tools, like AFL++ with Nyx mode, only work at the path where they were
-built. Add `host_path = true` to show a reference at its host path as well:
+### All settings
 
-```toml
-[workspace.references]
-aflpp = { path = "~/AFLplusplus", host_path = true }
-```
+Use positive whole numbers for sizes and counts. You can write
+`limits.cpus = 4` before the first section or put `cpus = 4` under
+`[limits]`, as in the [example configuration](example/run.toml).
+If you enable `devices.kvm`, you can use nested VMs during background work
+on supported hosts, but `exec` won't run with that setting enabled.
 
-The agent then finds it at `/refs/aflpp` and at the same absolute path as on
-your host, so your prompt can use host paths too. The agent learns that path.
-Paths under system folders, such as `/usr` or `/etc`, can't use this.
+| Key | Meaning | Default | Example |
+| --- | --- | --- | --- |
+| `agent` | Claude Code or Codex | Required | `"claude"` or `"codex"` |
+| `model` | Provider model name | Provider choice | `"sonnet"` |
+| `effort` | Lowercase reasoning level | Provider choice | `"high"` |
+| `gondolin.sdk` | Runtime entry file | Required | `"~/agentbox-tools/node_modules/@earendil-works/gondolin/dist/src/index.js"` |
+| `gondolin.image` | Guest image folder | Required | `"~/agentbox-guest"` |
+| `gondolin.kernel_args` | Extra kernel arguments for background work | `[]` | `["quiet"]` |
+| `workspace.path` | Project folder | Empty workspace | `"~/src/shrincs-rs"` |
+| `workspace.mode` | Private copy or direct edits | `"copy"` | `"host"` |
+| `workspace.references.bips` | Read-only folder named bips | None | `"~/src/bips"` or `{ path = "~/src/bips", host_path = true }` |
+| `limits.memory_gib` | RAM in GiB | 1 | `8` |
+| `limits.cpus` | Virtual CPUs | 2 | `4` |
+| `limits.disk_gib` | Minimum disk size in GiB | Image size | `40` |
+| `devices.kvm` | Allow nested VMs | `false` | `true` |
+| `recovery.attempts` | Consecutive turns without progress | 8 | `12` |
+| `recovery.timeout_seconds` | Maximum seconds per turn | 3600 | `7200` |
+| `recovery.resume_session` | Continue the conversation across turns | `true` | `false` |
 
-A program built on your host runs in the VM if the image has its libraries.
-To check, run `agentbox exec ... -- ldd /data/refs/<name>/<program>` and add
-any missing libraries to the image. Things to know:
+## When something goes wrong
 
-- A tool that writes into its own folder needs a copy in the VM.
-- Git can't clone from a reference.
+### The task needs your help
 
-## Docker and HTTPS inside the VM
+If `health` reports `login-required`, renew the sign-in with
+`agentbox login build-shrincs`, then [resume the task](#pause-and-resume).
+For `stopped` or `exited`, run `agentbox logs build-shrincs` to see what
+happened.
 
-The image starts Docker at boot. The VM's HTTPS goes through a proxy with its
-own certificate authority. The VM trusts it, but containers don't. Give
-containers the VM's `/etc/ssl/certs/ca-certificates.crt`, for example as a
-read-only volume or a build mount.
+If the agent asks a question in `build-shrincs/out/BLOCKERS.md`, write
+your answer in that file. The example prompt tells the agent to check it
+at the start of each turn. If the task has stopped, fix any remaining
+problems and run `agentbox resume build-shrincs`. Editing `PROMPT.md`
+has no effect on the run because `resume` uses the original prompt.
 
-For a build you can't edit, rebuild each base image under the same tag with
-that file at `/etc/ssl/certs/ca-certificates.crt` and
-`/etc/gondolin/mitm/ca.crt` in `/usr/local/share/ca-certificates/`. Builds that
-don't pass `--pull` then use your patched image.
+### The agent is waiting
 
-## Reference
+A usage limit pauses work without spending an attempt. After a failed
+turn, Agentbox waits a minute before retrying. Consecutive failures
+without progress double the wait up to 30 minutes. If the agent completes
+three successful turns in a row in under two minutes each without making
+progress, Agentbox pauses for 30 minutes. See the
+[turn loop](ARCHITECTURE.md#the-turn-loop) for the full schedule.
 
-### `run.toml`
+### The VM won't boot or runs out of space
 
-Relative paths are relative to the task folder, and `~` is your home folder.
+Check your access to `/dev/kvm` and the SDK and image paths. The VM won't
+boot with exactly 2 GiB of RAM, so choose 1 GiB or at least 3 GiB for
+`limits.memory_gib`. If the disk fills up, increase `limits.disk_gib` and
+[resume the task](#pause-and-resume).
 
-| Setting | Meaning | Default |
-| --- | --- | --- |
-| `agent` | `"claude"` or `"codex"` | required |
-| `model` | Model for the agent | the agent's default |
-| `effort` | Reasoning effort, such as `"high"` | the agent's default |
-| `gondolin.sdk` | The VM runtime's `dist/src/index.js` | required |
-| `gondolin.image` | The guest image folder | required |
-| `gondolin.kernel_args` | Extra kernel arguments for the VM | none |
-| `workspace.path` | Your project | an empty folder |
-| `workspace.mode` | `"copy"` or `"host"` | `"copy"` |
-| `workspace.references` | Read-only folders | none |
-| `limits.memory_gib` | Memory in GiB | 1 |
-| `limits.cpus` | CPUs | 2 |
-| `limits.disk_gib` | Minimum disk size in GiB | the image's size |
-| `devices.kvm` | Allow VMs inside the VM | `false` |
-| `recovery.attempts` | Turns in a row without progress | 8 |
-| `recovery.timeout_seconds` | Time limit per turn | 3600 |
-| `recovery.resume_session` | Continue the same conversation | `true` |
+### HTTPS fails in Docker
 
-Leave `limits.swap_gib` and `limits.pids` unset: the VM can't apply them.
+Containers need to trust the VM's HTTPS proxy. Copy the guest's
+`/etc/ssl/certs/ca-certificates.crt` into the container or build environment.
 
-Settings are fixed when a task starts. To change them, use a new task folder.
-Each task folder needs its own `agentbox login`, because sign-in is stored
-with the task. Agentbox uses your Claude or ChatGPT subscription, not an API
-key.
+### Cleanup was interrupted
 
-`out/` can't overlap your project, a reference or `PROMPT.md`. In host mode, a
-reference also can't sit inside your checkout.
+Run `agentbox clean build-shrincs` again. Agentbox finishes deleting files
+from the old signed-out task before cleaning a new run. If there are no
+disks, cleanup works without a VM or `run.toml`.
 
-### The guest image
+### Sign-out fails
 
-[`image/`](image/) builds an Ubuntu 26.04 image with Claude Code, Codex,
-Docker, Go, Rust, JDK 21, Maven, Node.js, tmux and common build tools. It also
-has the libraries a host-built AFL++ with Nyx mode needs. Use an Ubuntu 26.04
-host, so programs built on your host also run in the VM.
+For each sign-in, cleanup requires both a successful logout and a response
+from the provider accepting the revocation request. Agentbox stops at the
+first failure and keeps the current task. Earlier sign-outs still apply.
 
-To build your own image instead, include Claude Code or Codex, a shell, Git, CA
-certificates and `resize2fs`, and match your host's processor and C library.
-See the [Gondolin image guide](https://earendil-works.github.io/gondolin/custom-images/).
+Fix the reported problem with the connection, KVM, runtime, image or
+settings, then [retry cleanup](#clean-up). Agentbox prints a manual deletion
+command but never runs it. **That command deletes private task files and
+may leave the sign-in valid.**
 
-### Files in a task folder
+Even after a successful sign-out, an issued access token may work until
+it expires. A hostile guest could copy the token or submit a different one.
+If you suspect exposure, revoke the [Claude Code session][claude] or
+[contact OpenAI Support][support]. The [ChatGPT active sessions][sessions]
+list excludes Codex CLI. **Never send tokens to support.**
 
-| File or folder | What it is |
-| --- | --- |
-| `PROMPT.md` | The agent's instructions |
-| `run.toml` | The task's settings |
-| `out/` | Results the agent writes |
-| `.agentbox-gondolin/` | The task's VM disk, sign-in and run state |
-
-Keep `.agentbox-gondolin/` while you might resume. In copy mode it also holds
-the agent's copy of your project.
-
-### Run one command
-
-`agentbox exec` runs one command in a fresh VM with the task's project, and
-returns its exit status. References are at `/data/refs/<name>`, and at their
-host paths with `host_path = true`. Results go to `$AGENTBOX_OUT`. Add
-`--persist` to keep the VM disk between runs. VMs inside the VM need a
-background task.
-
-```sh
-agentbox exec --sdk "$GONDOLIN_SDK" --image "$GONDOLIN_IMAGE" ./security-scan -- git status
-```
+[bip363]: https://github.com/bitcoin/bips/pull/2407
+[claude]: https://support.claude.com/en/articles/10310342-how-do-i-log-out-of-all-active-sessions
+[support]: https://help.openai.com/en/articles/6614161-how-can-i-contact-support
+[sessions]: https://help.openai.com/en/articles/20001257-managing-active-sessions-in-chatgpt
+[image]: https://earendil-works.github.io/gondolin/custom-images/

@@ -1,5 +1,5 @@
 agent = "claude"
-# model = "claude-opus-5-5"
+# model = "opus"
 # effort = "high"
 
 [gondolin]
@@ -8,12 +8,13 @@ image = "~/agentbox-guest"
 # kernel_args = []
 
 [workspace]
-path = "~/src/payment-service"
+path = "~/src/lightning-node"
 # Copy is private. Host mode writes to a dedicated standalone checkout.
 mode = "copy"
 
-# [workspace.references]
-# plan = "~/plans/payment-retries"
+[workspace.references]
+# The Lightning spec from https://github.com/lightning/bolts.
+bolts = "~/src/bolts"
 # aflpp = { path = "~/AFLplusplus", host_path = true }
 
 # [limits]

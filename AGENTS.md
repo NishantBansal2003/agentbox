@@ -16,6 +16,10 @@ commit split before editing. Keep unrelated changes out of the diff.
 ## Rust
 
 - Use Rust 2024.
+- Write program logic, tests and test fakes in Rust. Use JavaScript only
+  for the Gondolin SDK bridge, SDK tests and the dashboard's inline browser
+  script. Use shell only for Gondolin's guest image hooks and small
+  developer scripts such as scripts/check.sh.
 - Avoid explicit lifetime annotations.
 - Keep code flat. Use early returns, `?` and `let ... else` instead of
   nested branches. When a `match` or `if` would nest more than two levels,
@@ -64,9 +68,10 @@ commit split before editing. Keep unrelated changes out of the diff.
 ## Documentation
 
 - Start each module with a short `//!` summary, except inline test
-  modules. List modules in the crate root once it has them. Document
-  public items and fields.
-- Document error and panic conditions, including on private functions.
+  modules. List modules in the crate root. Document public items and fields.
+- Document error and panic conditions when the signature and error type
+  do not already make them clear. An error variant needs no doc comment
+  when its message already explains it.
   Explain non-obvious decisions in short, complete sentences. Omit
   comments that repeat the code.
 - Wrap source comments at 80 columns, including indentation and comment markers.
@@ -79,24 +84,49 @@ commit split before editing. Keep unrelated changes out of the diff.
   the regression test fails before the fix. Avoid redundant tests.
 - Cover boundaries and failures. Derive limits from constants and
   assert exact validation errors. Test malformed and truncated inputs.
-- Give each test one behavior or failure to verify. Use a table for
-  inputs that verify the same rule, and include the input in assertion
-  failures.
 - Order tests by the execution flow they cover. Keep related cases together
   and place test helpers below the tests that call them within each file.
 - Keep tests deterministic and offline. Prefer local files and sockets.
   Use recorded fixtures or fake agents for repeatable session tests.
 - Inline unit tests in a final `#[cfg(test)] mod tests` when the combined
-  file stays around 500 lines or fewer. Name them
-  `<function>_<situation>` and keep inline tests free of comments.
-- Run `./scripts/check.sh` for the same checks as CI. It requires Taplo, rustfmt
-  and Clippy. It checks TOML and Rust formatting, runs strict Clippy,
-  builds the project and runs all tests. Report skipped or failed checks.
-  Never weaken checks to get a passing result.
+  file stays around 500 lines or fewer. Keep inline tests free of comments.
+- Run `./scripts/check.sh` for the checks in CI `check`. It requires Taplo,
+  rustfmt, Clippy and Node.js 22.19 or newer. It checks TOML and Rust
+  formatting, runs strict Clippy, builds the project, runs the Rust tests
+  and runs the offline Gondolin check in `tests/gondolin-clean.mjs`.
+  Report skipped or failed checks. Never weaken checks to get a passing result.
 - Mutation-test changed logic with `cargo mutants --in-diff <diff-file>`.
   Add a focused test for each viable, non-equivalent surviving mutation
   and rerun the mutation check. Manually mutate meaningful cases the
   tool misses. Report equivalent, unviable and skipped mutations.
+- Pure logic (parsing, validation, formatting, state transitions) is covered
+  by inline unit tests. Anything that runs processes or touches run state
+  is covered by integration tests through the binary and the
+  shared harness. Keep simulated timing sequences in the runner tests.
+- Cover user-visible behaviour through the binary. Avoid repeating unit
+  coverage unless a distinct external effect needs a test. Exercise page
+  and route behaviour on a bound dashboard server in the module tests.
+- Assert exact values: full stdout, exit code, recorded argv and the
+  contents of state files. Use substring matches only for text agentbox does
+  not control, such as OS errors. Use targeted HTML assertions and at
+  most three full-page snapshots.
+- Every external call is asserted through the fake's invocation log, not
+  inferred from side effects.
+- Tests are hermetic: no network, no real agents, no KVM, no host
+  environment, no wall-clock or time-zone dependence, and no fixed ports
+  (bind to port 0). Only the dashboard bind-failure test may hold 8765.
+  They must pass when run in parallel and in any order.
+  Never call `std::env::set_var` in tests; set the environment on the child
+  `Command`.
+- Synchronise by polling with a named timeout constant, never with a bare
+  `sleep`.
+- Name integration tests `<command>_<situation>` and unit tests
+  `<function>_<situation>`. Each test checks one behaviour or one failure.
+  Use a table for inputs that check the same rule, and include the input in
+  each assertion message.
+- Keep VM tests outside `./scripts/check.sh`. The CI `vm` job runs
+  `signed_out`, including `tests/gondolin-isolation.mjs`. Run `signed_in`
+  by hand with disposable tasks as described in `docs/TESTING.md`.
 
 ## Git
 

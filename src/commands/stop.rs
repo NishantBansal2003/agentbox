@@ -2,9 +2,9 @@
 
 use super::CommandError;
 use crate::runs::{POLL, RunState};
-use crate::vm::{self, GondolinError, lifecycle_error};
+use crate::vm::{self, GondolinError};
 use clap::Args;
-use std::fs;
+use fs_err as fs;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,9 +18,6 @@ pub struct StopArgs {
 
 impl StopArgs {
     /// Request cancellation and wait for the VM to close.
-    ///
-    /// # Errors
-    ///
     /// Reports missing state or a VM that fails to stop within the deadline.
     pub fn execute(&self) -> Result<(), CommandError> {
         /// How long to wait for the VM to close. A busy guest flushes its
@@ -29,17 +26,14 @@ impl StopArgs {
         const STOP_TIMEOUT: Duration = Duration::from_secs(120);
         let state = RunState::of_task(&self.task_dir)?;
         let _transition = vm::lock_path(&state.transition_lock())?;
-        state.plan()?;
         if !state.active()? {
             return Ok(());
         }
-        fs::write(state.stop_marker(), []).map_err(GondolinError::State)?;
+        fs::write(state.stop_marker(), [])?;
         let started = Instant::now();
         while state.active()? {
             if started.elapsed() >= STOP_TIMEOUT {
-                return Err(
-                    lifecycle_error("timed out waiting for the Gondolin VM to stop").into(),
-                );
+                return Err(GondolinError::StopTimeout.into());
             }
             thread::sleep(POLL);
         }

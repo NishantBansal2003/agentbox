@@ -1,10 +1,14 @@
 [package]
 name = "agentbox"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2024"
 license = "MIT"
 
 [dependencies]
+askama = { version = "0.16", default-features = false, features = [
+  "derive",
+  "std",
+] }
 clap = { version = "4", default-features = false, features = [
   "derive",
   "error-context",
@@ -13,6 +17,7 @@ clap = { version = "4", default-features = false, features = [
   "suggestions",
   "usage",
 ] }
+fs-err = "3"
 jiff = { version = "1", default-features = false, features = [
   "std",
   "tz-system",
@@ -24,12 +29,13 @@ rustix = { version = "1", features = ["fs", "param", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+signal-hook = { version = "0.3", default-features = false }
 simple_logger = { version = "5", default-features = false, features = [
   "stderr",
 ] }
+strum = { version = "0.28", features = ["derive"] }
 tempfile = "3"
 thiserror = "2"
-time = { version = "0.3", default-features = false, features = ["parsing"] }
 tiny_http = "0.12"
 toml = { version = "1", default-features = false, features = [
   "parse",
@@ -38,9 +44,17 @@ toml = { version = "1", default-features = false, features = [
 ] }
 uuid = { version = "1", default-features = false, features = ["serde"] }
 
+[dev-dependencies]
+rustix = { version = "1", features = ["pty"] }
+
 [lints.rust]
+unsafe_code = "forbid"
 warnings = "deny"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
+
+[[example]]
+name = "agentbox-fake"
+path = "tests/common/fake.rs"

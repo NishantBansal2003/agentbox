@@ -1,6 +1,6 @@
 //! Stream a single agent process and enforce its wall-clock budget.
 
-use super::events::{self, LogEvent, Outcome};
+use super::events::{self, LogEvent, Outcome, ProviderLine};
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -14,13 +14,6 @@ const TAIL: usize = 4096;
 
 /// Run one process group. Drain both pipes concurrently and stop leftover
 /// children.
-///
-/// # Errors
-///
-/// Returns an error if launch, streaming, checkpointing or waiting fails.
-///
-/// # Panics
-///
 /// Panics if a piped child has no pipes or a worker thread panics.
 pub fn run_turn(
     provider_command: &mut Command,
@@ -28,13 +21,17 @@ pub fn run_turn(
     unix_time_seconds: fn() -> u64,
     transcript_writer: &mut impl Write,
     diagnostics_writer: &mut (impl Write + Send),
-    record_event: impl FnMut(&LogEvent) -> io::Result<()>,
+    record_event: impl FnMut(&ProviderLine) -> io::Result<()>,
 ) -> io::Result<Outcome> {
     let mut child = provider_command
         .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|e| {
+            let program = provider_command.get_program().to_string_lossy();
+            io::Error::new(e.kind(), format!("cannot start {program}: {e}"))
+        })?;
     let group = Pid::from_child(&child);
     let stdout = child.stdout.take().expect("agent stdout was piped");
     let stderr = child.stderr.take().expect("agent stderr was piped");
@@ -79,10 +76,6 @@ pub fn run_turn(
 }
 
 /// Forward diagnostics, retaining only the tail for failure classification.
-///
-/// # Errors
-///
-/// Returns an error if either stream fails.
 fn forward_stderr(mut reader: impl Read, writer: &mut impl Write) -> io::Result<Vec<u8>> {
     let mut tail = Vec::with_capacity(TAIL);
     let mut read_buffer = [0; TAIL];
@@ -99,15 +92,11 @@ fn forward_stderr(mut reader: impl Read, writer: &mut impl Write) -> io::Result<
 }
 
 /// Forward every line and use valid JSON events to update recovery state.
-///
-/// # Errors
-///
-/// Returns an error on a stream or checkpoint failure.
 fn forward_provider_events(
     reader: impl Read,
     writer: &mut impl Write,
     unix_time_seconds: fn() -> u64,
-    mut record_event: impl FnMut(&LogEvent) -> io::Result<()>,
+    mut record_event: impl FnMut(&ProviderLine) -> io::Result<()>,
 ) -> io::Result<Option<Outcome>> {
     let mut reader = BufReader::new(reader);
     let mut log_line = Vec::new();
@@ -117,7 +106,7 @@ fn forward_provider_events(
         writer.flush()?;
         let parsed_event = LogEvent::parse(&log_line);
         log_line.clear();
-        let Some(log_event) = parsed_event else {
+        let Some(LogEvent::Provider(log_event)) = parsed_event else {
             continue;
         };
         record_event(&log_event)?;
@@ -153,6 +142,41 @@ mod tests {
     }
 
     #[test]
+    fn forward_stderr_propagates_write_failures() {
+        let error = forward_stderr(b"diagnostic".as_slice(), &mut io::Cursor::new([])).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn forward_provider_events_requires_a_successful_flush_before_recording() {
+        let mut output = io::BufWriter::new(io::Cursor::new([]));
+        let error = forward_provider_events(
+            b"{\"type\":\"turn.completed\"}\n".as_slice(),
+            &mut output,
+            || 0,
+            |_| panic!("unflushed event"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn forward_provider_events_stops_on_checkpoint_failure() {
+        let first = "{\"type\":\"thread.started\"}\n";
+        let input = format!("{first}{{\"type\":\"turn.completed\"}}\n");
+        let mut output = Vec::new();
+        let error = forward_provider_events(
+            input.as_bytes(),
+            &mut output,
+            || 0,
+            |_| Err(io::Error::other("checkpoint failed")),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "checkpoint failed");
+        assert_eq!(output, first.as_bytes());
+    }
+
+    #[test]
     fn forward_provider_events_recognizes_event_after_malformed_line() {
         let input = b"not JSON\n{\"type\":\"turn.completed\"}\n";
         let outcome =
@@ -171,6 +195,22 @@ mod tests {
         let outcome =
             forward_provider_events(input.as_bytes(), &mut io::sink(), || 100, |_| Ok(())).unwrap();
         assert_eq!(outcome, Some(Outcome::Limited(1120)));
+    }
+
+    #[test]
+    fn forward_provider_events_keeps_specific_cause_after_generic_failure() {
+        for (message, expected) in [
+            ("login required", Outcome::Login),
+            ("rate limit", Outcome::Limited(1900)),
+        ] {
+            let input = format!(
+                "{{\"type\":\"error\",\"message\":\"{message}\"}}\n{{\"type\":\"turn.failed\"}}\n"
+            );
+            let outcome =
+                forward_provider_events(input.as_bytes(), &mut io::sink(), || 100, |_| Ok(()))
+                    .unwrap();
+            assert_eq!(outcome, Some(expected), "{message}");
+        }
     }
 
     #[test]

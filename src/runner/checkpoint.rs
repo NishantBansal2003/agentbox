@@ -1,8 +1,8 @@
 //! Persist a provider session and pending quota reset between invocations.
 
 use super::events::SupervisorEvent;
+use fs_err as fs;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -29,10 +29,6 @@ struct CheckpointFields {
 
 impl Checkpoint {
     /// Load saved state or start empty if the checkpoint is missing or invalid.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if an existing checkpoint cannot be read.
     pub fn load(path: PathBuf) -> io::Result<Self> {
         let fields = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
@@ -43,10 +39,6 @@ impl Checkpoint {
     }
 
     /// Wait out a saved quota deadline before starting a turn.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if reporting or clearing the deadline fails.
     pub fn wait_for_reset(
         &mut self,
         now: u64,
@@ -57,12 +49,7 @@ impl Checkpoint {
             return Ok(());
         };
         if until > now {
-            SupervisorEvent {
-                agentbox: "waiting_for_limit",
-                until: Some(until),
-                ..SupervisorEvent::default()
-            }
-            .write(output)?;
+            SupervisorEvent::WaitingForLimit { until }.write(output)?;
             sleep(until - now);
         }
         // Clear the deadline only after the wait, so a restart during the
@@ -71,20 +58,12 @@ impl Checkpoint {
     }
 
     /// Persist the retry deadline in Unix seconds, or clear it with `None`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the checkpoint cannot be saved.
     pub fn set_reset(&mut self, reset: Option<u64>) -> io::Result<()> {
         self.fields.reset = reset;
         self.save()
     }
 
     /// Save a conversation ID only when the provider reports a new value.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the checkpoint cannot be saved.
     pub fn record_session(&mut self, session: Option<Uuid>) -> io::Result<()> {
         if session.is_none() || session == self.fields.session {
             return Ok(());
@@ -100,10 +79,6 @@ impl Checkpoint {
 
     /// Replace the checkpoint atomically so an interrupted write preserves the
     /// previous state.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the volume cannot store the new state.
     fn save(&self) -> io::Result<()> {
         let checkpoint_dir = self.path.parent().unwrap_or(Path::new("."));
         let mut temp = NamedTempFile::new_in(checkpoint_dir)?;
@@ -134,16 +109,45 @@ mod tests {
     #[test]
     fn wait_for_reset_emits_quota_status_before_sleep() {
         let dir = tempfile::tempdir().unwrap();
-        let mut checkpoint = Checkpoint::load(dir.path().join("state.json")).unwrap();
+        let checkpoint_path = dir.path().join("state.json");
+        let mut checkpoint = Checkpoint::load(checkpoint_path.clone()).unwrap();
         checkpoint.set_reset(Some(1200)).unwrap();
-        let mut output = Vec::new();
+        let log = dir.path().join("events");
+        let mut output = fs::File::create(&log).unwrap();
+        let mut waits = Vec::new();
         checkpoint
-            .wait_for_reset(1000, &mut |wait| assert_eq!(wait, 200), &mut output)
+            .wait_for_reset(
+                1000,
+                &mut |wait| {
+                    waits.push(wait);
+                    assert_eq!(
+                        fs::read(&log).unwrap(),
+                        b"{\"agentbox\":\"waiting_for_limit\",\"until\":1200}\n"
+                    );
+                    assert_eq!(fs::read(&checkpoint_path).unwrap(), br#"{"reset":1200}"#);
+                },
+                &mut output,
+            )
             .unwrap();
-        assert_eq!(
-            output,
-            b"{\"agentbox\":\"waiting_for_limit\",\"until\":1200}\n"
-        );
+        assert_eq!(waits, [200]);
+        assert_eq!(fs::read(checkpoint_path).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn wait_for_reset_preserves_deadline_on_notification_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut checkpoint = Checkpoint::load(path.clone()).unwrap();
+        checkpoint.set_reset(Some(1200)).unwrap();
+        let error = checkpoint
+            .wait_for_reset(
+                1000,
+                &mut |_| panic!("unexpected sleep"),
+                &mut io::Cursor::new([]),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(fs::read(path).unwrap(), br#"{"reset":1200}"#);
     }
 
     #[test]
@@ -180,6 +184,17 @@ mod tests {
         checkpoint.record_session(None).unwrap();
         let saved = Checkpoint::load(path).unwrap();
         assert_eq!(saved.session_id(), Some(Uuid::nil()));
+    }
+
+    #[test]
+    fn record_session_skips_an_unchanged_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut checkpoint = Checkpoint::load(path.clone()).unwrap();
+        checkpoint.record_session(Some(Uuid::nil())).unwrap();
+        fs::remove_file(&path).unwrap();
+        checkpoint.record_session(Some(Uuid::nil())).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

@@ -1,17 +1,17 @@
 //! Keep a task's retained background run: its launch plan, worker, registry
 //! entry and status.
 
-use crate::runner::{DONE, LogEvent};
-use crate::vm::{
-    GondolinError, Request, STATE_DIR, ensure_private_directory, lifecycle_error, lock_path,
-};
-use rustix::fs::{Mode, OFlags, open, openat};
+use crate::runner::events::{LogEvent, SupervisorEvent};
+use crate::runner::{DONE, LOGIN_REQUIRED};
+use crate::vm::{GondolinError, Request, STATE_DIR, ensure_private_directory, lock_path};
+use fs_err::os::unix::fs::OpenOptionsExt;
+use fs_err::{self as fs, File, OpenOptions};
+use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::Metadata;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,7 +24,7 @@ pub const POLL: Duration = Duration::from_millis(50);
 pub const VM_WORKER_COMMAND: &str = "__vm-worker";
 /// Most bytes of PROGRESS.md, counted from its end, that the dashboard reads.
 /// It keeps a runaway file from making every page load slow.
-pub const PROGRESS_BYTES: u64 = 1024 * 1024;
+const PROGRESS_BYTES: u64 = 1024 * 1024;
 
 /// A run's private state directory and the files Agentbox keeps in it.
 pub struct RunState {
@@ -32,11 +32,31 @@ pub struct RunState {
     dir: PathBuf,
 }
 
+/// State of the retained run, independent of the latest log activity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, strum::Display)]
+#[serde(rename_all = "kebab-case")]
+#[strum(serialize_all = "kebab-case")]
+pub enum Phase {
+    Running,
+    Done,
+    Stopped,
+    LoginRequired,
+    Exited,
+}
+
+/// Visible part of PROGRESS.md and its modification time.
+pub struct Progress {
+    /// Trimmed whole lines within the byte limit.
+    pub text: String,
+    /// Last modification in Unix seconds.
+    pub modified: Option<u64>,
+}
+
 /// Snapshot of a retained run, printed by `health` and the dashboard.
 #[derive(Serialize)]
 pub struct Status {
     /// Run state derived from worker state, completion, and exit records.
-    phase: &'static str,
+    phase: Phase,
     /// Most recent recorded bridge exit code, if the worker wrote one.
     exit_code: Option<u8>,
     /// Latest phase reported by the guest supervisor.
@@ -59,14 +79,10 @@ impl RunState {
     }
 
     /// Find the run state of a task with a retained run.
-    ///
-    /// # Errors
-    ///
-    /// Reports a task directory that cannot be resolved or has no run.
     pub fn of_task(task: &Path) -> Result<Self, GondolinError> {
         let state = Self::new(&crate::vm::resolve(task, "task", true)?.join(STATE_DIR));
         if !state.launch_plan().is_file() {
-            return Err(lifecycle_error("no retained Gondolin run for this task"));
+            return Err(GondolinError::NoRun);
         }
         Ok(state)
     }
@@ -117,43 +133,34 @@ impl RunState {
     }
 
     /// Read the launch plan saved when the run started.
-    ///
-    /// # Errors
-    ///
-    /// Reports an unreadable plan or one written by another Agentbox version.
     pub fn plan(&self) -> Result<Request, GondolinError> {
-        let bytes = fs::read(self.launch_plan()).map_err(GondolinError::State)?;
+        let bytes = fs::read(self.launch_plan())?;
         serde_json::from_slice(&bytes).map_err(GondolinError::LaunchPlan)
     }
 
     /// Report whether a worker holds the run's lock.
-    ///
-    /// # Errors
-    ///
-    /// Reports a lock file that cannot be opened.
     pub fn active(&self) -> Result<bool, GondolinError> {
         match lock_path(&self.worker_lock()) {
-            Ok(_) => Ok(false),
+            // A concurrent fork can keep a duplicate descriptor until exec.
+            // Release the probe before another request checks the same run.
+            Ok(lock) => {
+                flock(&lock, FlockOperation::Unlock).map_err(|error| {
+                    GondolinError::File("unlock", self.worker_lock(), error.into())
+                })?;
+                Ok(false)
+            }
             Err(GondolinError::StateBusy(_)) => Ok(true),
             Err(err) => Err(err),
         }
     }
 
     /// Open the worker's output log.
-    ///
-    /// # Errors
-    ///
-    /// Reports a log that cannot be opened.
     pub fn open_log(&self) -> Result<File, GondolinError> {
-        File::open(self.log()).map_err(GondolinError::State)
+        Ok(File::open(self.log())?)
     }
 
     /// Start a detached worker for the saved plan and wait until it holds its
     /// locks. `append` keeps the existing log, as a resume does.
-    ///
-    /// # Errors
-    ///
-    /// Reports a worker that fails to start or to acknowledge the launch.
     pub fn spawn_worker(&self, append: bool) -> Result<(), GondolinError> {
         /// How long the worker may take to take its locks and report ready.
         const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -161,7 +168,7 @@ impl RunState {
             match fs::remove_file(marker) {
                 Ok(()) => (),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => (),
-                Err(err) => return Err(GondolinError::State(err)),
+                Err(err) => return Err(err.into()),
             }
         }
         let output = OpenOptions::new()
@@ -170,29 +177,28 @@ impl RunState {
             .append(append)
             .truncate(!append)
             .mode(0o600)
-            .open(self.log())
-            .map_err(GondolinError::State)?;
-        let stderr = output.try_clone().map_err(GondolinError::State)?;
-        let mut child = Command::new(env::current_exe().map_err(GondolinError::State)?)
+            .open(self.log())?;
+        let stderr = output.try_clone()?;
+        let mut child = Command::new(env::current_exe().map_err(GondolinError::CurrentExe)?)
             .arg(VM_WORKER_COMMAND)
             .arg(&self.dir)
             .process_group(0)
             .stdin(Stdio::null())
-            .stdout(output)
-            .stderr(stderr)
+            .stdout(output.into_file())
+            .stderr(stderr.into_file())
             .spawn()
-            .map_err(GondolinError::Launch)?;
+            .map_err(GondolinError::Worker)?;
         let started = Instant::now();
         while !self.ready_marker().is_file() {
-            if child.try_wait().map_err(GondolinError::State)?.is_some() {
-                return Err(lifecycle_error(
-                    "VM worker exited before launch; see agentbox logs",
-                ));
+            if child.try_wait().map_err(GondolinError::Worker)?.is_some() {
+                return Err(GondolinError::WorkerExited);
             }
             if started.elapsed() >= START_TIMEOUT {
-                child.kill().map_err(GondolinError::State)?;
-                child.wait().map_err(GondolinError::State)?;
-                return Err(lifecycle_error("VM worker did not acknowledge launch"));
+                child
+                    .kill()
+                    .and_then(|()| child.wait())
+                    .map_err(GondolinError::Worker)?;
+                return Err(GondolinError::WorkerTimeout);
             }
             thread::sleep(POLL);
         }
@@ -200,84 +206,65 @@ impl RunState {
     }
 
     /// Read the bridge exit code the worker recorded, if any.
-    ///
-    /// # Errors
-    ///
-    /// Reports an unreadable or malformed exit record.
     fn exit_code(&self) -> Result<Option<u8>, GondolinError> {
         let value = match fs::read_to_string(self.exit_record()) {
             Ok(value) => value,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(GondolinError::State(err)),
+            Err(err) => return Err(err.into()),
         };
         let code = value
             .trim()
             .parse()
-            .map_err(|_| lifecycle_error("invalid VM exit status"))?;
+            .map_err(|_| GondolinError::InvalidExit)?;
         Ok(Some(code))
     }
 
     /// Find the latest supervisor phase and retry time in the end of the log.
-    ///
-    /// # Errors
-    ///
-    /// Reports a log that cannot be read.
-    fn recent_activity(&self) -> Result<(Option<String>, Option<u64>), GondolinError> {
+    fn recent_activity(&self) -> Result<Option<SupervisorEvent>, GondolinError> {
         const MAX_BYTES: u64 = 131_072;
         let mut file = self.open_log()?;
-        let length = file.metadata().map_err(GondolinError::State)?.len();
-        file.seek(SeekFrom::Start(length.saturating_sub(MAX_BYTES)))
-            .map_err(GondolinError::State)?;
+        let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(length.saturating_sub(MAX_BYTES)))?;
         let mut bytes = Vec::new();
-        file.take(MAX_BYTES)
-            .read_to_end(&mut bytes)
-            .map_err(GondolinError::State)?;
+        file.take(MAX_BYTES).read_to_end(&mut bytes)?;
         Ok(bytes
             .rsplit(|byte| *byte == b'\n')
-            .filter_map(LogEvent::parse)
-            .find_map(|event| {
-                event
-                    .supervisor_phase()
-                    .map(|phase| (Some(phase.to_owned()), event.until))
-            })
-            .unwrap_or_default())
+            .find_map(|line| match LogEvent::parse(line)? {
+                LogEvent::Supervisor(event) => Some(event),
+                _ => None,
+            }))
     }
 }
 
 impl Status {
     /// Read the status of a task's retained run.
-    ///
-    /// # Errors
-    ///
-    /// Reports a missing run or invalid status metadata.
     pub fn read(task: &Path) -> Result<Self, GondolinError> {
         let state = RunState::of_task(task)?;
-        let request = state.plan()?;
         let exit_code = state.exit_code()?;
-        let output = request.output.as_deref();
+        let output = task.join("out");
         let phase = if state.active()? {
-            "running"
-        } else if artifact(output, DONE)?.is_some() {
-            "done"
+            Phase::Running
+        } else if artifact(&output, DONE)?.is_some() {
+            Phase::Done
         } else if state.stop_marker().exists() {
-            "stopped"
-        } else if exit_code == Some(77) {
-            "login-required"
+            Phase::Stopped
+        } else if exit_code == Some(LOGIN_REQUIRED) {
+            Phase::LoginRequired
         } else {
-            "exited"
+            Phase::Exited
         };
-        let (activity, retry_at) = state.recent_activity()?;
+        let event = state.recent_activity()?;
         Ok(Self {
             phase,
             exit_code,
-            activity,
-            retry_at,
-            blocker: read_blocker(output)?,
+            activity: event.map(|e| e.to_string()),
+            retry_at: event.and_then(SupervisorEvent::until),
+            blocker: read_blocker(&output)?,
         })
     }
 
     /// Return the run's phase, such as `running` or `stopped`.
-    pub fn phase(&self) -> &str {
+    pub fn phase(&self) -> Phase {
         self.phase
     }
 
@@ -292,14 +279,11 @@ impl Status {
     }
 
     /// Write the status as one JSON line or as `key: value` lines.
-    ///
-    /// # Errors
-    ///
-    /// Reports a failed write or JSON encoding error.
-    pub fn write(&self, json: bool, mut output: impl Write) -> Result<(), GondolinError> {
+    pub fn write(&self, json: bool, mut output: impl Write) -> io::Result<()> {
         if json {
-            serde_json::to_writer(&mut output, self).map_err(GondolinError::Request)?;
-            return writeln!(output).map_err(GondolinError::State);
+            let text =
+                serde_json::to_string(self).expect("health contains only strings and integers");
+            return writeln!(output, "{text}");
         }
         let mut lines = vec![format!("phase: {}", self.phase)];
         lines.extend(self.exit_code.map(|code| format!("exit code: {code}")));
@@ -314,62 +298,55 @@ impl Status {
                 .as_ref()
                 .map(|blocker| format!("blocker: {blocker}")),
         );
-        writeln!(output, "{}", lines.join("\n")).map_err(GondolinError::State)
+        writeln!(output, "{}", lines.join("\n"))
     }
 }
 
 /// Replace a JSON file atomically.
-///
-/// # Errors
-///
-/// Reports an invalid path, an encoding error or a failed write.
+/// Panics if the file path has no parent directory.
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<(), GondolinError> {
     let parent = path
         .parent()
-        .ok_or_else(|| lifecycle_error("invalid run state path"))?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(GondolinError::State)?;
-    serde_json::to_writer(&mut file, value).map_err(GondolinError::Request)?;
+        .expect("run state files have a parent directory");
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| GondolinError::File("create temporary file in", parent.into(), e))?;
+    serde_json::to_writer(&mut file, value).map_err(|err| GondolinError::Save(path.into(), err))?;
     file.persist(path)
-        .map_err(|err| GondolinError::State(err.error))?;
+        .map_err(|err| GondolinError::File("replace", path.into(), err.error))?;
     Ok(())
 }
 
 /// Record a task in the host registry read by the dashboard.
-///
-/// # Errors
-///
-/// Reports an unavailable or unsafe registry directory.
 pub fn register(task: &Path) -> Result<(), GondolinError> {
     let directory = registry()?;
-    let parent = directory
-        .parent()
-        .ok_or_else(|| lifecycle_error("invalid registry path"))?;
-    fs::create_dir_all(parent).map_err(GondolinError::State)?;
+    let parent = directory.parent().expect("registry has a parent");
+    fs::create_dir_all(parent)?;
     ensure_private_directory(&directory)?;
+    write_json(&record_path(&directory, task), &task)
+}
+
+/// Locate only the record keyed by the canonical task path.
+pub fn record_path(directory: &Path, task: &Path) -> PathBuf {
     let key = Sha256::digest(task.as_os_str().as_encoded_bytes());
-    write_json(&directory.join(format!("{key:x}.json")), &task)
+    directory.join(format!("{key:x}.json"))
 }
 
 /// Read the registered tasks that still have a retained run.
-///
-/// # Errors
-///
-/// Reports unavailable registry metadata or an invalid record.
-pub fn registered_tasks() -> Result<Vec<PathBuf>, GondolinError> {
-    let entries = match fs::read_dir(registry()?) {
+pub fn registered_tasks(directory: &Path) -> Result<Vec<PathBuf>, GondolinError> {
+    let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(GondolinError::State(err)),
+        Err(err) => return Err(err.into()),
     };
     let mut tasks = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(GondolinError::State)?;
+        let entry = entry?;
         let is_record = entry.path().extension().is_some_and(|ext| ext == "json")
-            && entry.file_type().map_err(GondolinError::State)?.is_file();
+            && entry.file_type()?.is_file();
         if !is_record {
             continue;
         }
-        let bytes = fs::read(entry.path()).map_err(GondolinError::State)?;
+        let bytes = fs::read(entry.path())?;
         let task: PathBuf = serde_json::from_slice(&bytes).map_err(GondolinError::Registry)?;
         if RunState::new(&task.join(STATE_DIR)).launch_plan().is_file() {
             tasks.push(task);
@@ -381,14 +358,7 @@ pub fn registered_tasks() -> Result<Vec<PathBuf>, GondolinError> {
 
 /// Open a regular file in the agent-written output directory without
 /// following symlinks.
-///
-/// # Errors
-///
-/// Reports an output directory or file that cannot be opened.
-pub fn artifact(output: Option<&Path>, name: &str) -> Result<Option<File>, GondolinError> {
-    let Some(output) = output else {
-        return Ok(None);
-    };
+pub fn artifact(output: &Path, name: &str) -> Result<Option<File>, GondolinError> {
     let directory = match open(
         output,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -396,7 +366,7 @@ pub fn artifact(output: Option<&Path>, name: &str) -> Result<Option<File>, Gondo
     ) {
         Ok(directory) => directory,
         Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(err) => return Err(GondolinError::State(err.into())),
+        Err(err) => return Err(GondolinError::File("open", output.into(), err.into())),
     };
     let file = match openat(
         directory,
@@ -404,79 +374,68 @@ pub fn artifact(output: Option<&Path>, name: &str) -> Result<Option<File>, Gondo
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
-        Ok(file) => File::from(file),
+        Ok(file) => File::from_parts(file.into(), output.join(name)),
         Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(None),
-        Err(err) => return Err(GondolinError::State(err.into())),
+        Err(err) => return Err(GondolinError::File("open", output.join(name), err.into())),
     };
-    let is_file = file.metadata().map_err(GondolinError::State)?.is_file();
+    let is_file = file.metadata()?.is_file();
     Ok(is_file.then_some(file))
 }
 
-/// Return the host directory that holds the run registry.
-///
-/// # Errors
-///
-/// Reports a host without a usable state or home directory.
-fn registry() -> Result<PathBuf, GondolinError> {
+/// Locate the host registry when state or home is configured.
+pub fn registry() -> Result<PathBuf, GondolinError> {
     let base = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .ok_or_else(|| lifecycle_error("no host state directory is configured"))?;
+        .ok_or(GondolinError::NoStateDirectory)?;
     Ok(base.join("agentbox/gondolin-runs"))
 }
 
 /// Read a printable excerpt of the agent's BLOCKERS.md.
-///
-/// # Errors
-///
-/// Reports a file that cannot be read.
-fn read_blocker(output: Option<&Path>) -> Result<Option<String>, GondolinError> {
+fn read_blocker(output: &Path) -> Result<Option<String>, GondolinError> {
     const MAX_BYTES: u64 = 16_384;
     let Some(file) = artifact(output, "BLOCKERS.md")? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES)
-        .read_to_end(&mut bytes)
-        .map_err(GondolinError::State)?;
+    file.take(MAX_BYTES).read_to_end(&mut bytes)?;
     let note = printable(&bytes);
     Ok((!note.is_empty()).then_some(note))
 }
 
 /// Read the agent's PROGRESS.md, or its whole lines within the last
 /// [`PROGRESS_BYTES`], and the time it last changed, in Unix seconds.
-///
-/// # Errors
-///
-/// Reports a file that cannot be read.
-pub fn read_progress(
-    output: Option<&Path>,
-) -> Result<Option<(String, Option<u64>)>, GondolinError> {
+pub fn read_progress(output: &Path) -> Result<Option<Progress>, GondolinError> {
     let Some(mut file) = artifact(output, "PROGRESS.md")? else {
         return Ok(None);
     };
-    let metadata = file.metadata().map_err(GondolinError::State)?;
-    let start = metadata.len().saturating_sub(PROGRESS_BYTES);
-    file.seek(SeekFrom::Start(start))
-        .map_err(GondolinError::State)?;
+    let metadata = file.metadata()?;
+    // Include the preceding byte. A newline there means the first
+    // retained line fits exactly within the limit.
+    let start = metadata.len().saturating_sub(PROGRESS_BYTES + 1);
+    file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
-    file.take(PROGRESS_BYTES)
-        .read_to_end(&mut bytes)
-        .map_err(GondolinError::State)?;
-    let text = printable(&bytes);
-    // A read from the middle of the file starts inside a line.
-    let tail = text
-        .lines()
-        .skip(usize::from(start > 0))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|elapsed| elapsed.as_secs());
-    Ok((!tail.trim().is_empty()).then(|| (tail.trim().to_owned(), modified)))
+    file.take(PROGRESS_BYTES + 1).read_to_end(&mut bytes)?;
+    let lines = if metadata.len() > PROGRESS_BYTES {
+        bytes
+            .splitn(2, |byte| *byte == b'\n')
+            .nth(1)
+            .unwrap_or_default()
+    } else {
+        &bytes
+    };
+    let tail = printable(lines);
+    Ok((!tail.trim().is_empty()).then(|| Progress {
+        text: tail.trim().to_owned(),
+        modified: modified_seconds(&metadata),
+    }))
+}
+
+/// Return Unix seconds, or None for unavailable or pre-epoch timestamps.
+pub fn modified_seconds(metadata: &Metadata) -> Option<u64> {
+    let modified = metadata.modified().ok()?;
+    Some(modified.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
 /// Decode agent-written bytes as trimmed text without control characters
