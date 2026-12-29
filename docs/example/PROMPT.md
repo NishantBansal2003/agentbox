@@ -1,5 +1,8 @@
-Audit this service for security bugs, starting with authentication and
-payment handling. Confirm each finding with a test, and write the findings to
+Audit this Lightning node for security bugs. Start with what an untrusted
+peer can reach, such as message parsing, onion packets, HTLC handling and
+channel closing. Look for ways to steal funds, crash the node or force a
+channel to close, and compare the code with the spec in `/refs/bolts`.
+Confirm each finding with a test, and write the findings to
 `$AGENTBOX_OUT/REPORT.md`.
 
 Keep plans, notes, logs and build output in `/workspace/scratch`. They

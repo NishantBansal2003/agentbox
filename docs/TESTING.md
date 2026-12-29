@@ -6,9 +6,11 @@
 | CI `vm` | Builds a fresh guest image and runs `signed_out` under QEMU/KVM, including `tests/gondolin-isolation.mjs`. No account is needed. |
 | By hand | `signed_in` needs real Claude and ChatGPT subscriptions. Never store those sign-ins as GitHub secrets. |
 
-Run `signed_in` before a release and after changes to login, clean, sign-in
-handling or agent CLI arguments. No automated real test covers sign-out
-during cleanup, live quota limits, live resizing, nested VMs or browser refresh.
+Run `signed_in` before a release and whenever you change `login`, `clean`,
+sign-in handling or the arguments passed to an agent. The automated VM
+tests leave a few things for you to check by hand, including sign-out
+during cleanup, live quota limits, live resizing, nested VMs and browser
+refresh.
 
 To run `./scripts/check.sh` locally, use Rust with rustfmt and Clippy,
 Taplo, Node.js 22.19 or newer and access to local sockets. Run the
@@ -27,11 +29,11 @@ instrumented suite with `cargo llvm-cov --locked`.
 
 ## Real VMs
 
-Plain `cargo test` ignores both VM tests. If you select one explicitly,
-it requires valid absolute paths and read and write access to `/dev/kvm`.
-Follow the [setup instructions](USAGE.md#set-up) and use a clean image.
-Run these commands from the checkout. Keep the temporary path short so
-QEMU's socket paths fit, and leave room for copies of the guest disk.
+By default, `cargo test` skips both VM tests. To run them, follow the
+[setup instructions](USAGE.md#set-up) and build a clean image. You'll need
+absolute paths and read and write access to `/dev/kvm`. From the checkout,
+choose a temporary folder with room for copies of the guest disk. Keep
+its name short so QEMU's socket paths fit.
 
 ```sh
 export AGENTBOX_SDK="$HOME/agentbox-tools/node_modules/@earendil-works/gondolin/dist/src/index.js"
@@ -40,9 +42,9 @@ export TMPDIR="$(mktemp -d "$HOME/ab.XXXXXX")"
 cargo test --locked --test real signed_out -- --ignored --nocapture
 ```
 
-The next test **uses your subscriptions**. Prepare four new task disks
-with the same SDK and image. Sign in to each yourself. Never use an
-existing task. The restart tasks wait for the test to write `go`.
+The next test **uses your subscriptions**. Use the same SDK and image to
+prepare four new task disks and sign in to each one yourself. Never use
+an existing task. The restart tasks wait for the test to write `go`.
 
 ```sh
 cargo build --locked
@@ -63,9 +65,10 @@ done
 cargo test --locked --test real signed_in -- --ignored --nocapture
 ```
 
-Check the output for individual tasks skipped because they still need
-login. For a signed-in fixture, capture only the disposable task you just
-ran, before cleanup. These commands save raw logs locally. Do not share them.
+Check the output to see whether the test skipped any tasks that still
+need a login. If you need a signed-in fixture, capture only the disposable
+task you just ran, before cleanup. The commands below save raw logs on
+your machine. Do not share them.
 
 ```sh
 umask 077

@@ -1,15 +1,15 @@
 # Architecture
 
-Agentbox is one Rust binary that works on both sides of a VM boundary. On
-the host it checks settings, owns the VM and shows progress. Inside the VM,
-a copy of the same binary prepares the workspace and supervises Claude Code
-or Codex. Between them sits the bridge, a small Node script that drives the
-Gondolin SDK, which runs the VM in QEMU.
+Agentbox runs the same Rust binary on your machine and inside the VM.
+On the host, it checks your settings, manages the VM and shows progress.
+Inside the VM, it prepares the workspace and supervises Claude Code or
+Codex. A small Node script called the bridge uses the Gondolin SDK to
+run the VM in QEMU.
 
-During a background run, the host passes in one command and a few shared
-folders. It gets back a log and the task's `out/` folder. The status you see
-comes from files, locks and the QEMU process on the host, so Agentbox never
-has to ask the VM.
+For a background run, the host shares a few folders and sends one command.
+The host records the output in a log while the agent writes results to
+`out/`. Agentbox can show you how the run is going by reading files, checking
+locks and watching the QEMU process, all on the host.
 
 ```
                HOST                             |              TASK VM
@@ -125,8 +125,8 @@ task disk, so both survive a restart.
 
 ## Run phases
 
-`health` and the dashboard show one of these phases. Agentbox works it out
-each time from the files on the host, checking from top to bottom:
+Whenever you check `health` or view the dashboard, Agentbox checks the host
+files and locks in the order below. The first match determines the phase.
 
 | Phase | Meaning | What you can do |
 | --- | --- | --- |
@@ -152,8 +152,8 @@ its owner:
 | `run/transition.lock` | Allows only one start, stop or resume at a time |
 | `run/ready`, `run/stop`, `run/exit` | Worker is ready, stop requested, exit code |
 
-A run counts as running exactly while its worker lock is held. There is no
-PID file to go stale after a crash.
+If the worker crashes, the system releases its lock. There's no stale PID
+file to make a stopped task look active.
 
 The disk's name is a hash of the workspace mode, image path and project
 path. `login` and `start` also include the agent, so they share a disk,
