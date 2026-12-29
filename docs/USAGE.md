@@ -290,6 +290,15 @@ docker build -t agentbox-guest docs/image
 TMPDIR=$HOME npx --prefix ~/agentbox-tools gondolin build --config docs/image/build.json --output ~/agentbox-guest
 ```
 
+Each build leaves an extra copy of about 5 GB in `~/.cache/gondolin/images`,
+even with `--output`. Agentbox doesn't use these copies. The command below
+asks for confirmation, then removes **every untagged Gondolin image**,
+including those built for other projects. It keeps `~/agentbox-guest`.
+
+```sh
+npx --prefix ~/agentbox-tools gondolin image rm --untagged
+```
+
 Every VM runs the Agentbox executable from your host. The guest must
 allow programs to run from shared folders. It needs a compatible CPU
 architecture, program loader and libraries, including glibc. If Agentbox
