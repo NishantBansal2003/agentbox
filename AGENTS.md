@@ -95,7 +95,7 @@ commit split before editing. Keep unrelated changes out of the diff.
 - Inline unit tests in a final `#[cfg(test)] mod tests` when the combined
   file stays around 500 lines or fewer. Name them
   `<function>_<situation>` and keep inline tests free of comments.
-- Run `./scripts/check.sh` for the same checks as CI. It requires Taplo,
+- Run `./scripts/check.sh` for the checks in CI `check`. It requires Taplo,
   rustfmt, Clippy and Node.js 22.19 or newer. It checks TOML and Rust
   formatting, runs strict Clippy, builds the project, runs the Rust tests
   and runs the offline Gondolin check in `tests/gondolin-clean.mjs`.
@@ -129,9 +129,9 @@ commit split before editing. Keep unrelated changes out of the diff.
   `<function>_<situation>`. Each test checks one behaviour or one failure.
   Use a table for inputs that check the same rule, and include the input in
   each assertion message.
-- Tests that need KVM or real agents, such as
-  `tests/gondolin-isolation.mjs`, stay outside `./scripts/check.sh` and are
-  run manually.
+- Keep VM tests outside `./scripts/check.sh`. The CI `vm` job runs
+  `signed_out`, including `tests/gondolin-isolation.mjs`. Run `signed_in`
+  by hand with disposable tasks as described in `docs/TESTING.md`.
 
 ## Git
 
