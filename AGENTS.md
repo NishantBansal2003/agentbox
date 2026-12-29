@@ -68,8 +68,7 @@ commit split before editing. Keep unrelated changes out of the diff.
 ## Documentation
 
 - Start each module with a short `//!` summary, except inline test
-  modules. List modules in the crate root once it has them. Document
-  public items and fields.
+  modules. List modules in the crate root. Document public items and fields.
 - Document error and panic conditions when the signature and error type
   do not already make them clear. An error variant needs no doc comment
   when its message already explains it.
@@ -85,16 +84,12 @@ commit split before editing. Keep unrelated changes out of the diff.
   the regression test fails before the fix. Avoid redundant tests.
 - Cover boundaries and failures. Derive limits from constants and
   assert exact validation errors. Test malformed and truncated inputs.
-- Give each test one behavior or failure to verify. Use a table for
-  inputs that verify the same rule, and include the input in assertion
-  failures.
 - Order tests by the execution flow they cover. Keep related cases together
   and place test helpers below the tests that call them within each file.
 - Keep tests deterministic and offline. Prefer local files and sockets.
   Use recorded fixtures or fake agents for repeatable session tests.
 - Inline unit tests in a final `#[cfg(test)] mod tests` when the combined
-  file stays around 500 lines or fewer. Name them
-  `<function>_<situation>` and keep inline tests free of comments.
+  file stays around 500 lines or fewer. Keep inline tests free of comments.
 - Run `./scripts/check.sh` for the checks in CI `check`. It requires Taplo,
   rustfmt, Clippy and Node.js 22.19 or newer. It checks TOML and Rust
   formatting, runs strict Clippy, builds the project, runs the Rust tests
