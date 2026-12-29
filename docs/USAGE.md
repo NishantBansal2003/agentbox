@@ -278,6 +278,7 @@ list excludes Codex CLI. Never send tokens to support.
 Run these commands from the Agentbox checkout. The first builds an Ubuntu
 26.04 image with both agents, Docker and development tools. The second
 turns it into the guest image used by `run.toml`.
+The build needs several GB of temporary space, which may not fit in `/tmp`.
 
 **Before updating, finish and clean up tasks that use the old image.**
 Include tasks where you signed in but never started work. Booting an old
@@ -286,7 +287,7 @@ match.
 
 ```sh
 docker build -t agentbox-guest docs/image
-npx --prefix ~/agentbox-tools gondolin build --config docs/image/build.json --output ~/agentbox-guest
+TMPDIR=$HOME npx --prefix ~/agentbox-tools gondolin build --config docs/image/build.json --output ~/agentbox-guest
 ```
 
 Every VM runs the Agentbox executable from your host. The guest must
