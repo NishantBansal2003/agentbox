@@ -1,4 +1,4 @@
-//! Opt-in VM checks. See docs/TESTING.md for the required disposable tasks.
+//! Signed-out VM checks for CI and signed-in checks for disposable tasks.
 
 use serde::Deserialize;
 use std::env;
@@ -22,13 +22,9 @@ struct Health {
 #[test]
 #[ignore = "needs KVM and a clean guest image"]
 fn signed_out() {
-    let (Some(sdk), Some(image)) = (asset("AGENTBOX_SDK"), asset("AGENTBOX_IMAGE")) else {
-        return;
-    };
-    if !Path::new("/dev/kvm").exists() {
-        eprintln!("Skipping VM checks because /dev/kvm is missing");
-        return;
-    }
+    let sdk = asset("AGENTBOX_SDK", Path::is_file);
+    let image = asset("AGENTBOX_IMAGE", Path::is_dir);
+    require_kvm();
     // This also tests open stdin, both workspace modes, persistent edits,
     // reference permissions and the boundary around unshared host files.
     assert!(
@@ -66,13 +62,8 @@ fn signed_out() {
 #[test]
 #[ignore = "uses four disposable tasks signed in by the operator"]
 fn signed_in() {
-    if !Path::new("/dev/kvm").exists() {
-        eprintln!("Skipping signed-in checks because /dev/kvm is missing");
-        return;
-    }
-    let Some(root) = asset("AGENTBOX_SIGNED_TASKS") else {
-        return;
-    };
+    let root = asset("AGENTBOX_SIGNED_TASKS", Path::is_dir);
+    require_kvm();
     for agent in ["claude", "codex"] {
         for kind in ["finish", "restart"] {
             let task = root.join(format!("{agent}-{kind}"));
@@ -105,14 +96,19 @@ fn signed_in() {
     }
 }
 
-fn asset(key: &str) -> Option<PathBuf> {
-    let path = env::var_os(key)
+fn asset(key: &str, valid: fn(&Path) -> bool) -> PathBuf {
+    env::var_os(key)
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.exists());
-    if path.is_none() {
-        eprintln!("Skipping VM checks. Set {key} to an existing absolute path.");
-    }
-    path
+        .filter(|path| path.is_absolute() && valid(path))
+        .unwrap_or_else(|| panic!("Set {key} to a valid absolute path. See docs/TESTING.md."))
+}
+
+fn require_kvm() {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .expect("Enable KVM and allow read and write access to /dev/kvm");
 }
 
 fn run(task: &Path, args: &[&str]) -> Vec<u8> {

@@ -1,30 +1,42 @@
 # Testing Agentbox
 
-Run `./scripts/check.sh` with Rust, Taplo, Node.js 22.19+ and local sockets.
-It includes the offline Gondolin cleanup check. Run the instrumented suite
-with `cargo llvm-cov --locked`. The two real tests are ignored by default.
+| Where | What runs |
+| --- | --- |
+| CI `check` | `./scripts/check.sh` checks formatting, runs strict Clippy, builds Agentbox and runs the offline Rust and Gondolin tests. |
+| CI `vm` | Builds a fresh guest image and runs `signed_out` under QEMU/KVM, including `tests/gondolin-isolation.mjs`. No account is needed. |
+| By hand | `signed_in` needs real Claude and ChatGPT subscriptions. Never store those sign-ins as GitHub secrets. |
+
+Run `signed_in` before a release and after changes to login, clean, sign-in
+handling or agent CLI arguments. No automated real test covers sign-out
+during cleanup, live quota limits, live resizing, nested VMs or browser refresh.
+
+To run `./scripts/check.sh` locally, use Rust with rustfmt and Clippy,
+Taplo, Node.js 22.19 or newer and access to local sockets. Run the
+instrumented suite with `cargo llvm-cov --locked`.
 
 | Feature | Automated checks | Real check or gap |
 | --- | --- | --- |
 | check, agent, model, effort and asset paths | Config tables, CLI diagnostics and recorded argv | VM boot, model acceptance needs an account |
 | exec, workspace modes, references and host paths | Guest setup, CLI requests and locks | Both modes, open stdin, host isolation and persistent edits |
-| start, stop, resume, CPU, RAM and disk limits | Lifecycle story, saved plan and resized requests | Signed-out restart, live resize untested |
-| logs, health and dashboard | Follow, blockers, JSON, local HTTP and page snapshots | VM health, browser refresh untested |
-| login and clean | Isolated commands, cancellation, rejection and recovery | Signed-out cleanup, real revocation needs an account |
+| start, stop, resume, CPU, RAM and disk limits | Lifecycle story, saved plan and resized requests | Signed-out restart |
+| logs, health and dashboard | Follow, blockers, JSON, local HTTP and page snapshots | VM health |
+| login and clean | Isolated commands, cancellation, rejection and recovery | Signed-out cleanup |
 | attempts, timeout, session reuse and DONE | Supervisor transcripts, recorded CLI arguments and simulated clock | Signed-in result and interrupted task |
-| Stalls, quota and expired sign-in | Backoff, checkpoint and diagnostic tests | Signed-out preflight, live quota untested |
-| Kernel arguments and nested KVM | Launch settings and exec refusal | Nested VMs untested |
+| Stalls, quota and expired sign-in | Backoff, checkpoint and diagnostic tests | Signed-out preflight |
+| Kernel arguments and nested KVM | Launch settings and exec refusal | None |
 
 ## Real VMs
 
-Use a clean guest image and a temporary folder on a disk with room for
-VM images. Run these commands from the checkout. The signed-out test
-includes `tests/gondolin-isolation.mjs` and uses both installed agents.
+Plain `cargo test` ignores both VM tests. If you select one explicitly,
+it requires valid absolute paths and read and write access to `/dev/kvm`.
+Follow the [setup instructions](USAGE.md#set-up) and use a clean image.
+Run these commands from the checkout. Keep the temporary path short so
+QEMU's socket paths fit, and leave room for copies of the guest disk.
 
 ```sh
 export AGENTBOX_SDK="$HOME/agentbox-tools/node_modules/@earendil-works/gondolin/dist/src/index.js"
 export AGENTBOX_IMAGE="$HOME/agentbox-guest"
-export TMPDIR="$(mktemp -d "$HOME/agentbox-tests.XXXXXX")"
+export TMPDIR="$(mktemp -d "$HOME/ab.XXXXXX")"
 cargo test --locked --test real signed_out -- --ignored --nocapture
 ```
 
@@ -51,9 +63,9 @@ done
 cargo test --locked --test real signed_in -- --ignored --nocapture
 ```
 
-Check the output for skips. For a signed-in fixture, capture only the
-disposable task you just ran, before cleanup. These commands save raw
-logs locally. Do not share them.
+Check the output for individual tasks skipped because they still need
+login. For a signed-in fixture, capture only the disposable task you just
+ran, before cleanup. These commands save raw logs locally. Do not share them.
 
 ```sh
 umask 077

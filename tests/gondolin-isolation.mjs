@@ -1,4 +1,4 @@
-// Manual boundary check for Gondolin 0.14.0 with QEMU/KVM installed.
+// The signed_out test runs this Gondolin 0.14.0 check in CI and locally.
 // Pass the Agentbox binary, Gondolin's dist/src/index.js and a local image.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
