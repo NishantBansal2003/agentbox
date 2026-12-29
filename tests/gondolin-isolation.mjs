@@ -74,6 +74,7 @@ plain = "plain"
       test ! -e .git/config
       test ! -e .git/hooks/pre-commit
       if (echo changed > .git/config) 2>/dev/null; then exit 11; fi
+      perl -e 'exit(rename(".git", "moved") ? 18 : 0)'
       echo guest-output > "$AGENTBOX_OUT/result"
       echo guest-ref > .git/refs/fixture
       if wget -q -T 5 -O /dev/null http://192.168.127.1:${port}/; then exit 12; fi
