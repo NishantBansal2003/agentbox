@@ -298,21 +298,7 @@ impl Target {
         }
         match report.outcome {
             LogoutOutcome::Absent if report.observations.is_empty() => Ok(false),
-            LogoutOutcome::Exit(0) => {
-                let mut last = None;
-                for observation in report.observations {
-                    if observation.target == *self {
-                        if (200..300).contains(&observation.status) {
-                            return Ok(true);
-                        }
-                        last = Some(observation.status);
-                    }
-                }
-                Err(fail(&last.map_or_else(
-                    || "no matching revocation response".into(),
-                    |status| format!("revocation returned HTTP {status}"),
-                )))
-            }
+            LogoutOutcome::Exit(0) => self.check_responses(report.observations),
             LogoutOutcome::Exit(code) => Err(fail(&format!("logout exited {code}"))),
             LogoutOutcome::InvalidStore => Err(fail("cannot check credential store")),
             LogoutOutcome::Unavailable => Err(fail("cannot run provider CLI")),
@@ -321,6 +307,25 @@ impl Target {
                 Err(fail("invalid guest logout result"))
             }
         }
+    }
+
+    /// Any matching success counts. Otherwise report the last matching status.
+    fn check_responses(&self, observations: Vec<Observation>) -> Result<bool, GondolinError> {
+        let mut last = None;
+        for observation in observations {
+            if observation.target != *self {
+                continue;
+            }
+            if (200..300).contains(&observation.status) {
+                return Ok(true);
+            }
+            last = Some(observation.status);
+        }
+        let reason = last.map_or_else(
+            || "no matching revocation response".into(),
+            |status| format!("revocation returned HTTP {status}"),
+        );
+        Err(GondolinError::Logout(self.provider.clone(), reason))
     }
 }
 
@@ -627,6 +632,16 @@ fn rewind_report(file: &mut File) -> io::Result<u64> {
 mod tests {
     use super::*;
     use std::process::ExitStatus;
+
+    #[test]
+    fn check_responses_accepts_success_before_a_failed_retry() {
+        let target = Target::new("codex", "auth.openai.com", "/oauth/revoke");
+        let observations = [200, 503].map(|status| Observation {
+            target: target.clone(),
+            status,
+        });
+        assert!(target.check_responses(observations.into()).unwrap());
+    }
 
     #[test]
     fn exit_code_preserves_signal_status() {
