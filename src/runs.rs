@@ -24,7 +24,7 @@ pub const POLL: Duration = Duration::from_millis(50);
 pub const VM_WORKER_COMMAND: &str = "__vm-worker";
 /// Most bytes of PROGRESS.md, counted from its end, that the dashboard reads.
 /// It keeps a runaway file from making every page load slow.
-pub const PROGRESS_BYTES: u64 = 1024 * 1024;
+const PROGRESS_BYTES: u64 = 1024 * 1024;
 
 /// A run's private state directory and the files Agentbox keeps in it.
 pub struct RunState {

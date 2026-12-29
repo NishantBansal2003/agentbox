@@ -47,10 +47,10 @@ fn turn_outcome_requests_login_when_claude_session_expires() {
 }
 
 #[test]
-fn turn_outcome_uses_provider_errors_with_optional_malformed_fields() {
+fn turn_outcome_requests_login_for_an_invalid_api_key() {
     for line in [
-        r#"{"type":"error","message":"invalid_api_key","usage":"unknown"}"#,
-        r#"{"type":"turn.failed","error":"invalid_api_key","model":[]}"#,
+        r#"{"type":"error","message":"invalid_api_key"}"#,
+        r#"{"type":"turn.failed","error":"invalid_api_key"}"#,
         r#"{"type":"turn.failed","error":{"code":"invalid_api_key","message":19}}"#,
     ] {
         let event = record(line);

@@ -158,7 +158,6 @@ pub struct Request {
     #[serde(skip)]
     pub logout: Option<Logout>,
     /// Settings sent only for start and resume through the detached worker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
 }
 

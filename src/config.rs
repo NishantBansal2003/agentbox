@@ -89,7 +89,7 @@ struct Manifest {
     /// Turn budget and session reuse settings.
     #[serde(default)]
     recovery: Recovery,
-    /// Resource requests checked against the selected command.
+    /// Guest memory, CPU and disk sizes.
     #[serde(default)]
     limits: Limits,
     /// Requested guest capabilities.

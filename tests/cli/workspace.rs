@@ -1,4 +1,4 @@
-//! Workspace input validation shared by both VM modes.
+//! Workspace validation through check and start.
 
 use super::CLAUDE;
 use crate::common::{Sandbox, assert_command_failure};

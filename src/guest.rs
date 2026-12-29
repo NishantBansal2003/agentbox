@@ -27,7 +27,7 @@ pub const PROMPT: &str = "PROMPT.md";
 /// Persistent subscription home shared by login and background work.
 pub const HOME: &str = "/var/lib/agentbox/auth";
 /// The SDK default omits /usr/local, where image tools often live.
-pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Guest result, separate from the host's response observations.
 #[derive(Serialize, Deserialize)]

@@ -80,8 +80,8 @@ impl DashboardArgs {
 /// Respond to requests addressed to this listener until it closes.
 fn serve(server: &Server, source: &Source, zone: &TimeZone) {
     let address = server.server_addr().to_string();
-    // Keep each task's summary between refreshes and read only new lines.
-    let mut summaries = HashMap::new();
+    // Keep each task's log summary and VM samples between refreshes.
+    let mut caches = HashMap::new();
     for request in server.incoming_requests() {
         let same_host = request
             .headers()
@@ -91,7 +91,7 @@ fn serve(server: &Server, source: &Source, zone: &TimeZone) {
             let _ = request.respond(Response::empty(404));
             continue;
         }
-        let response = match render(source, zone, &mut summaries) {
+        let response = match render(source, zone, &mut caches) {
             Ok(html) => {
                 let mut response = Response::from_string(html);
                 if let Ok(header) = Header::from_bytes("Content-Type", "text/html; charset=utf-8") {

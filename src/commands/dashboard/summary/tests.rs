@@ -20,7 +20,7 @@ fn update_reuses_the_summary_when_the_log_has_not_changed() {
 }
 
 #[test]
-fn update_counts_each_line_once() {
+fn update_reads_each_line_once() {
     let log = tempfile::NamedTempFile::new().unwrap();
     let mut summary = LogSummary::default();
     for _ in 0..2 {

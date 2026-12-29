@@ -109,7 +109,7 @@ impl Runner {
                 .ok()
         };
         fs::create_dir_all(&self.output_dir)?;
-        // Store the checkpoint beside out in the workspace volume. Fresh
+        // Store the checkpoint beside out on the task disk. Fresh
         // sessions still honor a saved quota reset.
         let mut checkpoint = Checkpoint::load(
             self.output_dir

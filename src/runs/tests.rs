@@ -44,7 +44,6 @@ fn artifact_rejects_a_symlinked_output_directory() {
 #[test]
 fn read_progress_returns_the_whole_file_and_its_time() {
     let root = tempfile::tempdir().unwrap();
-    // Larger than a smaller byte limit would read, well within this one.
     let lines: Vec<_> = (0..20_000).map(|index| format!("line {index}")).collect();
     let path = root.path().join("PROGRESS.md");
     fs::write(&path, lines.join("\n") + "\n\n").unwrap();

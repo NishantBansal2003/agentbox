@@ -9,11 +9,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
-/// Number of rows shown under recent tool calls for each task. Consecutive
+/// Number of rows shown under Recent actions for each task. Consecutive
 /// identical calls share a row.
 const RECENT_TOOLS: usize = 10;
-/// Number of recent tool calls kept for each task, so that a failure can
-/// still name a call that is no longer shown.
+/// Number of recent tool calls kept for each task. More than
+/// [`RECENT_TOOLS`], because identical calls merge into one row.
 const TOOL_HISTORY: usize = 100;
 /// Longest command kept for a tool call, in characters. Longer ones are cut.
 const COMMAND_CHARS: usize = 2000;
@@ -30,7 +30,7 @@ const FINISHED_TASKS: usize = 5;
 /// log was started again, even if it has since grown past the old size.
 const LOG_CHECK_BYTES: usize = 64;
 
-/// Model usage and latest activity reconstructed from a task's retained log.
+/// Models, quotas, tasks and latest activity read from a task's retained log.
 #[derive(Default)]
 pub struct RunSummary {
     /// Model of the lead agent's latest message, else of its session.
@@ -105,7 +105,7 @@ pub struct Quota {
     pub reset: Option<u64>,
 }
 
-/// One tool call shown under recent tool calls or recent errors.
+/// One tool call shown under Recent actions.
 pub struct ToolCall {
     /// Who made the call: `lead`, or the subagent's name.
     pub agent: String,
@@ -115,7 +115,7 @@ pub struct ToolCall {
     pub id: Option<String>,
     /// What the call runs or works on, cut to [`COMMAND_CHARS`].
     pub command: Option<String>,
-    /// Time of the call, or of the failure in recent errors, in Unix seconds.
+    /// Time of the call in Unix seconds.
     pub at: Option<u64>,
     /// Output of a failed call, kept by [`keep_error`].
     pub error: Option<String>,
@@ -124,12 +124,12 @@ pub struct ToolCall {
 /// A subagent or background command that Claude reported starting.
 pub struct BackgroundTask {
     /// Claude's ID for the task, which its later events repeat.
-    pub id: String,
+    id: String,
     /// Whether the task is a subagent rather than a background command.
     pub subagent: bool,
     /// ID of the lead's call that first started a subagent, which the
     /// subagent's events name as their parent.
-    pub call: Option<String>,
+    call: Option<String>,
     /// The subagent's description or the command, cut to [`COMMAND_CHARS`].
     pub description: Option<String>,
     /// What a running subagent does now, cut to [`LINE_CHARS`].
@@ -157,7 +157,7 @@ pub struct LogSummary {
     offset: u64,
     /// The last [`LOG_CHECK_BYTES`] bytes before `offset`, or fewer.
     tail: Vec<u8>,
-    /// Totals and activity from the lines before `offset`.
+    /// Summary of the lines before `offset`.
     pub summary: RunSummary,
 }
 
@@ -307,7 +307,7 @@ impl RunSummary {
         let id = call.id.text();
         let command = call.command();
         if parent.is_none()
-            && matches!(tool, "Agent" | "Task")
+            && tool == "Agent"
             && let (Some(id), Some(name)) = (id, command)
         {
             self.subagents.entry(id.into()).or_default().name = Some(cut(name, AGENT_CHARS));

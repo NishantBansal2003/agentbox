@@ -158,8 +158,8 @@ impl Agent {
         };
     }
 
-    /// The executable name also identifies the provider in manifests, run
-    /// metadata and checkpoints.
+    /// The executable name also identifies the provider in manifests, disk
+    /// names and checkpoints.
     pub fn name(self) -> &'static str {
         match self {
             Self::Claude => "claude",
