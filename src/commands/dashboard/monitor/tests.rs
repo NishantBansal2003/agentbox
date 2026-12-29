@@ -23,8 +23,8 @@ fn sample_measures_the_process_that_runs_the_disk() {
         .unwrap();
     vm.stdout.take().unwrap().read_exact(&mut [0]).unwrap();
     let mut monitor = VmMonitor::default();
-    let first = monitor.sample(disk.path(), Some(1), 100);
-    let second = monitor.sample(disk.path(), Some(1), 100);
+    let first = monitor.sample(disk.path(), 100);
+    let second = monitor.sample(disk.path(), 100);
     vm.kill().unwrap();
     vm.wait().unwrap();
     assert_eq!(scenario::call(root.path(), 0).argv, [drive]);
@@ -44,7 +44,7 @@ fn sample_forgets_a_process_that_exited_but_keeps_the_disk_history() {
         cpu: Some(0.5),
         disk_history: VecDeque::from([DiskSample { at: 100, bytes: 0 }]),
     };
-    let usage = monitor.sample(disk.path(), Some(1), 100 + DISK_SAMPLE_SECONDS);
+    let usage = monitor.sample(disk.path(), 100 + DISK_SAMPLE_SECONDS);
     assert_eq!(
         (monitor.pid, monitor.cpu, usage.cpu, usage.memory),
         (None, None, None, None)
@@ -153,23 +153,23 @@ fn resident_bytes_reads_vmrss() {
 }
 
 #[test]
-fn cpu_fraction_divides_by_wall_time_and_cores() {
+fn busy_cores_divides_cpu_time_by_elapsed_time() {
     let second = Duration::from_secs(1);
     let overflow = u64::from(u32::MAX) + 1;
-    for (ticks, elapsed, rate, cpus, expected) in [
-        (400, second, 100, 4, Some(1.0)),
-        (100, second * 2, 100, 4, Some(0.125)),
-        (0, second, 100, 4, Some(0.0)),
-        (100, Duration::ZERO, 100, 4, None),
-        (100, second, 100, 0, None),
-        (100, second, 0, 4, None),
-        (100, second, overflow, 4, None),
-        (overflow, second, 100, 4, None),
+    for (ticks, elapsed, rate, expected) in [
+        (100, second, 100, Some(1.0)),
+        (400, second, 100, Some(4.0)),
+        (100, second * 2, 100, Some(0.5)),
+        (0, second, 100, Some(0.0)),
+        (100, Duration::ZERO, 100, None),
+        (100, second, 0, None),
+        (100, second, overflow, None),
+        (overflow, second, 100, None),
     ] {
         assert_eq!(
-            cpu_fraction(ticks, elapsed, rate, cpus),
+            busy_cores(ticks, elapsed, rate),
             expected,
-            "{ticks} {elapsed:?} {rate} {cpus}"
+            "{ticks} {elapsed:?} {rate}"
         );
     }
 }

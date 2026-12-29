@@ -548,7 +548,7 @@ fn text_expands_only_when_the_headline_omits_content() {
 fn vm_meters_show_usage_and_limits() {
     let plan = plan(r#""memory_gib":8,"disk_gib":40,"cpus":4"#);
     let usage = VmUse {
-        cpu: Some(0.5),
+        cpu: Some(2.0),
         memory: Some(2 * 1_073_741_824),
         disk: Some(36 * 1_073_741_824),
         disk_growth: Some(DiskGrowth {
@@ -590,6 +590,17 @@ fn vm_meters_show_usage_and_limits() {
 }
 
 #[test]
+fn vm_meters_use_two_vcpus_by_default() {
+    let usage = VmUse {
+        cpu: Some(1.0),
+        ..VmUse::default()
+    };
+    let meters = vm_meters(&usage, &plan(""));
+    assert_eq!(meters[0].value.as_deref(), Some("50%"));
+    assert_eq!(meters[0].note, "of 2 vCPUs");
+}
+
+#[test]
 fn vm_meters_call_growth_below_a_tenth_of_a_gib_unchanged() {
     const HALF_TENTH_GIB: u64 = (1_u64 << 30).div_ceil(20);
     for (grown, expected) in [
@@ -623,7 +634,7 @@ fn vm_meters_show_partial_samples() {
     };
     let meters = vm_meters(&usage, &plan(""));
     assert!(meters.iter().all(|m| m.value.is_none()));
-    assert_eq!(meters[0].note, "of one core");
+    assert_eq!(meters[0].note, "of 2 vCPUs");
     assert_eq!(meters[1].note, "includes the guest's file cache");
     assert_eq!(
         meters[2].note,
@@ -878,7 +889,7 @@ fn snapshot_task(phase: Phase, clock: &Clock) -> Task {
     if run.running {
         run.vm = vm_meters(
             &VmUse {
-                cpu: Some(0.2),
+                cpu: Some(0.4),
                 disk: Some(4 << 30),
                 ..Default::default()
             },

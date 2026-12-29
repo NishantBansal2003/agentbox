@@ -172,7 +172,7 @@ impl Task {
                 if run.running
                     && let Some(disk) = &plan.disk
                 {
-                    let usage = cache.vm.sample(disk, plan.cpus, clock.now);
+                    let usage = cache.vm.sample(disk, clock.now);
                     run.vm = vm_meters(&usage, &plan);
                 }
                 run.settings = Some(Settings::new(&plan, summary));
@@ -596,15 +596,16 @@ fn turn_tile(turn: u16, limit: u16) -> Tile {
 }
 
 fn vm_meters(usage: &VmUse, plan: &Request) -> Vec<Meter> {
-    let cpus = plan
-        .cpus
-        .map_or_else(|| "one core".to_owned(), |cpus| format!("{cpus} vCPUs"));
+    /// Number of vCPUs Gondolin assigns when the task omits `limits.cpus`.
+    const DEFAULT_CPUS: u16 = 2;
+    let cpus = plan.cpus.unwrap_or(DEFAULT_CPUS);
+    let cpu = usage.cpu.map(|cores| cores / f64::from(cpus));
     // CPU use needs two samples, so a VM found by the first sample shows
     // that it is being measured.
-    let cpu_note = if usage.cpu.is_none() && usage.memory.is_some() {
-        format!("measuring… · of {cpus}")
+    let cpu_note = if cpu.is_none() && usage.memory.is_some() {
+        format!("measuring… · of {cpus} vCPUs")
     } else {
-        format!("of {cpus}")
+        format!("of {cpus} vCPUs")
     };
     let memory = fraction(usage.memory, plan.memory_gib);
     let memory_note = join_notes(&[
@@ -629,7 +630,7 @@ fn vm_meters(usage: &VmUse, plan: &Request) -> Vec<Meter> {
     ]);
 
     vec![
-        Meter::new("CPU".into(), usage.cpu, "", cpu_note),
+        Meter::new("CPU".into(), cpu, "", cpu_note),
         Meter::new("Memory".into(), memory, "plain", memory_note),
         Meter::new("Disk image".into(), disk, level(disk), disk_note),
     ]

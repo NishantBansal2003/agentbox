@@ -20,7 +20,7 @@ pub struct VmMonitor {
     pid: Option<u32>,
     /// CPU time in clock ticks at the previous sample, and when it was taken.
     last_cpu: Option<(u64, Instant)>,
-    /// CPU use between the last two samples, as a fraction of all vCPUs.
+    /// Average number of busy cores between the last two samples.
     cpu: Option<f64>,
     /// Disk image sizes in bytes and when they were measured, in Unix
     /// seconds, oldest first. They span at most [`DISK_TREND_SECONDS`].
@@ -44,7 +44,7 @@ pub struct DiskGrowth {
 /// A task VM's resource use as seen from the host.
 #[derive(Default)]
 pub struct VmUse {
-    /// CPU use as a fraction of the VM's vCPUs.
+    /// CPU use in busy cores. One fully occupied core counts as 1.0.
     pub cpu: Option<f64>,
     /// Resident memory of the QEMU process in bytes. It includes the guest's
     /// page cache, so it rises to the VM's limit and stays there.
@@ -58,10 +58,9 @@ pub struct VmUse {
 
 impl VmMonitor {
     /// Sample the QEMU process that runs `disk` at `now`, in Unix seconds,
-    /// finding it again when the VM has restarted. CPU use needs two
-    /// samples, so the first has none. `cpus` is the VM's vCPU count, or one
-    /// core when unknown.
-    pub fn sample(&mut self, disk: &Path, cpus: Option<u16>, now: u64) -> VmUse {
+    /// finding it again when the VM has restarted. Measuring busy cores
+    /// needs two samples, so the first has no CPU reading.
+    pub fn sample(&mut self, disk: &Path, now: u64) -> VmUse {
         let disk_bytes = fs::metadata(disk)
             .ok()
             .map(|metadata| metadata.blocks().saturating_mul(512));
@@ -85,11 +84,10 @@ impl VmMonitor {
         if let Some(ticks) = ticks {
             let sampled = Instant::now();
             if let Some((previous, at)) = self.last_cpu {
-                self.cpu = cpu_fraction(
+                self.cpu = busy_cores(
                     ticks.saturating_sub(previous),
                     sampled.duration_since(at),
                     rustix::param::clock_ticks_per_second(),
-                    cpus.unwrap_or(1),
                 );
             }
             self.last_cpu = Some((ticks, sampled));
@@ -177,12 +175,12 @@ fn resident_bytes(status: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-/// Return CPU time used over `elapsed` as a fraction of `cpus` cores.
-fn cpu_fraction(ticks: u64, elapsed: Duration, ticks_per_second: u64, cpus: u16) -> Option<f64> {
+/// Return the average number of cores occupied over `elapsed`.
+fn busy_cores(ticks: u64, elapsed: Duration, ticks_per_second: u64) -> Option<f64> {
     let ticks = f64::from(u32::try_from(ticks).ok()?);
     let ticks_per_second = f64::from(u32::try_from(ticks_per_second).ok()?);
-    let capacity = elapsed.as_secs_f64() * ticks_per_second * f64::from(cpus);
-    (capacity > 0.0).then_some(ticks / capacity)
+    let ticks_per_core = elapsed.as_secs_f64() * ticks_per_second;
+    (ticks_per_core > 0.0).then_some(ticks / ticks_per_core)
 }
 
 #[cfg(test)]
