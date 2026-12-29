@@ -3,11 +3,12 @@
 | Where | What runs |
 | --- | --- |
 | CI `check` | `./scripts/check.sh` checks formatting, runs strict Clippy, builds Agentbox and runs the offline Rust and Gondolin tests. |
-| CI `vm` | Builds a fresh guest image and runs `signed_out` under QEMU/KVM, including `tests/gondolin-isolation.mjs`. No account is needed. |
+| CI `vm` | Builds a fresh guest image and runs `signed_out` with the static x86-64 musl binary on the host and in QEMU/KVM, including `tests/gondolin-isolation.mjs`. No account is needed. |
+| Release on a `v*` tag | Runs both CI jobs, checks the tag and changelog, then builds and attests the archive and creates a draft GitHub release. |
 | By hand | `signed_in` needs real Claude and ChatGPT subscriptions. Never store those sign-ins as GitHub secrets. |
 
-Run `signed_in` before a release and whenever you change `login`, `clean`,
-sign-in handling or the arguments passed to an agent. The automated VM
+Run `signed_in` before a stable release and whenever you change `login`,
+`clean`, sign-in handling or the arguments passed to an agent. The automated VM
 tests leave a few things for you to check by hand, including sign-out
 during cleanup, live quota limits, live resizing, nested VMs and browser
 refresh.
@@ -39,7 +40,8 @@ its name short so QEMU's socket paths fit.
 export AGENTBOX_SDK="$HOME/agentbox-tools/node_modules/@earendil-works/gondolin/dist/src/index.js"
 export AGENTBOX_IMAGE="$HOME/agentbox-guest"
 export TMPDIR="$(mktemp -d "$HOME/ab.XXXXXX")"
-cargo test --locked --test real signed_out -- --ignored --nocapture
+rustup target add x86_64-unknown-linux-musl
+cargo test --locked --target x86_64-unknown-linux-musl --test real signed_out -- --ignored --nocapture
 ```
 
 The next test **uses your subscriptions**. Use the same SDK and image to
@@ -92,6 +94,25 @@ for name in claude-finish claude-restart codex-finish codex-restart; do
   ./target/debug/agentbox stop "$task" && ./target/debug/agentbox clean "$task"
 done
 ```
+
+## Release
+
+The workflow marks a version with a hyphen as a GitHub pre-release.
+The stable release needs its own version bump and changelog section.
+
+1. Before a stable release, run [the signed-in VM test](#real-vms) with
+   disposable tasks. This step is optional for a release candidate.
+2. Set the package version in `Cargo.toml` and run `cargo check` to update
+   `Cargo.lock`. Check that the Agentbox version matches in both files.
+3. Write the release notes in [CHANGELOG.md](../CHANGELOG.md) under an
+   exact version heading such as `## 0.1.0-rc.1`. Merge the changes into
+   `master`.
+4. From the merged commit, create and push a signed tag. For example, run
+   `git tag -s v0.1.0-rc.1 -m "Agentbox 0.1.0-rc.1"` and
+   `git push origin v0.1.0-rc.1`.
+5. After CI passes, review the draft on GitHub. Check the notes, archive,
+   `SHA256SUMS` and [build attestation](USAGE.md#download-a-release) before
+   you publish it.
 
 ## Offline CLI tests
 

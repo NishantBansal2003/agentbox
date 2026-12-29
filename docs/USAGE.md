@@ -6,15 +6,54 @@ To run Agentbox, you need an x86-64 Linux machine with read and write
 access to `/dev/kvm` and a Claude or ChatGPT subscription. Agentbox does not
 support API keys.
 
-Install stable Rust, Node.js 22.19 or newer with npm, Docker, QEMU with
-`qemu-img`, e2fsprogs and lz4. Make sure `~/.cargo/bin` is on your `PATH`,
-then run these commands from the Agentbox checkout to install Agentbox and
-the Gondolin runtime.
+Install Node.js 22.19 or newer with npm, Docker, QEMU with `qemu-img`,
+e2fsprogs and lz4. Then install the Gondolin runtime that starts the VM.
+
+```sh
+mkdir -p ~/agentbox-tools
+npm install --prefix ~/agentbox-tools @earendil-works/gondolin@0.14.0
+```
+
+### Download a release
+
+Choose a tag from the
+[release page](https://github.com/NishantBansal2003/agentbox/releases).
+Use a recent GitHub CLI (`gh`) with `gh attestation verify` and sign in
+with `gh auth login` if needed. From an empty folder, download the archive
+and checksum for that tag.
+
+```sh
+tag=v0.1.0-rc.1
+folder="agentbox-$tag-x86_64-linux"
+archive="$folder.tar.gz"
+gh release download "$tag" --repo NishantBansal2003/agentbox \
+  --pattern "$archive" --pattern SHA256SUMS
+sha256sum -c SHA256SUMS
+gh attestation verify "$archive" --repo NishantBansal2003/agentbox
+```
+
+The checksum detects a corrupted download. The attestation verifies
+that the archive came from a workflow in the Agentbox repository. Only
+continue if both checks pass. In the same shell, unpack the release and
+install the binary. Keep the folder for the guest image build.
+
+```sh
+tar -xzf "$archive"
+cd "$folder"
+install -Dm755 agentbox "$HOME/.local/bin/agentbox"
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Add the `export` line to your shell profile if `~/.local/bin` isn't already
+on your `PATH` in new shells.
+
+### Build from source instead
+
+If you prefer to build from a checkout, install stable Rust and make sure
+`~/.cargo/bin` is on your `PATH`. Run this from the root of the checkout.
 
 ```sh
 cargo install --locked --path .
-mkdir -p ~/agentbox-tools
-npm install --prefix ~/agentbox-tools @earendil-works/gondolin@0.14.0
 ```
 
 ## Build or update the guest image
@@ -27,9 +66,10 @@ every task that uses it**, including any you signed in to but never started.
 If you boot an old disk with a new kernel, Docker can break because the
 kernel modules no longer match.
 
-From the same checkout, build an Ubuntu 26.04 image with both agents, Docker
-and development tools. The second command turns it into the guest image
-you'll name in `run.toml`. It uses your home folder for several GB of
+From the unpacked release folder or the root of the checkout, build an
+Ubuntu 26.04 image with both agents, Docker and development tools.
+The second command turns it into the guest image you'll name in `run.toml`.
+It uses your home folder for several GB of
 temporary files because `/tmp` may be too small.
 
 ```sh
@@ -51,9 +91,10 @@ npx --prefix ~/agentbox-tools gondolin image rm --untagged
 If you build a [custom image][image], include your agent's CLI, a shell,
 Git, trusted CA certificates and `resize2fs`. Every VM runs a copy of the
 Agentbox binary from your host, so the guest must allow execution from
-shared folders and have a compatible CPU architecture, program loader and
-libraries, including glibc. If the binary won't run there, rebuild Agentbox
-on a system compatible with the guest.
+shared folders and have a compatible CPU architecture. The release binary
+is statically linked. If you build a dynamically linked binary, the guest
+also needs a compatible program loader and libraries, including glibc for
+a glibc build.
 
 ## Build a feature from a spec
 
