@@ -36,6 +36,7 @@ agentbox logs --follow hello
 ```
 
 Look for `hello/out/message`. The [usage guide](docs/USAGE.md) covers
-sharing a project, watching progress and signing out.
+sharing a project, watching progress and signing out. The
+[architecture overview](docs/ARCHITECTURE.md) explains how it works.
 
 [MIT license](LICENSE)
